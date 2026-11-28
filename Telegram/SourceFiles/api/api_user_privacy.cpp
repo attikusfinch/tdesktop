@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "api/api_user_privacy.h"
 
+#include "api/api_user_privacy_bridge.h"
+
 #include "apiwrap.h"
 #include "data/data_channel.h"
 #include "data/data_chat.h"
@@ -20,89 +22,120 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace Api {
 namespace {
 
-constexpr auto kMaxRules = 3; // Allow users, disallow users, Option.
-
 using TLInputRules = MTPVector<MTPInputPrivacyRule>;
 using TLRules = MTPVector<MTPPrivacyRule>;
+using Kind = UserPrivacyBridge::Kind;
+using Option = UserPrivacy::Option;
+
+Kind OptionToKind(Option option) {
+	switch (option) {
+	case Option::Everyone: return Kind::AllowAll;
+	case Option::Contacts: return Kind::AllowContacts;
+	case Option::CloseFriends: return Kind::AllowCloseFriends;
+	case Option::Nobody: return Kind::DisallowAll;
+	}
+	Unexpected("Option value in Api::UserPrivacy::RulesToTL.");
+}
+
+Option OptionFromKind(Kind kind) {
+	switch (kind) {
+	case Kind::AllowAll: return Option::Everyone;
+	case Kind::AllowContacts: return Option::Contacts;
+	case Kind::AllowCloseFriends: return Option::CloseFriends;
+	case Kind::DisallowAll: return Option::Nobody;
+	default: Unexpected("Base rule in Api::PrivacyRulesFromTL.");
+	}
+}
 
 TLInputRules RulesToTL(const UserPrivacy::Rule &rule) {
-	using Exceptions = UserPrivacy::Exceptions;
-	const auto collectInputUsers = [](const Exceptions &exceptions) {
-		const auto &peers = exceptions.peers;
-		auto result = QVector<MTPInputUser>();
-		result.reserve(peers.size());
-		for (const auto &peer : peers) {
-			if (const auto user = peer->asUser()) {
-				result.push_back(user->inputUser());
-			}
-		}
-		return result;
+	struct Context {
+		const UserPrivacy::Rule &rule;
+		QVector<MTPInputPrivacyRule> result;
+		QVector<MTPInputUser> users;
+		QVector<MTPlong> chats;
 	};
-	const auto collectInputChats = [](const Exceptions &exceptions) {
-		const auto &peers = exceptions.peers;
-		auto result = QVector<MTPlong>();
-		result.reserve(peers.size());
-		for (const auto &peer : peers) {
-			if (!peer->isUser()) {
-				result.push_back(peerToBareMTPInt(peer->id));
+	auto context = Context{ rule, {}, {}, {} };
+	context.result.reserve(3);
+	UserPrivacyBridge::tdesktop_user_privacy_build(
+		{
+			OptionToKind(rule.option),
+			rule.always.premiums,
+			rule.always.miniapps,
+			rule.never.miniapps,
+		},
+		rule.ignoreAlways,
+		rule.ignoreNever,
+		rule.always.peers.size(),
+		rule.never.peers.size(),
+		&context,
+		[](void *opaque, Kind kind, std::size_t index) {
+			auto &state = *static_cast<Context*>(opaque);
+			const auto allow = (kind == Kind::AllowUsers)
+				|| (kind == Kind::AllowChats);
+			const auto &peers = allow
+				? state.rule.always.peers
+				: state.rule.never.peers;
+			const auto &peer = peers[index];
+			if (kind == Kind::AllowUsers || kind == Kind::DisallowUsers) {
+				if (const auto user = peer->asUser()) {
+					state.users.push_back(user->inputUser());
+					return true;
+				}
+			} else if (!peer->isUser()) {
+				state.chats.push_back(peerToBareMTPInt(peer->id));
+				return true;
 			}
-		}
-		return result;
-	};
-
-	using Option = UserPrivacy::Option;
-	auto result = QVector<MTPInputPrivacyRule>();
-	result.reserve(kMaxRules);
-	if (!rule.ignoreAlways) {
-		const auto users = collectInputUsers(rule.always);
-		const auto chats = collectInputChats(rule.always);
-		if (!users.empty()) {
-			result.push_back(
-				MTP_inputPrivacyValueAllowUsers(
-					MTP_vector<MTPInputUser>(users)));
-		}
-		if (!chats.empty()) {
-			result.push_back(
-				MTP_inputPrivacyValueAllowChatParticipants(
-					MTP_vector<MTPlong>(chats)));
-		}
-		if (rule.always.premiums && (rule.option != Option::Everyone)) {
-			result.push_back(MTP_inputPrivacyValueAllowPremium());
-		}
-		if (rule.always.miniapps && (rule.option != Option::Everyone)) {
-			result.push_back(MTP_inputPrivacyValueAllowBots());
-		}
-	}
-	if (!rule.ignoreNever) {
-		const auto users = collectInputUsers(rule.never);
-		const auto chats = collectInputChats(rule.never);
-		if (!users.empty()) {
-			result.push_back(
-				MTP_inputPrivacyValueDisallowUsers(
-					MTP_vector<MTPInputUser>(users)));
-		}
-		if (!chats.empty()) {
-			result.push_back(
-				MTP_inputPrivacyValueDisallowChatParticipants(
-					MTP_vector<MTPlong>(chats)));
-		}
-		if (rule.never.miniapps && (rule.option != Option::Nobody)) {
-			result.push_back(MTP_inputPrivacyValueDisallowBots());
-		}
-	}
-	result.push_back([&] {
-		switch (rule.option) {
-		case Option::Everyone: return MTP_inputPrivacyValueAllowAll();
-		case Option::Contacts: return MTP_inputPrivacyValueAllowContacts();
-		case Option::CloseFriends:
-			return MTP_inputPrivacyValueAllowCloseFriends();
-		case Option::Nobody: return MTP_inputPrivacyValueDisallowAll();
-		}
-		Unexpected("Option value in Api::UserPrivacy::RulesToTL.");
-	}());
-
-
-	return MTP_vector<MTPInputPrivacyRule>(std::move(result));
+			return false;
+		},
+		[](void *opaque, Kind kind) {
+			auto &state = *static_cast<Context*>(opaque);
+			auto &result = state.result;
+			switch (kind) {
+			case Kind::AllowUsers:
+				result.push_back(MTP_inputPrivacyValueAllowUsers(
+					MTP_vector<MTPInputUser>(state.users)));
+				state.users.clear();
+				break;
+			case Kind::DisallowUsers:
+				result.push_back(MTP_inputPrivacyValueDisallowUsers(
+					MTP_vector<MTPInputUser>(state.users)));
+				state.users.clear();
+				break;
+			case Kind::AllowChats:
+				result.push_back(MTP_inputPrivacyValueAllowChatParticipants(
+					MTP_vector<MTPlong>(state.chats)));
+				state.chats.clear();
+				break;
+			case Kind::DisallowChats:
+				result.push_back(MTP_inputPrivacyValueDisallowChatParticipants(
+					MTP_vector<MTPlong>(state.chats)));
+				state.chats.clear();
+				break;
+			case Kind::AllowPremium:
+				result.push_back(MTP_inputPrivacyValueAllowPremium());
+				break;
+			case Kind::AllowBots:
+				result.push_back(MTP_inputPrivacyValueAllowBots());
+				break;
+			case Kind::DisallowBots:
+				result.push_back(MTP_inputPrivacyValueDisallowBots());
+				break;
+			case Kind::AllowAll:
+				result.push_back(MTP_inputPrivacyValueAllowAll());
+				break;
+			case Kind::AllowContacts:
+				result.push_back(MTP_inputPrivacyValueAllowContacts());
+				break;
+			case Kind::AllowCloseFriends:
+				result.push_back(MTP_inputPrivacyValueAllowCloseFriends());
+				break;
+			case Kind::DisallowAll:
+				result.push_back(MTP_inputPrivacyValueDisallowAll());
+				break;
+			default: Unexpected("Rule in Api::UserPrivacy::RulesToTL.");
+			}
+		});
+	return MTP_vector<MTPInputPrivacyRule>(std::move(context.result));
 }
 
 MTPInputPrivacyKey KeyToTL(UserPrivacy::Key key) {
@@ -255,88 +288,78 @@ auto UserPrivacy::value(Key key) -> rpl::producer<UserPrivacy::Rule> {
 UserPrivacy::Rule PrivacyRulesFromTL(
 		const MTPVector<MTPPrivacyRule> &rules,
 		Data::Session &owner) {
-	using Option = UserPrivacy::Option;
 	auto result = UserPrivacy::Rule();
-	auto optionSet = false;
-	const auto setOption = [&](Option option) {
-		if (optionSet) {
-			return;
-		}
-		optionSet = true;
-		result.option = option;
+	struct Context {
+		const TLRules &rules;
+		Data::Session &owner;
+		UserPrivacy::Rule &result;
+		const QVector<MTPlong> *ids = nullptr;
 	};
-	auto &always = result.always.peers;
-	auto &never = result.never.peers;
-	const auto feed = [&](const MTPPrivacyRule &rule) {
-		rule.match([&](const MTPDprivacyValueAllowAll &) {
-			setOption(Option::Everyone);
-		}, [&](const MTPDprivacyValueAllowContacts &) {
-			setOption(Option::Contacts);
-		}, [&](const MTPDprivacyValueAllowCloseFriends &) {
-			setOption(Option::CloseFriends);
-		}, [&](const MTPDprivacyValueAllowPremium &) {
-			result.always.premiums = true;
-		}, [&](const MTPDprivacyValueAllowBots &) {
-			result.always.miniapps = true;
-		}, [&](const MTPDprivacyValueDisallowBots &) {
-			result.never.miniapps = true;
-		}, [&](const MTPDprivacyValueAllowUsers &data) {
-			const auto &users = data.vusers().v;
-			always.reserve(always.size() + users.size());
-			for (const auto &userId : users) {
-				const auto user = owner.user(UserId(userId.v));
-				if (!base::contains(never, user)
-					&& !base::contains(always, user)) {
-					always.emplace_back(user);
-				}
+	auto context = Context{ rules, owner, result };
+	const auto summary = UserPrivacyBridge::tdesktop_user_privacy_read(
+		rules.v.size(),
+		&context,
+		[](void *opaque, std::size_t index, std::size_t *length) {
+			auto &state = *static_cast<Context*>(opaque);
+			const auto list = [&](Kind kind, const QVector<MTPlong> &ids) {
+				state.ids = &ids;
+				*length = ids.size();
+				return kind;
+			};
+			return state.rules.v[index].match(
+				[](const MTPDprivacyValueAllowAll &) {
+					return Kind::AllowAll;
+				}, [](const MTPDprivacyValueAllowContacts &) {
+					return Kind::AllowContacts;
+				}, [](const MTPDprivacyValueAllowCloseFriends &) {
+					return Kind::AllowCloseFriends;
+				}, [](const MTPDprivacyValueDisallowAll &) {
+					return Kind::DisallowAll;
+				}, [](const MTPDprivacyValueDisallowContacts &) {
+					return Kind::DisallowContacts;
+				}, [](const MTPDprivacyValueAllowPremium &) {
+					return Kind::AllowPremium;
+				}, [](const MTPDprivacyValueAllowBots &) {
+					return Kind::AllowBots;
+				}, [](const MTPDprivacyValueDisallowBots &) {
+					return Kind::DisallowBots;
+				}, [&](const MTPDprivacyValueAllowUsers &data) {
+					return list(Kind::AllowUsers, data.vusers().v);
+				}, [&](const MTPDprivacyValueAllowChatParticipants &data) {
+					return list(Kind::AllowChats, data.vchats().v);
+				}, [&](const MTPDprivacyValueDisallowUsers &data) {
+					return list(Kind::DisallowUsers, data.vusers().v);
+				}, [&](const MTPDprivacyValueDisallowChatParticipants &data) {
+					return list(Kind::DisallowChats, data.vchats().v);
+				});
+		},
+		[](void *opaque, Kind kind, std::size_t index) -> std::uintptr_t {
+			auto &state = *static_cast<Context*>(opaque);
+			const auto &id = (*state.ids)[index];
+			if (kind == Kind::AllowUsers || kind == Kind::DisallowUsers) {
+				const auto user = state.owner.user(UserId(id.v));
+				return reinterpret_cast<std::uintptr_t>(
+					static_cast<PeerData*>(user.get()));
 			}
-		}, [&](const MTPDprivacyValueAllowChatParticipants &data) {
-			const auto &chats = data.vchats().v;
-			always.reserve(always.size() + chats.size());
-			for (const auto &chatId : chats) {
-				const auto chat = owner.chatLoaded(chatId);
-				const auto peer = chat
-					? static_cast<PeerData*>(chat)
-					: owner.channelLoaded(chatId);
-				if (peer
-					&& !base::contains(never, peer)
-					&& !base::contains(always, peer)) {
-					always.emplace_back(peer);
-				}
-			}
-		}, [&](const MTPDprivacyValueDisallowContacts &) {
-		}, [&](const MTPDprivacyValueDisallowAll &) {
-			setOption(Option::Nobody);
-		}, [&](const MTPDprivacyValueDisallowUsers &data) {
-			const auto &users = data.vusers().v;
-			never.reserve(never.size() + users.size());
-			for (const auto &userId : users) {
-				const auto user = owner.user(UserId(userId.v));
-				if (!base::contains(always, user)
-					&& !base::contains(never, user)) {
-					never.emplace_back(user);
-				}
-			}
-		}, [&](const MTPDprivacyValueDisallowChatParticipants &data) {
-			const auto &chats = data.vchats().v;
-			never.reserve(never.size() + chats.size());
-			for (const auto &chatId : chats) {
-				const auto chat = owner.chatLoaded(chatId);
-				const auto peer = chat
-					? static_cast<PeerData*>(chat)
-					: owner.channelLoaded(chatId);
-				if (peer
-					&& !base::contains(always, peer)
-					&& !base::contains(never, peer)) {
-					never.emplace_back(peer);
-				}
-			}
+			const auto chat = state.owner.chatLoaded(id);
+			const auto peer = chat
+				? static_cast<PeerData*>(chat)
+				: state.owner.channelLoaded(id);
+			return peer ? reinterpret_cast<std::uintptr_t>(peer) : 0;
+		},
+		[](void *opaque, Kind kind, std::uintptr_t identity) {
+			auto &state = *static_cast<Context*>(opaque);
+			auto &exceptions = (kind == Kind::AllowUsers
+				|| kind == Kind::AllowChats)
+				? state.result.always
+				: state.result.never;
+			exceptions.peers.emplace_back(
+				reinterpret_cast<PeerData*>(identity));
 		});
-	};
-	for (const auto &rule : rules.v) {
-		feed(rule);
-	}
-	feed(MTP_privacyValueDisallowAll());
+	result.option = OptionFromKind(summary.option);
+	result.always.premiums = summary.allowPremium;
+	result.always.miniapps = summary.allowBots;
+	result.never.miniapps = summary.disallowBots;
 	return result;
 }
 
