@@ -30,6 +30,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "mainwidget.h"
 #include "mainwindow.h"
 #include "media/audio/media_audio.h"
+#include "media/media_voice_codec_ffi.h"
 #include "media/player/media_player_instance.h"
 #include "media/streaming/media_streaming_loader_local.h"
 #include "media/streaming/media_streaming_loader_mtproto.h"
@@ -46,7 +47,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <QtCore/QBuffer>
 #include <QtCore/QMimeType>
 #include <QtCore/QMimeDatabase>
-#include <QtCore/QtEndian>
 
 namespace {
 
@@ -1409,55 +1409,34 @@ void DocumentData::resetCancelled() {
 }
 
 VoiceWaveform documentWaveformDecode(const QByteArray &encoded5bit) {
-	auto bitsCount = static_cast<int>(encoded5bit.size() * 8);
-	auto valuesCount = bitsCount / 5;
-	if (!valuesCount) {
+	if (encoded5bit.isEmpty()) {
 		return VoiceWaveform();
 	}
 
-	// Read each 5 bit of encoded5bit as 0-31 unsigned char.
-	// We count the index of the byte in which the desired 5-bit sequence starts.
-	// And then we read a uint16 starting from that byte to guarantee to get all of those 5 bits.
-	//
-	// BUT! if it is the last byte we have, we're not allowed to read a uint16 starting with it.
-	// Because it will be an overflow (we'll access one byte after the available memory).
-	// We see, that only the last 5 bits could start in the last available byte and be problematic.
-	// So we read in a general way all the entries in a general way except the last one.
+	const auto size = encoded5bit.size();
+	const auto valuesCount = (size / 5) * 8 + (size % 5) * 8 / 5;
 	auto result = VoiceWaveform(valuesCount, 0);
-	auto bitsData = encoded5bit.constData();
-	for (auto i = 0, l = valuesCount - 1; i != l; ++i) {
-		auto byteIndex = (i * 5) / 8;
-		auto bitShift = (i * 5) % 8;
-		auto value = qFromUnaligned<uint16>(bitsData + byteIndex);
-		result[i] = static_cast<char>((value >> bitShift) & 0x1F);
-	}
-	auto lastByteIndex = ((valuesCount - 1) * 5) / 8;
-	auto lastBitShift = ((valuesCount - 1) * 5) % 8;
-	auto lastValue = (lastByteIndex == encoded5bit.size() - 1)
-		? static_cast<uint16>(*reinterpret_cast<const uchar*>(bitsData + lastByteIndex))
-		: qFromUnaligned<uint16>(bitsData + lastByteIndex);
-	result[valuesCount - 1] = static_cast<char>((lastValue >> lastBitShift) & 0x1F);
-
+	Media::Audio::VoiceCodecFfi::tg_voice_waveform_decode(
+		reinterpret_cast<const std::uint8_t*>(encoded5bit.constData()),
+		size,
+		result.data(),
+		result.size());
 	return result;
 }
 
 QByteArray documentWaveformEncode5bit(const VoiceWaveform &waveform) {
-	auto bitsCount = waveform.size() * 5;
-	auto bytesCount = (bitsCount + 7) / 8;
-	auto result = QByteArray(bytesCount + 1, 0);
-	auto bitsData = result.data();
-
-	// Write each 0-31 unsigned char as 5 bit to result.
-	// We reserve one extra byte to be able to dereference any of required bytes
-	// as a uint16 without overflowing, even the byte with index "bytesCount - 1".
-	for (auto i = 0, l = int(waveform.size()); i < l; ++i) {
-		auto byteIndex = (i * 5) / 8;
-		auto bitShift = (i * 5) % 8;
-		auto value = (static_cast<uint16>(waveform[i]) & 0x1F) << bitShift;
-		const auto previous = qFromUnaligned<uint16>(bitsData + byteIndex);
-		qToUnaligned(uint16(previous | value), bitsData + byteIndex);
+	if (waveform.isEmpty()) {
+		return QByteArray("", 0);
 	}
-	result.resize(bytesCount);
+
+	const auto size = waveform.size();
+	const auto bytesCount = (size / 8) * 5 + ((size % 8) * 5 + 7) / 8;
+	auto result = QByteArray(bytesCount, char(0));
+	Media::Audio::VoiceCodecFfi::tg_voice_waveform_encode(
+		waveform.constData(),
+		size,
+		reinterpret_cast<std::uint8_t*>(result.data()),
+		result.size());
 	return result;
 }
 

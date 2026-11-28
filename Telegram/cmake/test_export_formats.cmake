@@ -50,6 +50,7 @@ PRIVATE
     tests/test_export_formats_rich.cc
     ui/text/format_values.cpp
     ui/text/format_values.h
+    ui/text/format_values_rust.h
     ui/grouped_layout.cpp
     ui/grouped_layout.h
     ui/grouped_layout_geometry.cpp

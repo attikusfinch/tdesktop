@@ -1737,6 +1737,7 @@ PRIVATE
     media/streaming/media_streaming_native_frame_mac.h
     media/media_video_frames.cpp
     media/media_video_frames.h
+    media/media_voice_codec_ffi.h
     media/view/media_view_group_thumbs.cpp
     media/view/media_view_group_thumbs.h
     media/view/media_view_story_caption.cpp
