@@ -537,6 +537,7 @@ PRIVATE
     ui/chat/forward_options_box.h
     ui/chat/group_call_bar.cpp
     ui/chat/group_call_bar.h
+    ui/chat/group_call_bar_bridge.h
     ui/chat/group_call_userpics.cpp
     ui/chat/group_call_userpics.h
     ui/chat/message_bar.cpp

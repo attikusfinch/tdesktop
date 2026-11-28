@@ -45,6 +45,7 @@ mod format_values;
 mod forward_panel;
 mod gifs_list;
 mod global_privacy;
+mod group_call_bar;
 mod history_emoji_effects;
 mod image_locations;
 mod inline_bot_attach;
