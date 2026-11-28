@@ -32,6 +32,7 @@ mod iv_markdown_validation;
 mod iv_selection;
 mod iv_table_remove;
 mod lang_file_parser;
+mod lang_plural_rules;
 mod lang_values_runtime;
 mod message_reactions;
 mod message_slices;

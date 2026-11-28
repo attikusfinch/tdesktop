@@ -22,6 +22,7 @@ PRIVATE
     lang/lang_keys.cpp
     lang/lang_keys.h
     lang/lang_pch.h
+    lang/lang_plural_rules_rust.h
     lang/lang_tag.cpp
     lang/lang_tag.h
     lang/lang_text_entity.cpp
