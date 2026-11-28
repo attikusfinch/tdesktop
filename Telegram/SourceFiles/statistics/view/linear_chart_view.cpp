@@ -10,14 +10,27 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_statistics_chart.h"
 #include "statistics/chart_lines_filter_controller.h"
 #include "statistics/statistics_common.h"
-#include "ui/effects/animation_value_f.h"
+#include "statistics/view/statistics_projection_rust.h"
 #include "ui/painter.h"
 
 #include "styles/style_basic.h"
 #include "styles/style_statistics.h"
 
+#include <array>
+
 namespace Statistic {
 namespace {
+
+ProjectionGeometry MakeProjectionGeometry(const PaintContext &c) {
+	return {
+		c.xPercentageLimits.min,
+		c.xPercentageLimits.max,
+		c.heightLimits.min,
+		c.heightLimits.max,
+		float64(c.rect.width()),
+		float64(c.rect.height()),
+	};
+}
 
 void PaintChartLine(
 		QPainter &p,
@@ -28,25 +41,27 @@ void PaintChartLine(
 
 	auto chartPoints = QPolygonF();
 
-	constexpr auto kOffset = float64(2);
-	const auto localStart = int(std::max(0., c.xIndices.min - kOffset));
-	const auto localEnd = int(std::min(
-		float64(c.chartData.xPercentage.size() - 1),
-		c.xIndices.max + kOffset));
-
+	const auto &percentages = c.chartData.xPercentage;
+	const auto [start, end] = tdesktop_statistics_projection_range(
+		std::min(percentages.size(), line.y.size()),
+		c.xIndices.min,
+		c.xIndices.max);
+	const auto geometry = MakeProjectionGeometry(c);
 	const auto ratio = ratios.ratio(line.id);
-
-	for (auto i = localStart; i <= localEnd; i++) {
-		if (line.y[i] < 0) {
-			continue;
+	auto points = std::array<ProjectedPoint, 256>();
+	for (auto offset = start; offset < end;) {
+		const auto count = std::min(end - offset, points.size());
+		const auto written = tdesktop_statistics_project_polyline(
+			percentages.data() + offset,
+			line.y.data() + offset,
+			count,
+			geometry,
+			ratio,
+			points.data());
+		for (auto i = std::size_t(0); i < written; ++i) {
+			chartPoints << QPointF(points[i].x, points[i].y);
 		}
-		const auto xPoint = c.rect.width()
-			* ((c.chartData.xPercentage[i] - c.xPercentageLimits.min)
-				/ (c.xPercentageLimits.max - c.xPercentageLimits.min));
-		const auto yPercentage = (line.y[i] * ratio - c.heightLimits.min)
-			/ float64(c.heightLimits.max - c.heightLimits.min);
-		const auto yPoint = (1. - yPercentage) * c.rect.height();
-		chartPoints << QPointF(xPoint, yPoint);
+		offset += count;
 	}
 	p.setPen(QPen(
 		line.color,
@@ -126,7 +141,8 @@ void LinearChartView::paintSelectedXIndex(
 		const PaintContext &c,
 		int selectedXIndex,
 		float64 progress) {
-	if (selectedXIndex < 0) {
+	if (selectedXIndex < 0
+		|| std::size_t(selectedXIndex) >= c.chartData.xPercentage.size()) {
 		return;
 	}
 	const auto linesFilter = linesFilterController();
@@ -134,27 +150,45 @@ void LinearChartView::paintSelectedXIndex(
 	auto o = ScopedPainterOpacity(p, progress);
 	p.setBrush(st::boxBg);
 	const auto r = st::statisticsDetailsDotRadius;
-	const auto i = selectedXIndex;
+	const auto i = std::size_t(selectedXIndex);
 	const auto isSameToken = _selectedPoints.isSame(selectedXIndex, c);
+	const auto useCache = [&](int id, float64 alpha) {
+		return isSameToken || (alpha < 1. && !linesFilter->isEnabled(id));
+	};
+	auto samples = std::vector<SelectedProjectionSample>();
+	if (!isSameToken) {
+		for (const auto &line : c.chartData.lines) {
+			if (i < line.y.size()
+				&& !useCache(line.id, linesFilter->alpha(line.id))) {
+				samples.push_back({
+					line.y[i],
+					_cachedLineRatios.ratio(line.id),
+					0.,
+				});
+			}
+		}
+	}
+	const auto xPoint = samples.empty()
+		? 0.
+		: tdesktop_statistics_project_selected(
+			c.chartData.xPercentage[i],
+			MakeProjectionGeometry(c),
+			samples.data(),
+			samples.size());
+	auto sample = samples.begin();
 	auto linePainted = false;
 	for (const auto &line : c.chartData.lines) {
+		if (i >= line.y.size()) {
+			continue;
+		}
 		const auto lineAlpha = linesFilter->alpha(line.id);
-		const auto useCache = isSameToken
-			|| (lineAlpha < 1. && !linesFilter->isEnabled(line.id));
-		if (!useCache) {
-			// Calculate.
-			const auto r = _cachedLineRatios.ratio(line.id);
-			const auto xPoint = c.rect.width()
-				* ((c.chartData.xPercentage[i] - c.xPercentageLimits.min)
-					/ (c.xPercentageLimits.max - c.xPercentageLimits.min));
-			const auto yPercentage = (line.y[i] * r - c.heightLimits.min)
-				/ float64(c.heightLimits.max - c.heightLimits.min);
-			const auto yPoint = (1. - yPercentage) * c.rect.height();
-			_selectedPoints.points[line.id] = QPointF(xPoint, yPoint)
+		if (!useCache(line.id, lineAlpha)) {
+			_selectedPoints.points[line.id] = QPointF(xPoint, sample->y)
 				+ c.rect.topLeft();
+			++sample;
 		}
 
-		if (!linePainted && lineAlpha) {
+		if (!linePainted && lineAlpha && !_selectedPoints.points.empty()) {
 			[[maybe_unused]] const auto o = ScopedPainterOpacity(
 				p,
 				p.opacity() * progress * kRulerLineAlpha);
@@ -183,32 +217,14 @@ int LinearChartView::findXIndexByPosition(
 		const Limits &xPercentageLimits,
 		const QRect &rect,
 		float64 x) {
-	if ((x < rect.x()) || (x > (rect.x() + rect.width()))) {
-		return -1;
-	}
-	const auto pointerRatio = std::clamp(
-		(x - rect.x()) / rect.width(),
-		0.,
-		1.);
-	const auto rawXPercentage = anim::interpolateF(
+	const auto &percentages = chartData.xPercentage;
+	return tdesktop_statistics_nearest_index(
+		percentages.data(),
+		percentages.size(),
 		xPercentageLimits.min,
 		xPercentageLimits.max,
-		pointerRatio);
-	const auto it = ranges::lower_bound(
-		chartData.xPercentage,
-		rawXPercentage);
-	const auto left = rawXPercentage - (*(it - 1));
-	const auto right = (*it) - rawXPercentage;
-	const auto nearest = ((right) > (left)) ? (it - 1) : it;
-	const auto resultXPercentageIt = ((*nearest) > xPercentageLimits.max)
-		? (nearest - 1)
-		: ((*nearest) < xPercentageLimits.min)
-		? (nearest + 1)
-		: nearest;
-	if (resultXPercentageIt == end(chartData.xPercentage)) {
-		return chartData.xPercentage.size() - 1;
-	}
-	return std::distance(begin(chartData.xPercentage), resultXPercentageIt);
+		x - rect.x(),
+		rect.width());
 }
 
 AbstractChartView::HeightLimits LinearChartView::heightLimits(

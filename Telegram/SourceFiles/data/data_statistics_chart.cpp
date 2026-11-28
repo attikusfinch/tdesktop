@@ -7,6 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "data/data_statistics_chart.h"
 
+#include "statistics/statistics_chart_data_rust.h"
 #include "statistics/statistics_format_values.h"
 
 #include "styles/style_basic.h"
@@ -25,25 +26,27 @@ void StatisticalChart::measure() {
 	const auto start = x.front();
 	const auto end = x.back();
 
-	xPercentage.clear();
 	xPercentage.resize(n);
-	if (n == 1) {
-		xPercentage[0] = 1;
-	} else {
-		for (auto i = 0; i < n; i++) {
-			xPercentage[i] = (x[i] - start) / float64(end - start);
-		}
-	}
+	oneDayPercentage
+		= Statistic::ChartDataRust::tdesktop_statistics_chart_normalize_axis(
+			x.data(),
+			n,
+			timeStep,
+			xPercentage.data());
 
+	auto ranges = std::vector<Statistic::ChartDataRust::Range>();
+	ranges.reserve(lines.size());
 	for (auto &line : lines) {
-		if (line.maxValue > maxValue) {
-			maxValue = line.maxValue;
-		}
-		if (line.minValue < minValue) {
-			minValue = line.minValue;
-		}
+		ranges.push_back({ line.minValue, line.maxValue });
 		line.segmentTree = Statistic::SegmentTree(line.y);
 	}
+	const auto range
+		= Statistic::ChartDataRust::tdesktop_statistics_chart_merge_ranges(
+			ranges.data(),
+			ranges.size(),
+			{ minValue, maxValue });
+	minValue = range.min;
+	maxValue = range.max;
 
 	daysLookup.clear();
 	const auto dateCount = int((end - start) / timeStep) + 10;
@@ -70,8 +73,6 @@ void StatisticalChart::measure() {
 		maxWidth = std::max(maxWidth, defaultFont->width(daysLookup.back()));
 	}
 	dayStringMaxWidth = maxWidth;
-
-	oneDayPercentage = timeStep / float64(end - start);
 }
 
 QString StatisticalChart::getDayString(int i) const {
@@ -79,59 +80,13 @@ QString StatisticalChart::getDayString(int i) const {
 }
 
 int StatisticalChart::findStartIndex(float64 v) const {
-	if (!v) {
-		return 0;
-	}
-	const auto n = int(xPercentage.size());
-
-	if (n < 2) {
-		return 0;
-	}
-	auto left = 0;
-	auto right = n - 1;
-
-	while (left <= right) {
-		const auto middle = (right + left) >> 1;
-		if (v < xPercentage[middle]
-			&& (!middle || (v > xPercentage[middle - 1]))) {
-			return middle;
-		}
-		if (v == xPercentage[middle]) {
-			return middle;
-		}
-		if (v < xPercentage[middle]) {
-			right = middle - 1;
-		} else if (v > xPercentage[middle]) {
-			left = middle + 1;
-		}
-	}
-	return left;
+	return Statistic::ChartDataRust::tdesktop_statistics_chart_start_index(
+		xPercentage.data(), xPercentage.size(), v);
 }
 
 int StatisticalChart::findEndIndex(int left, float64 v) const {
-	const auto wasLeft = left;
-	const auto n = int(xPercentage.size());
-	if (v == 1.) {
-		return n - 1;
-	}
-	auto right = n - 1;
-
-	while (left <= right) {
-		const auto middle = (right + left) >> 1;
-		if (v > xPercentage[middle]
-			&& ((middle == n - 1) || (v < xPercentage[middle + 1]))) {
-			return middle;
-		}
-		if (v == xPercentage[middle]) {
-			return middle;
-		}
-		if (v < xPercentage[middle]) {
-			right = middle - 1;
-		} else if (v > xPercentage[middle]) {
-			left = middle + 1;
-		}
-	}
-	return std::max(wasLeft, right);
+	return Statistic::ChartDataRust::tdesktop_statistics_chart_end_index(
+		xPercentage.data(), xPercentage.size(), left, v);
 }
 
 } // namespace Data

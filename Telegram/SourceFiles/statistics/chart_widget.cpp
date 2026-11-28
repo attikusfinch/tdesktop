@@ -29,6 +29,65 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "styles/style_layers.h"
 #include "styles/style_statistics.h"
 
+namespace Statistic::FooterRust {
+
+struct Range {
+	double min;
+	double max;
+};
+
+struct Geometry {
+	Range left = {};
+	Range right = {};
+	double width = 0.;
+	double innerWidth = 0.;
+	double sideWidth;
+	double gap;
+};
+
+enum class DragArea : int32 {
+	None,
+	Middle,
+	Left,
+	Right,
+};
+
+struct Press {
+	DragArea area;
+	double offset;
+};
+
+struct Recenter {
+	double start;
+	double offset;
+	bool toLeft;
+};
+
+extern "C" {
+Press tdesktop_statistics_footer_press(
+	const Geometry &geometry,
+	double x,
+	double start);
+void tdesktop_statistics_footer_drag(
+	Geometry &geometry,
+	DragArea area,
+	double x,
+	double offset);
+Recenter tdesktop_statistics_footer_recenter(
+	const Geometry &geometry,
+	double target);
+void tdesktop_statistics_footer_pan(
+	Geometry &geometry,
+	bool toLeft,
+	double x,
+	double offset);
+Range tdesktop_statistics_footer_limits(const Geometry &geometry);
+void tdesktop_statistics_footer_set_limits(Geometry &geometry, Range limits);
+bool tdesktop_statistics_footer_resize(Geometry &geometry, double width);
+} // extern "C"
+
+} // namespace Statistic::FooterRust
+
 namespace Statistic {
 
 namespace {
@@ -143,8 +202,7 @@ void PaintBottomLine(
 			if ((i < 0) || (i >= (chartData.x.size() - 1))) {
 				continue;
 			}
-			const auto xPercentage = (chartData.x[i] - chartData.x.front())
-				/ float64(chartData.x.back() - chartData.x.front());
+			const auto xPercentage = chartData.xPercentage[i];
 			const auto xPoint = xPercentage * fullWidth - offset;
 			const auto r = QRectF(
 				xPoint - captionMaxWidth / 2.,
@@ -237,20 +295,9 @@ protected:
 	int resizeGetHeight(int newWidth) override;
 
 private:
-	void moveSide(bool left, float64 x);
-	void moveCenter(
-		bool isDirectionToLeft,
-		float64 x,
-		float64 diffBetweenStartAndLeft);
-
 	void fire() const;
 
-	enum class DragArea {
-		None,
-		Middle,
-		Left,
-		Right,
-	};
+	using DragArea = FooterRust::DragArea;
 	DragArea _dragArea = DragArea::None;
 	float64 _diffBetweenStartAndSide = 0;
 	Ui::Animations::Simple _moveCenterAnimation;
@@ -258,16 +305,15 @@ private:
 
 	const QPen _sidePen;
 
-	float64 _width = 0.;
-	float64 _widthBetweenSides = 0.;
+	FooterRust::Geometry _geometry = {
+		.sideWidth = float64(st::statisticsChartFooterSideWidth),
+		.gap = float64(st::statisticsChartFooterBetweenSide),
+	};
 
 	PaintCallback _paintChartCallback;
 
 	QImage _frame;
 	QImage _mask;
-
-	Limits _leftSide;
-	Limits _rightSide;
 
 	rpl::event_stream<Limits> _xPercentageLimitsChange;
 
@@ -295,42 +341,27 @@ ChartWidget::Footer::Footer(not_null<Ui::RpWidget*> parent)
 		}
 
 		const auto posX = state.point.x();
-		const auto isLeftSide = (posX >= _leftSide.min)
-			&& (posX <= _leftSide.max);
-		const auto isRightSide = !isLeftSide
-			&& (posX >= _rightSide.min)
-			&& (posX <= _rightSide.max);
 		switch (state.mouseState) {
 		case QEvent::MouseMove: {
 			_draggedAfterPress = true;
 			if (_dragArea == DragArea::None) {
 				return;
 			}
-			const auto resultX = posX - _diffBetweenStartAndSide;
-			if (_dragArea == DragArea::Right) {
-				moveSide(false, resultX);
-			} else if (_dragArea == DragArea::Left) {
-				moveSide(true, resultX);
-			} else if (_dragArea == DragArea::Middle) {
-				const auto toLeft = (posX
-					- _diffBetweenStartAndSide
-					- _leftSide.min) <= 0;
-				moveCenter(toLeft, posX, _diffBetweenStartAndSide);
-			}
+			FooterRust::tdesktop_statistics_footer_drag(
+				_geometry,
+				_dragArea,
+				posX,
+				_diffBetweenStartAndSide);
 			fire();
 		} break;
 		case QEvent::MouseButtonPress: {
 			_draggedAfterPress = false;
-			_dragArea = isLeftSide
-				? DragArea::Left
-				: isRightSide
-				? DragArea::Right
-				: ((posX < _leftSide.min) || (posX > _rightSide.max))
-				? DragArea::None
-				: DragArea::Middle;
-			_diffBetweenStartAndSide = isRightSide
-				? (start().x() - _rightSide.min)
-				: (start().x() - _leftSide.min);
+			const auto press = FooterRust::tdesktop_statistics_footer_press(
+				_geometry,
+				posX,
+				start().x());
+			_dragArea = press.area;
+			_diffBetweenStartAndSide = press.offset;
 		} break;
 		case QEvent::MouseButtonRelease: {
 			const auto finish = [=] {
@@ -338,21 +369,25 @@ ChartWidget::Footer::Footer(not_null<Ui::RpWidget*> parent)
 				fire();
 			};
 			if ((_dragArea == DragArea::None) && !_draggedAfterPress) {
-				const auto startX = _leftSide.min
-					+ (_rightSide.max - _leftSide.min) / 2;
 				const auto finishX = posX;
-				const auto toLeft = (finishX <= startX);
-				const auto diffBetweenStartAndLeft = startX - _leftSide.min;
+				const auto recenter =
+					FooterRust::tdesktop_statistics_footer_recenter(
+						_geometry,
+						finishX);
 				_moveCenterAnimation.stop();
 				_moveCenterAnimation.start([=](float64 value) {
-					moveCenter(toLeft, value, diffBetweenStartAndLeft);
+					FooterRust::tdesktop_statistics_footer_pan(
+						_geometry,
+						recenter.toLeft,
+						value,
+						recenter.offset);
 					fire();
 					update();
 					if (value == finishX) {
 						finish();
 					}
 				},
-				startX,
+				recenter.start,
 				finishX,
 				st::slideWrapDuration,
 				anim::sineInOut);
@@ -370,67 +405,24 @@ int ChartWidget::Footer::resizeGetHeight(int newWidth) {
 	if (!newWidth) {
 		return h;
 	}
-	const auto was = xPercentageLimits();
-	const auto w = float64(st::statisticsChartFooterSideWidth);
-	_width = newWidth - w;
-	_widthBetweenSides = newWidth - w * 2.;
 	_mask = Ui::RippleAnimation::RoundRectMask(
 		QSize(newWidth, h - st::lineWidth * 2),
 		st::boxRadius);
 	_frame = _mask;
-	if (_widthBetweenSides && was.max) {
-		setXPercentageLimits(was);
+	if (FooterRust::tdesktop_statistics_footer_resize(_geometry, newWidth)) {
+		fire();
+		update();
 	}
 	return h;
 }
 
 Limits ChartWidget::Footer::xPercentageLimits() const {
-	return {
-		.min = _widthBetweenSides ? _leftSide.min / _widthBetweenSides : 0.,
-		.max = _widthBetweenSides
-			? (_rightSide.min - st::statisticsChartFooterSideWidth)
-				/ _widthBetweenSides
-			: 0.,
-	};
+	const auto limits = FooterRust::tdesktop_statistics_footer_limits(_geometry);
+	return { .min = limits.min, .max = limits.max };
 }
 
 void ChartWidget::Footer::fire() const {
 	_xPercentageLimitsChange.fire(xPercentageLimits());
-}
-
-void ChartWidget::Footer::moveCenter(
-		bool isDirectionToLeft,
-		float64 x,
-		float64 diffBetweenStartAndLeft) {
-	const auto resultX = x - diffBetweenStartAndLeft;
-	const auto diffBetweenSides = std::max(
-		_rightSide.min - _leftSide.min,
-		float64(st::statisticsChartFooterBetweenSide));
-	if (isDirectionToLeft) {
-		moveSide(true, resultX);
-		moveSide(false, _leftSide.min + diffBetweenSides);
-	} else {
-		moveSide(false, resultX + diffBetweenSides);
-		moveSide(true, _rightSide.min - diffBetweenSides);
-	}
-}
-
-void ChartWidget::Footer::moveSide(bool left, float64 x) {
-	const auto w = float64(st::statisticsChartFooterSideWidth);
-	const auto mid = float64(st::statisticsChartFooterBetweenSide);
-	if (_width < (2 * w + mid)) {
-		return;
-	} else if (left) {
-		const auto rightLimit = _rightSide.min - w - mid;
-		const auto min = std::clamp(
-			x,
-			0.,
-			(rightLimit <= 0) ? _widthBetweenSides : rightLimit);
-		_leftSide = Limits{ .min = min, .max = min + w };
-	} else if (!left) {
-		const auto min = std::clamp(x, _leftSide.max + mid, _width);
-		_rightSide = Limits{ .min = min, .max = min + w };
-	}
 }
 
 void ChartWidget::Footer::setPaintChartCallback(
@@ -473,17 +465,17 @@ void ChartWidget::Footer::paintEvent(QPaintEvent *e) {
 
 	auto sidesPath = QPainterPath();
 	sidesPath.addRoundedRect(
-		_leftSide.min,
+		_geometry.left.min,
 		0,
-		_rightSide.max - _leftSide.min,
+		_geometry.right.max - _geometry.left.min,
 		r.height(),
 		st::statisticsChartFooterSideRadius,
 		st::statisticsChartFooterSideRadius);
 	inactivePath = inactivePath.subtracted(sidesPath);
 	sidesPath.addRect(
-		_leftSide.max,
+		_geometry.left.max,
 		lineWidth,
-		_rightSide.min - _leftSide.max,
+		_geometry.right.min - _geometry.left.max,
 		r.height() - lineWidth * 2);
 
 	p.setBrush(st::statisticsChartActive);
@@ -495,11 +487,11 @@ void ChartWidget::Footer::paintEvent(QPaintEvent *e) {
 	{
 		p.setPen(_sidePen);
 		const auto halfWidth = st::statisticsChartLineWidth / 2.;
-		const auto left = _leftSide.min
-			+ (_leftSide.max - _leftSide.min) / 2.
+		const auto left = _geometry.left.min
+			+ (_geometry.left.max - _geometry.left.min) / 2.
 			+ halfWidth;
-		const auto right = _rightSide.min
-			+ (_rightSide.max - _rightSide.min) / 2.;
+		const auto right = _geometry.right.min
+			+ (_geometry.right.max - _geometry.right.min) / 2.;
 		const auto halfHeight = st::statisticsChartFooterArrowHeight / 2.
 			- halfWidth;
 		const auto center = r.height() / 2.;
@@ -511,11 +503,9 @@ void ChartWidget::Footer::paintEvent(QPaintEvent *e) {
 }
 
 void ChartWidget::Footer::setXPercentageLimits(const Limits &xLimits) {
-	const auto left = xLimits.min * _widthBetweenSides;
-	const auto right = xLimits.max * _widthBetweenSides
-		+ st::statisticsChartFooterSideWidth;
-	moveSide(true, left);
-	moveSide(false, right);
+	FooterRust::tdesktop_statistics_footer_set_limits(
+		_geometry,
+		{ .min = xLimits.min, .max = xLimits.max });
 	fire();
 	update();
 }
