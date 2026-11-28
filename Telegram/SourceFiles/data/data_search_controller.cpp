@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "data/data_search_controller.h"
 
+#include "data/data_search_controller_ffi.h"
+
 #include "apiwrap.h"
 #include "data/data_channel.h"
 #include "data/data_histories.h"
@@ -16,12 +18,17 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "history/history_item.h"
 #include "main/main_session.h"
 
+#include <array>
+#include <type_traits>
+
 namespace Api {
 namespace {
 
-constexpr auto kSharedMediaLimit = 100;
-constexpr auto kFirstSharedMediaLimit = 0;
-constexpr auto kHistoryLimit = 50;
+static_assert(static_cast<int>(Data::LoadDirection::Around) == 0);
+static_assert(static_cast<int>(Data::LoadDirection::Before) == 1);
+static_assert(static_cast<int>(Data::LoadDirection::After) == 2);
+
+constexpr auto kBoundsBatchSize = 128;
 constexpr auto kDefaultSearchTimeoutMs = crl::time(200);
 
 } // namespace
@@ -73,9 +80,8 @@ std::optional<GlobalMediaRequest> PrepareGlobalMediaRequest(
 	const auto minDate = 0;
 	const auto maxDate = 0;
 	const auto folderId = 0;
-	const auto limit = offsetPosition.fullId.peer
-		? kSharedMediaLimit
-		: kFirstSharedMediaLimit;
+	const auto hasOffsetPeer = bool(offsetPosition.fullId.peer);
+	const auto limit = tg_search_global_limit(hasOffsetPeer);
 	return MTPmessages_SearchGlobal(
 		MTP_flags(MTPmessages_SearchGlobal::Flag::f_folder_id), // No archive
 		MTP_int(folderId),
@@ -85,7 +91,7 @@ std::optional<GlobalMediaRequest> PrepareGlobalMediaRequest(
 		MTP_int(minDate),
 		MTP_int(maxDate),
 		MTP_int(offsetRate),
-		(offsetPosition.fullId.peer
+		(hasOffsetPeer
 			? session->data().peer(PeerId(offsetPosition.fullId.peer))->input()
 			: MTP_inputPeerEmpty()),
 		MTP_int(offsetPosition.fullId.msg),
@@ -98,28 +104,33 @@ GlobalMediaResult ParseGlobalMediaResult(
 		bool onlyForwardable) {
 	auto result = GlobalMediaResult();
 
-	auto messages = (const QVector<MTPMessage>*)nullptr;
-	data.match([&](const MTPDmessages_messagesNotModified &) {
-	}, [&](const auto &data) {
-		session->data().processUsers(data.vusers());
-		session->data().processChats(data.vchats());
-		messages = &data.vmessages().v;
-	});
-	data.match([&](const MTPDmessages_messagesNotModified &) {
-	}, [&](const MTPDmessages_messages &data) {
-		result.fullCount = data.vmessages().v.size();
-	}, [&](const MTPDmessages_messagesSlice &data) {
-		result.fullCount = data.vcount().v;
-		result.offsetRate = data.vnext_rate().value_or_empty();
-	}, [&](const MTPDmessages_channelMessages &data) {
-		result.fullCount = data.vcount().v;
-	});
-	data.match([&](const MTPDmessages_channelMessages &data) {
-		LOG(("API Error: received messages.channelMessages when "
-			"no channel was passed! (ParseSearchResult)"));
-	}, [](const auto &) {});
+	const auto messages = data.match(
+		[](const MTPDmessages_messagesNotModified &) {
+			return (const QVector<MTPMessage>*)nullptr;
+		},
+		[&](const auto &page) {
+			using Page = std::decay_t<decltype(page)>;
+			session->data().processUsers(page.vusers());
+			session->data().processChats(page.vchats());
+			if constexpr (std::is_same_v<Page, MTPDmessages_messages>) {
+				result.fullCount = page.vmessages().v.size();
+			} else {
+				result.fullCount = page.vcount().v;
+				if constexpr (std::is_same_v<Page, MTPDmessages_messagesSlice>) {
+					result.offsetRate = page.vnext_rate().value_or_empty();
+				} else {
+					LOG(("API Error: received messages.channelMessages when "
+						"no channel was passed! (ParseSearchResult)"));
+				}
+			}
+			return &page.vmessages().v;
+		});
+	if (!messages) {
+		return result;
+	}
 
 	const auto addType = NewMessageType::Existing;
+	auto materializedCount = std::size_t(0);
 	result.messageIds.reserve(messages->size());
 	for (const auto &message : *messages) {
 		const auto item = session->data().addNewMessage(
@@ -127,14 +138,16 @@ GlobalMediaResult ParseGlobalMediaResult(
 			MessageFlags(),
 			addType);
 		if (item) {
+			++materializedCount;
 			result.offsetPosition = item->position();
-			if (onlyForwardable && !item->allowsForward()) {
-				++result.filteredCount;
-			} else {
-				result.messageIds.push_back(item->position());
+			if (!onlyForwardable || item->allowsForward()) {
+				result.messageIds.push_back(result.offsetPosition);
 			}
 		}
 	}
+	result.filteredCount = tg_search_filtered_count(
+		materializedCount,
+		result.messageIds.size());
 	return result;
 }
 
@@ -155,29 +168,11 @@ std::optional<SearchRequest> PrepareSearchRequest(
 
 	const auto minId = 0;
 	const auto maxId = 0;
-	const auto limit = messageId ? kSharedMediaLimit : kFirstSharedMediaLimit;
-	const auto offsetId = [&] {
-		switch (direction) {
-		case Data::LoadDirection::Before:
-		case Data::LoadDirection::Around: return messageId;
-		case Data::LoadDirection::After: return messageId + 1;
-		}
-		Unexpected("Direction in PrepareSearchRequest");
-	}();
-	const auto addOffset = [&] {
-		switch (direction) {
-		case Data::LoadDirection::Before: return 0;
-		case Data::LoadDirection::Around: return -limit / 2;
-		case Data::LoadDirection::After: return -limit;
-		}
-		Unexpected("Direction in PrepareSearchRequest");
-	}();
+	const auto page = tg_search_page_request(
+		messageId.bare,
+		static_cast<std::uint8_t>(direction),
+		false);
 	const auto hash = uint64(0);
-
-	const auto mtpOffsetId = int(std::clamp(
-		offsetId.bare,
-		int64(0),
-		int64(0x3FFFFFFF)));
 	using Flag = MTPmessages_Search::Flag;
 	return MTPmessages_Search(
 		MTP_flags((topicRootId ? Flag::f_top_msg_id : Flag(0))
@@ -193,9 +188,9 @@ std::optional<SearchRequest> PrepareSearchRequest(
 		filter,
 		MTP_int(0), // min_date
 		MTP_int(0), // max_date
-		MTP_int(mtpOffsetId),
-		MTP_int(addOffset),
-		MTP_int(limit),
+		MTP_int(page.offsetId),
+		MTP_int(page.addOffset),
+		MTP_int(page.limit),
 		MTP_int(maxId),
 		MTP_int(minId),
 		MTP_long(hash));
@@ -259,6 +254,9 @@ SearchResult ParseSearchResult(
 	}
 
 	const auto addType = NewMessageType::Existing;
+	auto bounds = SearchPageBounds{ messageId.bare, messageId.bare };
+	std::array<std::int64_t, kBoundsBatchSize> ids;
+	auto length = std::size_t(0);
 	result.messageIds.reserve(messages->size());
 	for (const auto &message : *messages) {
 		const auto item = peer->owner().addNewMessage(
@@ -271,23 +269,23 @@ SearchResult ParseSearchResult(
 				|| item->sharedMediaTypes().test(type)) {
 				result.messageIds.push_back(itemId);
 			}
-			accumulate_min(result.noSkipRange.from, itemId);
-			accumulate_max(result.noSkipRange.till, itemId);
+			ids[length++] = itemId.bare;
+			if (length == ids.size()) {
+				tg_search_extend_bounds(&bounds, ids.data(), length);
+				length = 0;
+			}
 		}
 	}
-	if (messageId && result.messageIds.empty()) {
-		result.noSkipRange = [&]() -> MsgRange {
-			switch (direction) {
-			case Data::LoadDirection::Before: // All old loaded.
-				return { 0, result.noSkipRange.till };
-			case Data::LoadDirection::Around: // All loaded.
-				return { 0, ServerMaxMsgId };
-			case Data::LoadDirection::After: // All new loaded.
-				return { result.noSkipRange.from, ServerMaxMsgId };
-			}
-			Unexpected("Direction in ParseSearchResult");
-		}();
+	if (length) {
+		tg_search_extend_bounds(&bounds, ids.data(), length);
 	}
+	tg_search_finish_bounds(
+		&bounds,
+		messageId.bare,
+		ServerMaxMsgId.bare,
+		static_cast<std::uint8_t>(direction),
+		!result.messageIds.empty());
+	result.noSkipRange = { MsgId(bounds.from), MsgId(bounds.till) };
 	return result;
 }
 
@@ -297,36 +295,18 @@ HistoryRequest PrepareHistoryRequest(
 		Data::LoadDirection direction) {
 	const auto minId = 0;
 	const auto maxId = 0;
-	const auto limit = kHistoryLimit;
-	const auto offsetId = [&] {
-		switch (direction) {
-		case Data::LoadDirection::Before:
-		case Data::LoadDirection::Around: return messageId;
-		case Data::LoadDirection::After: return messageId + 1;
-		}
-		Unexpected("Direction in PrepareSearchRequest");
-	}();
-	const auto addOffset = [&] {
-		switch (direction) {
-		case Data::LoadDirection::Before: return 0;
-		case Data::LoadDirection::Around: return -limit / 2;
-		case Data::LoadDirection::After: return -limit;
-		}
-		Unexpected("Direction in PrepareSearchRequest");
-	}();
+	const auto page = tg_search_page_request(
+		messageId.bare,
+		static_cast<std::uint8_t>(direction),
+		true);
 	const auto hash = uint64(0);
 	const auto offsetDate = int32(0);
-
-	const auto mtpOffsetId = int(std::clamp(
-		offsetId.bare,
-		int64(0),
-		int64(0x3FFFFFFF)));
 	return MTPmessages_GetHistory(
 		peer->input(),
-		MTP_int(mtpOffsetId),
+		MTP_int(page.offsetId),
 		MTP_int(offsetDate),
-		MTP_int(addOffset),
-		MTP_int(limit),
+		MTP_int(page.addOffset),
+		MTP_int(page.limit),
 		MTP_int(maxId),
 		MTP_int(minId),
 		MTP_long(hash));
