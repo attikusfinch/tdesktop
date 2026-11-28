@@ -186,6 +186,18 @@ QByteArray FormatFilePath(const Data::File &file) {
 	return file.relativePath.toUtf8();
 }
 
+std::uint8_t PhotoSkipReason(Data::File::SkipReason reason) {
+	using Reason = Data::File::SkipReason;
+	switch (reason) {
+	case Reason::None: return 0;
+	case Reason::Unavailable: return 1;
+	case Reason::FileSize: return 2;
+	case Reason::FileType: return 3;
+	case Reason::DateLimits: break;
+	}
+	Unexpected("Skip reason while writing exported photo path.");
+}
+
 QByteArray SerializeTodoItems(
 		Context &context,
 		const std::vector<Data::TodoListItem> &items,
@@ -2354,42 +2366,40 @@ Result JsonWriter::writeUserpicsSlice(const Data::UserpicsSlice &data) {
 	Expects(_output != nullptr);
 	Expects(!data.list.empty());
 
-	auto block = QByteArray();
+	auto storage = std::vector<std::array<QByteArray, 3>>();
+	auto items = std::vector<details::JsonUserpicSliceItem>();
+	storage.reserve(data.list.size());
+	items.reserve(data.list.size());
 	for (const auto &userpic : data.list) {
 		using SkipReason = Data::File::SkipReason;
 		const auto &file = userpic.image.file;
 		Assert(!file.relativePath.isEmpty()
 			|| file.skipReason != SkipReason::None);
-		const auto path = [&]() -> Data::Utf8String {
-			switch (file.skipReason) {
-			case SkipReason::Unavailable:
-				return "(Photo unavailable, please try again later)";
-			case SkipReason::FileSize:
-				return "(Photo exceeds maximum size. "
-					"Change data exporting settings to download.)";
-			case SkipReason::FileType:
-				return "(Photo not included. "
-					"Change data exporting settings to download.)";
-			case SkipReason::None: return FormatFilePath(file);
-			}
-			Unexpected("Skip reason while writing photo path.");
-		}();
-		block.append(prepareArrayItemStart());
-		block.append(SerializeObject(_context, {
-			{
-				"date",
-				userpic.date ? SerializeDate(userpic.date) : QByteArray()
-			},
-			{
-				"date_unixtime",
-				userpic.date ? SerializeDateRaw(userpic.date) : QByteArray()
-			},
-			{
-				"photo",
-				SerializeString(path)
-			},
-		}));
+		const auto skipReason = PhotoSkipReason(file.skipReason);
+		storage.push_back({
+			userpic.date ? LocalIsoDate(userpic.date) : QByteArray(),
+			userpic.date
+				? QString::number(userpic.date).toUtf8()
+				: QByteArray(),
+			skipReason ? QByteArray() : FormatFilePath(file),
+		});
+		const auto &bytes = storage.back();
+		items.push_back({
+			BorrowJsonBytes(bytes[0]),
+			BorrowJsonBytes(bytes[1]),
+			BorrowJsonBytes(bytes[2]),
+			skipReason,
+		});
 	}
+	auto block = QByteArray();
+	details::desktop_export_json_userpics_slice(
+		items.data(),
+		items.size(),
+		_context.nesting.size(),
+		_currentNestingHadItem,
+		WriteExportJson,
+		&block);
+	_currentNestingHadItem = true;
 	return _output->writeBlock(block);
 }
 
@@ -2413,54 +2423,47 @@ Result JsonWriter::writeStoriesSlice(const Data::StoriesSlice &data) {
 		return Result::Success();
 	}
 
-	auto block = QByteArray();
+	auto storage = std::vector<std::array<QByteArray, 5>>();
+	auto items = std::vector<details::JsonStorySliceItem>();
+	storage.reserve(data.list.size());
+	items.reserve(data.list.size());
 	for (const auto &story : data.list) {
 		using SkipReason = Data::File::SkipReason;
 		const auto &file = story.file();
 		Assert(!file.relativePath.isEmpty()
 			|| file.skipReason != SkipReason::None);
-		const auto path = [&]() -> Data::Utf8String {
-			switch (file.skipReason) {
-			case SkipReason::Unavailable:
-				return "(Photo unavailable, please try again later)";
-			case SkipReason::FileSize:
-				return "(Photo exceeds maximum size. "
-					"Change data exporting settings to download.)";
-			case SkipReason::FileType:
-				return "(Photo not included. "
-					"Change data exporting settings to download.)";
-			case SkipReason::None: return FormatFilePath(file);
-			}
-			Unexpected("Skip reason while writing story path.");
-		}();
-		block.append(prepareArrayItemStart());
-		block.append(SerializeObject(_context, {
-			{
-				"date",
-				story.date ? SerializeDate(story.date) : QByteArray()
-			},
-			{
-				"date_unixtime",
-				story.date ? SerializeDateRaw(story.date) : QByteArray()
-			},
-			{
-				"expires",
-				story.expires ? SerializeDate(story.expires) : QByteArray()
-			},
-			{
-				"expires_unixtime",
-				story.expires ? SerializeDateRaw(story.expires) : QByteArray()
-			},
-			{
-				"pinned",
-				story.pinned ? "true" : "false"
-			},
-			{
-				"media",
-				SerializeString(path)
-			},
-		}));
+		const auto skipReason = PhotoSkipReason(file.skipReason);
+		storage.push_back({
+			story.date ? LocalIsoDate(story.date) : QByteArray(),
+			story.date
+				? QString::number(story.date).toUtf8()
+				: QByteArray(),
+			story.expires ? LocalIsoDate(story.expires) : QByteArray(),
+			story.expires
+				? QString::number(story.expires).toUtf8()
+				: QByteArray(),
+			skipReason ? QByteArray() : FormatFilePath(file),
+		});
+		const auto &bytes = storage.back();
+		items.push_back({
+			BorrowJsonBytes(bytes[0]),
+			BorrowJsonBytes(bytes[1]),
+			BorrowJsonBytes(bytes[2]),
+			BorrowJsonBytes(bytes[3]),
+			BorrowJsonBytes(bytes[4]),
+			skipReason,
+			std::uint8_t(story.pinned),
+		});
 	}
+	auto block = QByteArray();
+	details::desktop_export_json_stories_slice(
+		items.data(),
+		items.size(),
+		_context.nesting.size(),
+		_currentNestingHadItem,
+		WriteExportJson,
+		&block);
+	_currentNestingHadItem = true;
 	return _output->writeBlock(block);
 }
 

@@ -5047,36 +5047,30 @@ QByteArray HtmlWriter::Wrap::pushPoll(
 		result.append(SerializeString("Anonymous poll"));
 	}
 	result.append(popTag());
-	const auto votes = [](int count) {
-		if (count > 1) {
-			return NumberToString(count) + " votes";
-		} else if (count > 0) {
-			return NumberToString(count) + " vote";
-		}
-		return QByteArray("No votes");
-	};
-	const auto details = [&](const Poll::Answer &answer) {
-		if (!answer.votes) {
-			return QByteArray("");
-		} else if (!answer.my) {
-			return " <span class=\"details\">"
-				+ votes(answer.votes)
-				+ "</span>";
-		}
-		return " <span class=\"details\">"
-			+ votes(answer.votes)
-			+ ", chosen vote</span>";
-	};
+	auto texts = std::vector<QByteArray>();
+	auto rows = std::vector<HtmlRust::PollRow>();
+	texts.reserve(data.answers.size());
+	rows.reserve(data.answers.size());
 	for (const auto &answer : data.answers) {
-		result.append(pushDiv("answer"));
-		result.append("- "
-			+ FormatText(answer.text, internalLinksDomain, relativeLinkBase)
-			+ details(answer));
-		result.append(popTag());
+		const auto &text = texts.emplace_back(FormatText(
+			answer.text,
+			internalLinksDomain,
+			relativeLinkBase));
+		rows.push_back({ text, answer.votes, answer.my });
 	}
-	result.append(pushDiv("total details	"));
-	result.append(votes(data.totalVotes));
-	result.append(popTag());
+	const auto answerOpen = pushDiv("answer");
+	const auto answerClose = popTag();
+	const auto totalOpen = pushDiv("total details	");
+	const auto totalClose = popTag();
+	auto rendered = QByteArray();
+	HtmlRust::tg_export_html_poll_rows(
+		rows.data(),
+		rows.size(),
+		{ answerOpen, answerClose, totalOpen, totalClose },
+		data.totalVotes,
+		&rendered,
+		WriteHtmlBytes);
+	result.append(rendered);
 	result.append(popTag());
 	result.append(popTag());
 	return result;
@@ -5099,16 +5093,28 @@ QByteArray HtmlWriter::Wrap::pushTodoList(
 	result.append(pushDiv("details"));
 	result.append(SerializeString("To-do List"));
 	result.append(popTag());
-	const auto details = [&](const TodoListItem &item) {
-		return QByteArray(""); // #TODO todo
-	};
+	auto texts = std::vector<QByteArray>();
+	auto rows = std::vector<HtmlRust::PollRow>();
+	texts.reserve(data.items.size());
+	rows.reserve(data.items.size());
 	for (const auto &item : data.items) {
-		result.append(pushDiv("answer"));
-		result.append("- "
-			+ FormatText(item.text, internalLinksDomain, relativeLinkBase)
-			+ details(item));
-		result.append(popTag());
+		const auto &text = texts.emplace_back(FormatText(
+			item.text,
+			internalLinksDomain,
+			relativeLinkBase));
+		rows.push_back({ text, 0, false });
 	}
+	const auto answerOpen = pushDiv("answer");
+	const auto answerClose = popTag();
+	auto rendered = QByteArray();
+	HtmlRust::tg_export_html_poll_rows(
+		rows.data(),
+		rows.size(),
+		{ answerOpen, answerClose, {}, {} },
+		0,
+		&rendered,
+		WriteHtmlBytes);
+	result.append(rendered);
 	result.append(popTag());
 	result.append(popTag());
 	return result;
@@ -5120,55 +5126,11 @@ QByteArray HtmlWriter::Wrap::pushGiveaway(
 	auto result = pushDiv("media_wrap clearfix");
 	result.append(pushDiv("media_giveaway"));
 
-	result.append(pushDiv("section_title bold"));
-	result.append((data.quantity > 1)
-		? SerializeString("Giveaway Prizes")
-		: SerializeString("Giveaway Prize"));
-	result.append(popTag());
+	const auto title = pushDiv("section_title bold");
+	const auto titleClose = popTag();
+	const auto body = pushDiv("section_body");
+	const auto bodyClose = popTag();
 
-	{
-		result.append(pushDiv("section_body"));
-		result.append("<b>"
-			+ Data::NumberToString(data.quantity)
-			+ "</b> "
-			+ SerializeString(data.additionalPrize.toUtf8()));
-		result.append(popTag());
-		result.append(pushDiv("section_title bold"));
-		result.append(SerializeString("with"));
-		result.append(popTag());
-	};
-	result.append(pushDiv("section_body"));
-	if (data.credits > 0) {
-		result.append("<b>"
-			+ Data::NumberToString(data.credits)
-			+ (SerializeString(data.credits == 1 ? (" Star") : (" Stars")))
-			+ "</b> " + SerializeString("will be distributed ")
-			+ ((data.quantity == 1)
-				? SerializeString("to ")
-					+ "<b>"
-					+ Data::NumberToString(data.quantity)
-					+ "</b> " + SerializeString("winner.")
-				: SerializeString("among ")
-					+ "<b>"
-					+ Data::NumberToString(data.quantity)
-					+ "</b> " + SerializeString("winners.")));
-	} else {
-		result.append("<b>"
-			+ Data::NumberToString(data.quantity)
-			+ "</b> "
-			+ SerializeString((data.quantity > 1)
-				? "Telegram Premium Subscriptions"
-				: "Telegram Premium Subscription")
-			+ " for <b>" + Data::NumberToString(data.months) + "</b> "
-			+ (data.months > 1 ? "months." : "month."));
-	}
-	result.append(popTag());
-
-	result.append(pushDiv("section_title bold"));
-	result.append(SerializeString("Participants"));
-	result.append(popTag());
-	result.append(pushDiv("section_body"));
-	auto channels = QByteArrayList();
 	auto anyChannel = false;
 	auto anyGroup = false;
 	for (const auto &channel : data.channels) {
@@ -5179,82 +5141,39 @@ QByteArray HtmlWriter::Wrap::pushGiveaway(
 				anyGroup = true;
 			}
 		}
-		channels.append("<b>" + peers.wrapPeerName(channel) + "</b>");
 	}
 
-	const auto participants = [&] {
-		if (data.all && !anyGroup && anyChannel && channels.size() == 1) {
-			return "All subscribers of the channel:";
-		}
-		if (data.all && !anyGroup && anyChannel && channels.size() > 1) {
-			return "All subscribers of the channels:";
-		}
-		if (data.all && anyGroup && !anyChannel && channels.size() == 1) {
-			return "All members of the group:";
-		}
-		if (data.all && anyGroup && !anyChannel && channels.size() > 1) {
-			return "All members of the groups:";
-		}
-		if (data.all && anyGroup && anyChannel && channels.size() == 1) {
-			return "All members of the group:";
-		}
-		if (data.all && anyGroup && anyChannel && channels.size() > 1) {
-			return "All members of the groups and channels:";
-		}
-		if (!data.all && !anyGroup && anyChannel && channels.size() == 1) {
-			return "All users who joined the channel below after this date:";
-		}
-		if (!data.all && !anyGroup && anyChannel && channels.size() > 1) {
-			return "All users who joined the channels below after this date:";
-		}
-		if (!data.all && anyGroup && !anyChannel && channels.size() == 1) {
-			return "All users who joined the group below after this date:";
-		}
-		if (!data.all && anyGroup && !anyChannel && channels.size() > 1) {
-			return "All users who joined the groups below after this date:";
-		}
-		if (!data.all && anyGroup && anyChannel && channels.size() == 1) {
-			return "All users who joined the group below after this date:";
-		}
-		if (!data.all && anyGroup && anyChannel && channels.size() > 1) {
-			return "All users who joined the groups and channels below "
-				"after this date:";
-		}
-		return "";
-	}();
-
-	result.append(SerializeString(participants)) + channels.join(", ");
-	result.append(popTag());
-
-	{
-		const auto &instance = Countries::Instance();
-		auto countries = QStringList();
-		for (const auto &country : data.countries) {
-			const auto name = instance.countryNameByISO2(country);
-			const auto flag = instance.flagEmojiByISO2(country);
-			countries.push_back(flag + QChar(0xA0) + name);
-		}
-
-		if (const auto count = countries.size()) {
-			auto united = countries.front();
-			for (auto i = 1; i != count; ++i) {
-				united = ((i + 1 == count)
-					? u"%1 and %2"_q
-					: u"%1, %2"_q).arg(united, countries[i]);
-			}
-			result.append(pushDiv("section_body"));
-			result.append(
-				SerializeString((u"from %1"_q).arg(united).toUtf8()));
-			result.append(popTag());
-		}
+	const auto &instance = Countries::Instance();
+	auto countries = std::vector<QByteArray>();
+	countries.reserve(data.countries.size());
+	for (const auto &country : data.countries) {
+		const auto name = instance.countryNameByISO2(country);
+		const auto flag = instance.flagEmojiByISO2(country);
+		countries.push_back((flag + QChar(0xA0) + name).toUtf8());
 	}
-	result.append(pushDiv("section_title bold"));
-	result.append(SerializeString("Winners Selection Date"));
-	result.append(popTag());
-	result.append(pushDiv("section_body"));
-	result.append(Data::FormatDateTime(data.untilDate));
-	result.append(popTag());
-
+	const auto spans = std::vector<HtmlRust::Bytes>(
+		countries.begin(), countries.end());
+	const auto additionalPrize = data.additionalPrize.toUtf8();
+	const auto date = Data::FormatDateTime(data.untilDate);
+	auto sections = QByteArray();
+	HtmlRust::tg_export_html_giveaway_start(
+		{ title, titleClose, body, bodyClose },
+		{
+			data.credits,
+			data.quantity,
+			data.months,
+			data.all,
+			anyChannel,
+			anyGroup,
+			data.channels.size(),
+			additionalPrize,
+			date,
+			spans.data(),
+			spans.size(),
+		},
+		&sections,
+		WriteHtmlBytes);
+	result.append(sections);
 	result.append(popTag());
 	result.append(popTag());
 	return result;
@@ -5267,73 +5186,33 @@ QByteArray HtmlWriter::Wrap::pushGiveaway(
 	auto result = pushDiv("media_wrap clearfix");
 	result.append(pushDiv("media_giveaway"));
 
-	result.append(pushDiv("section_title bold"));
-	result.append((data.winnersCount > 1)
-		? SerializeString("Winners Selected!")
-		: SerializeString("Winner Selected!"));
-	result.append(popTag());
+	const auto title = pushDiv("section_title bold");
+	const auto titleClose = popTag();
+	const auto body = pushDiv("section_body");
+	const auto link = wrapMessageLink(data.launchId, "Giveaway");
+	const auto bodyClose = popTag();
 
-	result.append(pushDiv("section_body"));
-	result.append(
-		"<b>" + Data::NumberToString(data.winnersCount) + "</b> "
-		+ SerializeString((data.winnersCount > 1) ? "winners" : "winner")
-		+ " of the "
-		+ wrapMessageLink(data.launchId, "Giveaway")
-		+ " was randomly selected by Telegram.");
-	result.append(popTag());
-
-	result.append(pushDiv("section_title bold"));
-	result.append((data.winnersCount > 1)
-		? SerializeString("Winners")
-		: SerializeString("Winner"));
-	result.append(popTag());
-
-	result.append(pushDiv("section_body"));
-	auto winners = QByteArrayList();
+	auto winners = std::vector<QByteArray>();
+	winners.reserve(data.winners.size());
 	for (const auto &winner : data.winners) {
-		winners.append("<b>" + peers.wrapPeerName(winner) + "</b>");
+		winners.push_back(peers.peerName(winner));
 	}
-	const auto andMore = [&, size = data.winners.size()] {
-		if (data.winnersCount > size) {
-			return SerializeString(" and ")
-				+ Data::NumberToString(data.winnersCount - size)
-				+ SerializeString(" more!");
-		}
-		return QByteArray();
-	}();
-	result.append(winners.join(", ") + andMore);
-	result.append(popTag());
-
-	result.append(pushDiv("section_body"));
-	const auto prize = [&, singleStar = (data.credits == 1)] {
-		if (data.credits && data.winnersCount == 1) {
-			return SerializeString("The winner received ")
-				+ "<b>"
-				+ Data::NumberToString(data.credits)
-				+ "</b>"
-				+ SerializeString(singleStar ? " Star." : " Stars.");
-		} else if (data.credits && data.winnersCount > 1) {
-			return SerializeString("All winners received ")
-				+ "<b>"
-				+ Data::NumberToString(data.credits)
-				+ "</b>"
-				+ SerializeString(singleStar
-					? " Star in total."
-					: " Stars in total.");
-		} else if (data.unclaimedCount) {
-			return SerializeString("Some winners couldn't be selected.");
-		} else if (data.winnersCount == 1) {
-			return SerializeString(
-				"The winner received their gift link in a private message.");
-		} else if (data.winnersCount > 1) {
-			return SerializeString(
-				"All winners received gift links in private messages.");
-		}
-		return QByteArray();
-	}();
-	result.append(prize);
-	result.append(popTag());
-
+	const auto spans = std::vector<HtmlRust::Bytes>(
+		winners.begin(), winners.end());
+	auto sections = QByteArray();
+	HtmlRust::tg_export_html_giveaway_results(
+		{ title, titleClose, body, bodyClose },
+		{
+			data.credits,
+			data.winnersCount,
+			data.unclaimedCount,
+			link,
+			spans.data(),
+			spans.size(),
+		},
+		&sections,
+		WriteHtmlBytes);
+	result.append(sections);
 	result.append(popTag());
 	result.append(popTag());
 	return result;

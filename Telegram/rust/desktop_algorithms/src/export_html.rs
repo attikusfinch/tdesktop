@@ -1,6 +1,8 @@
 mod buttons;
 mod galleries;
+mod giveaways;
 mod lists;
+mod polls;
 mod tables;
 
 use std::{borrow::Cow, ffi::c_void, slice};
