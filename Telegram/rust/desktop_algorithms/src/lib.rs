@@ -30,6 +30,7 @@ mod editor_zoom;
 mod emoji_grid;
 mod emoji_interactions;
 mod emoji_keywords;
+mod emoji_picker_overlay;
 mod emoji_statuses;
 mod emoji_suggestions;
 mod export_dialogs;

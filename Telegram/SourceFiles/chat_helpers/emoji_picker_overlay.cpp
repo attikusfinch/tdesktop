@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "chat_helpers/emoji_picker_overlay.h"
 
 #include "chat_helpers/emoji_keywords.h"
+#include "chat_helpers/emoji_picker_overlay_bridge.h"
 #include "chat_helpers/stickers_list_footer.h"
 #include "core/application.h"
 #include "lang/lang_keys.h"
@@ -72,6 +73,7 @@ private:
 
 	const not_null<EmojiPickerOverlay*> _owner;
 	std::vector<Cell> _cells;
+	EmojiOverlayCells _layout = {};
 	int _hover = -1;
 	int _pressed = -1;
 
@@ -105,7 +107,7 @@ private:
 	const not_null<EmojiPickerOverlay*> _owner;
 	std::vector<EmojiPtr> _emojis;
 	std::vector<Cell> _cells;
-	int _columns = 0;
+	EmojiOverlayCells _layout = {};
 	int _hover = -1;
 	int _pressed = -1;
 
@@ -169,39 +171,33 @@ EmojiPickerOverlay::Strip::Strip(
 void EmojiPickerOverlay::Strip::refresh() {
 	const auto &sel = _owner->_selectedList;
 	const auto &recent = _owner->_recent;
-	const auto item = st::stickersEmojiPickerItemSize;
-	const auto skip = st::stickersEmojiPickerItemSkip;
-	const auto w = width();
-	if (w <= 0 || item <= 0) {
-		_cells.clear();
+	_layout = td_emoji_overlay_cells(
+		width(),
+		height(),
+		st::stickersEmojiPickerItemSize,
+		st::stickersEmojiPickerItemSkip,
+		true);
+	_cells.clear();
+	if (!_layout.columns) {
 		update();
 		return;
 	}
-	const auto capacity = std::max(1, (w + skip) / (item + skip));
 
-	auto order = std::vector<EmojiPtr>();
-	order.reserve(sel.size() + recent.size());
-	for (const auto emoji : sel) {
-		order.push_back(emoji);
-	}
-	for (const auto emoji : recent) {
-		const auto already = std::find(sel.begin(), sel.end(), emoji)
-			!= sel.end();
-		if (!already) {
-			order.push_back(emoji);
-		}
-	}
-	if (int(order.size()) > capacity) {
-		order.resize(capacity);
-	}
-
-	_cells.clear();
-	_cells.reserve(order.size());
-	auto x = 0;
-	const auto y = (height() - item) / 2;
-	for (const auto emoji : order) {
-		_cells.push_back({ emoji, QRect(x, y, item, item) });
-		x += item + skip;
+	auto order = std::vector<EmojiPtr>(std::min(
+		std::size_t(_layout.columns),
+		sel.size() + recent.size()));
+	const auto count = td_emoji_overlay_strip_order(
+		sel.data(),
+		sel.size(),
+		recent.data(),
+		recent.size(),
+		order.data(),
+		order.size());
+	_cells.reserve(count);
+	for (auto i = 0; i != int(count); ++i) {
+		const auto point = td_emoji_overlay_cell_origin(_layout, i);
+		const auto item = _layout.item;
+		_cells.push_back({ order[i], QRect(point.x, point.y, item, item) });
 	}
 	_hover = -1;
 	_pressed = -1;
@@ -209,12 +205,7 @@ void EmojiPickerOverlay::Strip::refresh() {
 }
 
 int EmojiPickerOverlay::Strip::cellAtPoint(QPoint p) const {
-	for (auto i = 0; i != int(_cells.size()); ++i) {
-		if (_cells[i].rect.contains(p)) {
-			return i;
-		}
-	}
-	return -1;
+	return td_emoji_overlay_hit(_layout, int(_cells.size()), p.x(), p.y());
 }
 
 void EmojiPickerOverlay::Strip::updateHover(int index) {
@@ -251,7 +242,7 @@ void EmojiPickerOverlay::Strip::mouseReleaseEvent(QMouseEvent *e) {
 	const auto released = cellAtPoint(e->pos());
 	const auto index = _pressed;
 	_pressed = -1;
-	if (released == index && index >= 0 && index < int(_cells.size())) {
+	if (td_emoji_overlay_activate(index, released, int(_cells.size()))) {
 		_owner->toggleEmoji(_cells[index].emoji, false);
 	}
 }
@@ -284,40 +275,28 @@ void EmojiPickerOverlay::Grid::refresh() {
 }
 
 void EmojiPickerOverlay::Grid::relayoutCells() {
-	const auto item = st::stickersEmojiPickerItemSize;
-	const auto skip = st::stickersEmojiPickerItemSkip;
 	const auto w = width();
-	_columns = std::max(1, (w + skip) / (item + skip));
+	_layout = td_emoji_overlay_cells(
+		w,
+		0,
+		st::stickersEmojiPickerItemSize,
+		st::stickersEmojiPickerItemSkip,
+		false);
 	_cells.clear();
 	_cells.reserve(_emojis.size());
-	auto col = 0;
-	auto row = 0;
-	for (const auto emoji : _emojis) {
-		const auto x = col * (item + skip);
-		const auto y = row * (item + skip);
-		_cells.push_back({ emoji, QRect(x, y, item, item) });
-		if (++col >= _columns) {
-			col = 0;
-			++row;
-		}
+	for (auto i = 0; i != int(_emojis.size()); ++i) {
+		const auto point = td_emoji_overlay_cell_origin(_layout, i);
+		const auto item = _layout.item;
+		_cells.push_back({ _emojis[i], QRect(point.x, point.y, item, item) });
 	}
-	const auto fullRows = row + (col > 0 ? 1 : 0);
-	const auto h = fullRows > 0
-		? (fullRows * item + (fullRows - 1) * skip)
-		: 0;
-	resize(w, h);
+	resize(w, td_emoji_overlay_grid_height(_layout, int(_cells.size())));
 	_hover = -1;
 	_pressed = -1;
 	update();
 }
 
 int EmojiPickerOverlay::Grid::cellAtPoint(QPoint p) const {
-	for (auto i = 0; i != int(_cells.size()); ++i) {
-		if (_cells[i].rect.contains(p)) {
-			return i;
-		}
-	}
-	return -1;
+	return td_emoji_overlay_hit(_layout, int(_cells.size()), p.x(), p.y());
 }
 
 void EmojiPickerOverlay::Grid::updateHover(int index) {
@@ -358,7 +337,7 @@ void EmojiPickerOverlay::Grid::mouseReleaseEvent(QMouseEvent *e) {
 	const auto released = cellAtPoint(e->pos());
 	const auto index = _pressed;
 	_pressed = -1;
-	if (released == index && index >= 0 && index < int(_cells.size())) {
+	if (td_emoji_overlay_activate(index, released, int(_cells.size()))) {
 		_owner->toggleEmoji(_cells[index].emoji, true);
 	}
 }
@@ -367,32 +346,43 @@ void EmojiPickerOverlay::Grid::leaveEventHook(QEvent *e) {
 	updateHover(-1);
 }
 
+namespace {
+
+[[nodiscard]] EmojiOverlayHeights ComputeHeights(
+		int aboutHeight,
+		QMargins shadow,
+		int tail) {
+	const auto &pad = st::stickersEmojiPickerPadding;
+	return td_emoji_overlay_heights(
+		aboutHeight,
+		st::stickersEmojiPickerStripHeight,
+		pad.top(),
+		pad.bottom(),
+		st::stickersEmojiPickerExpandedHeight,
+		shadow.top(),
+		shadow.bottom(),
+		tail);
+}
+
+} // namespace
+
 EmojiPickerOverlay::Metrics EmojiPickerOverlay::EstimateMetrics(
 		const QString &aboutText) {
 	const auto tailHeight = st::stickersEmojiPickerStripBubble.height();
 	const auto shadowExtent = Ui::BoxShadow::ExtendFor(
 		st::stickersEmojiPickerBoxShadow);
-	const auto &pad = st::stickersEmojiPickerPadding;
 	auto about = Ui::FlatLabel(
 		nullptr,
 		aboutText,
 		st::stickersEmojiPickerAbout);
-	const auto collapsedHeight = pad.top()
-		+ about.height()
-		+ st::stickersEmojiPickerStripHeight
-		+ pad.bottom();
-	const auto expandedHeight = collapsedHeight
-		+ st::stickersEmojiPickerExpandedHeight;
-	const auto shadowAndTail = shadowExtent.top()
-		+ shadowExtent.bottom()
-		+ tailHeight;
+	const auto heights = ComputeHeights(about.height(), shadowExtent, tailHeight);
 	return {
 		.shadowExtent = shadowExtent,
 		.tailHeight = tailHeight,
-		.collapsedHeight = collapsedHeight,
-		.expandedHeight = expandedHeight,
-		.totalCollapsedHeight = collapsedHeight + shadowAndTail,
-		.totalExpandedHeight = expandedHeight + shadowAndTail,
+		.collapsedHeight = heights.collapsed,
+		.expandedHeight = heights.expanded,
+		.totalCollapsedHeight = heights.totalCollapsed,
+		.totalExpandedHeight = heights.totalExpanded,
 	};
 }
 
@@ -463,21 +453,23 @@ QMargins EmojiPickerOverlay::shadowExtent() const {
 
 int EmojiPickerOverlay::totalCollapsedHeight() const {
 	const auto ext = _shadow.extend();
-	return collapsedHeight() + ext.top() + ext.bottom() + tailHeight();
+	return ComputeHeights(
+		_about ? _about->height() : 0, ext, tailHeight()).totalCollapsed;
 }
 
 int EmojiPickerOverlay::totalExpandedHeight() const {
 	const auto ext = _shadow.extend();
-	return expandedHeight() + ext.top() + ext.bottom() + tailHeight();
+	return ComputeHeights(
+		_about ? _about->height() : 0, ext, tailHeight()).totalExpanded;
 }
 
 QRect EmojiPickerOverlay::bubbleRect() const {
 	const auto ext = _shadow.extend();
-	return QRect(
-		ext.left(),
-		ext.top(),
-		width() - ext.left() - ext.right(),
-		height() - ext.top() - ext.bottom() - tailHeight());
+	const auto rect = td_emoji_overlay_bubble(
+		width(), height(),
+		ext.left(), ext.top(), ext.right(), ext.bottom(),
+		tailHeight());
+	return QRect(rect.x, rect.y, rect.width, rect.height);
 }
 
 QRect EmojiPickerOverlay::bubbleShownRect() const {
@@ -549,7 +541,8 @@ void EmojiPickerOverlay::refreshGridEmojis() {
 }
 
 void EmojiPickerOverlay::setExpanded(bool expanded) {
-	if (!_allowExpand || _expanded.current() == expanded) {
+	if (!td_emoji_overlay_change_expansion(
+		_allowExpand, _expanded.current(), expanded)) {
 		return;
 	}
 	startExpandAnimation(expanded);
@@ -605,16 +598,11 @@ rpl::producer<bool> EmojiPickerOverlay::expandedValue() const {
 }
 
 int EmojiPickerOverlay::collapsedHeight() const {
-	const auto &pad = st::stickersEmojiPickerPadding;
-	const auto aboutH = _about ? _about->height() : 0;
-	return pad.top()
-		+ aboutH
-		+ st::stickersEmojiPickerStripHeight
-		+ pad.bottom();
+	return ComputeHeights(_about ? _about->height() : 0, {}, 0).collapsed;
 }
 
 int EmojiPickerOverlay::expandedHeight() const {
-	return collapsedHeight() + st::stickersEmojiPickerExpandedHeight;
+	return ComputeHeights(_about ? _about->height() : 0, {}, 0).expanded;
 }
 
 void EmojiPickerOverlay::paintEvent(QPaintEvent *e) {
@@ -663,16 +651,21 @@ void EmojiPickerOverlay::mousePressEvent(QMouseEvent *e) {
 }
 
 void EmojiPickerOverlay::keyPressEvent(QKeyEvent *e) {
-	if (e->key() == Qt::Key_Escape && _expanded.current()) {
-		if (!_query.empty()) {
-			_search->cancel();
-		} else {
-			setExpanded(false);
-		}
-		e->accept();
+	switch (td_emoji_overlay_escape(
+		e->key() == Qt::Key_Escape,
+		_expanded.current(),
+		!_query.empty())) {
+	case EmojiOverlayEscape::Forward:
+		RpWidget::keyPressEvent(e);
 		return;
+	case EmojiOverlayEscape::ClearSearch:
+		_search->cancel();
+		break;
+	case EmojiOverlayEscape::Collapse:
+		setExpanded(false);
+		break;
 	}
-	RpWidget::keyPressEvent(e);
+	e->accept();
 }
 
 int EmojiPickerOverlay::tailHeight() const {
@@ -683,97 +676,80 @@ void EmojiPickerOverlay::relayout() {
 	const auto &pad = st::stickersEmojiPickerPadding;
 	const auto bubble = bubbleRect();
 	const auto bubbleShown = currentShownHeight();
+	const auto contentLeft = bubble.left() + pad.left();
+	const auto contentWidth = bubble.width() - pad.left() - pad.right();
+	const auto aboutTop = bubble.top() + pad.top();
 	if (_about) {
-		_about->resizeToWidth(bubble.width() - pad.left() - pad.right());
-		_about->moveToLeft(bubble.left() + pad.left(), bubble.top() + pad.top());
+		_about->resizeToWidth(contentWidth);
+		_about->moveToLeft(contentLeft, aboutTop);
 	}
-	const auto aboutBottom = _about
-		? (_about->y() + _about->height())
-		: (bubble.top() + pad.top());
-
-	const auto stripTop = aboutBottom;
+	const auto stripTop = _about ? (_about->y() + _about->height()) : aboutTop;
 	const auto stripH = st::stickersEmojiPickerStripHeight;
-	const auto expandSize = _expandButton
-		? _expandButton->width()
-		: 0;
-	const auto expandGap = _expandButton
-		? st::stickersEmojiPickerItemSkip
-		: 0;
-	const auto stripW = bubble.width()
-		- pad.left()
-		- pad.right()
-		- expandSize
-		- expandGap;
-	_strip->setGeometry(bubble.left() + pad.left(), stripTop, stripW, stripH);
+	const auto layout = td_emoji_overlay_layout(
+		contentLeft,
+		contentWidth,
+		stripTop,
+		stripH,
+		_expandButton ? _expandButton->width() : 0,
+		_expandButton ? st::stickersEmojiPickerItemSkip : 0,
+		_search ? st::defaultTabbedSearch.height : 0,
+		_search ? st::stickersEmojiPickerSearchSkip : 0,
+		bubble.top() + bubbleShown,
+		pad.right(),
+		pad.bottom());
+
+	_strip->setGeometry(contentLeft, stripTop, layout.stripWidth, stripH);
 	_strip->refresh();
 
 	if (_expandButton) {
-		const auto bx = bubble.right() + 1 - pad.right() - expandSize;
-		const auto by = stripTop + (stripH - expandSize) / 2;
-		_expandButton->moveToLeft(bx, by);
+		_expandButton->moveToLeft(layout.buttonX, layout.buttonY);
 	}
 
-	const auto contentLeft = bubble.left() + pad.left();
-	const auto contentWidth = bubble.width() - pad.left() - pad.right();
-	const auto bubbleBottom = bubble.top() + bubbleShown;
-	auto contentTop = stripTop + stripH;
 	if (_search) {
-		const auto searchHeight = st::defaultTabbedSearch.height;
 		_search->resizeToWidth(contentWidth);
-		_search->moveToLeft(contentLeft, contentTop);
-		const auto fits = (contentTop + searchHeight + pad.bottom()
-			<= bubbleBottom);
-		if (_search->isHidden() == fits) {
-			_search->setVisible(fits);
-			if (fits && _expanded.current()) {
+		_search->moveToLeft(contentLeft, layout.searchTop);
+		if (_search->isHidden() == layout.searchFits) {
+			_search->setVisible(layout.searchFits);
+			if (layout.searchFits && _expanded.current()) {
 				_search->stealFocus();
 			}
 		}
-		contentTop += searchHeight + st::stickersEmojiPickerSearchSkip;
 	}
 
 	if (_scroll) {
-		const auto scrollTop = contentTop;
-		const auto scrollH = std::max(
-			0,
-			bubbleBottom - scrollTop - pad.bottom());
-		const auto scrollAreaWidth = contentWidth + pad.right();
 		_scroll->setGeometry(
 			contentLeft,
-			scrollTop,
-			scrollAreaWidth,
-			scrollH);
+			layout.scrollTop,
+			layout.scrollWidth,
+			layout.scrollHeight);
 		if (_grid) {
 			_grid->resizeGetHeight(contentWidth);
 		}
 		if (_notFound) {
-			_notFound->setVisible(_nothingFound && (scrollH > 0));
+			_notFound->setVisible(_nothingFound && (layout.scrollHeight > 0));
 			_notFound->resizeToWidth(contentWidth);
 			_notFound->moveToLeft(
 				contentLeft,
-				scrollTop + (scrollH - _notFound->height()) / 2);
+				td_emoji_overlay_empty_label_top(
+					layout.scrollTop,
+					layout.scrollHeight,
+					_notFound->height()));
 		}
 	}
 }
 
 void EmojiPickerOverlay::toggleEmoji(EmojiPtr emoji, bool fromGrid) {
-	if (!emoji) {
+	const auto index = td_emoji_overlay_selection(
+		_selectedList.data(), _selectedList.size(), emoji, _maxSelected);
+	if (index == kEmojiOverlayReject) {
 		return;
-	}
-	const auto it = std::find(
-		_selectedList.begin(),
-		_selectedList.end(),
-		emoji);
-	if (it != _selectedList.end()) {
-		_selectedList.erase(it);
-	} else {
-		if (_maxSelected > 0 && int(_selectedList.size()) >= _maxSelected) {
-			return;
-		}
+	} else if (index == kEmojiOverlayAppend) {
 		_selectedList.push_back(emoji);
+	} else {
+		_selectedList.erase(_selectedList.begin() + index);
 	}
 	notifySelectionChanged();
-	if (fromGrid && _query.empty()) {
+	if (td_emoji_overlay_collapse_after_pick(fromGrid, !_query.empty())) {
 		setExpanded(false);
 	}
 }
