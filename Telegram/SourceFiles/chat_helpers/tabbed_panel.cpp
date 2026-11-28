@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "chat_helpers/tabbed_panel.h"
 
+#include "chat_helpers/tabbed_panel_bridge.h"
+
 #include "base/options.h"
 #include "chat_helpers/tabbed_selector.h"
 #include "core/application.h"
@@ -23,8 +25,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace ChatHelpers {
 namespace {
 
-constexpr auto kHideTimeoutMs = 300;
-constexpr auto kDelayedHideTimeoutMs = 3000;
+using namespace TabbedPanelBridge;
 
 base::options::toggle TabbedPanelShowOnClick({
 	.id = kOptionTabbedPanelShowOnClick,
@@ -106,8 +107,10 @@ TabbedPanel::TabbedPanel(
 
 	_selector->checkForHide(
 	) | rpl::on_next([=] {
-		if (!rect().contains(mapFromGlobal(QCursor::pos()))) {
-			_hideTimer.callOnce(kDelayedHideTimeoutMs);
+		const auto delay = tdesktop_tabbed_panel_cursor_delay(
+			rect().contains(mapFromGlobal(QCursor::pos())));
+		if (delay != kSkipLeave) {
+			_hideTimer.callOnce(delay);
 		}
 	}, lifetime());
 
@@ -134,7 +137,9 @@ TabbedPanel::TabbedPanel(
 
 	macWindowDeactivateEvents(
 	) | rpl::filter([=] {
-		return !isHidden() && !preventAutoHide();
+		const auto hidden = isHidden();
+		return tdesktop_tabbed_panel_can_hide(
+			hidden, !hidden && preventAutoHide());
 	}) | rpl::on_next([=] {
 		hideAnimated();
 	}, lifetime());
@@ -150,7 +155,8 @@ not_null<TabbedSelector*> TabbedPanel::selector() const {
 }
 
 void TabbedPanel::moveBottomRight(int bottom, int right) {
-	const auto isNew = (_bottom != bottom || _right != right);
+	const auto isNew = tdesktop_tabbed_panel_reposition(
+		_bottom, _right, bottom, right);
 	_bottom = bottom;
 	_right = right;
 	// If the panel is already shown, update the position.
@@ -162,7 +168,8 @@ void TabbedPanel::moveBottomRight(int bottom, int right) {
 }
 
 void TabbedPanel::moveTopRight(int top, int right) {
-	const auto isNew = (_top != top || _right != right);
+	const auto isNew = tdesktop_tabbed_panel_reposition(
+		_top, _right, top, right);
 	_top = top;
 	_right = right;
 	// If the panel is already shown, update the position.
@@ -193,29 +200,26 @@ void TabbedPanel::setDropDown(bool dropDown) {
 }
 
 void TabbedPanel::updateContentHeight() {
-	auto addedHeight = innerPadding().top() + innerPadding().bottom();
-	auto marginsHeight = _selector->marginTop() + _selector->marginBottom();
-	auto availableHeight = _dropDown
-		? (parentWidget()->height() - _top - marginsHeight)
-		: (_bottom - marginsHeight);
-	const auto wanted = int(base::SafeRound(_heightRatio * availableHeight));
-	auto wantedContentHeight = wanted - addedHeight;
-	auto contentHeight = marginsHeight + std::clamp(
-		wantedContentHeight,
+	const auto padding = innerPadding();
+	const auto margins = _selector->marginTop() + _selector->marginBottom();
+	const auto geometry = tdesktop_tabbed_panel_geometry(
+		_dropDown,
+		_dropDown ? parentWidget()->height() : 0,
+		_dropDown ? _top : _bottom,
+		padding.top() + padding.bottom(),
+		margins,
+		_heightRatio,
 		_minContentHeight,
-		_maxContentHeight);
-	auto resultTop = _dropDown
-		? _top
-		: (_bottom - addedHeight - contentHeight);
-	if (contentHeight == _contentHeight) {
-		move(x(), resultTop);
+		_maxContentHeight,
+		_contentHeight);
+	if (!geometry.resize) {
+		move(x(), geometry.top);
 		return;
 	}
 
-	_contentHeight = contentHeight;
-
+	_contentHeight = geometry.contentHeight;
 	resize(QRect(0, 0, innerRect().width(), _contentHeight).marginsAdded(innerPadding()).size());
-	move(x(), resultTop);
+	move(x(), geometry.top);
 
 	_selector->resize(innerRect().width(), _contentHeight);
 
@@ -255,10 +259,9 @@ void TabbedPanel::paintEvent(QPaintEvent *e) {
 
 void TabbedPanel::moveHorizontally() {
 	const auto padding = innerPadding();
-	const auto width = innerRect().width() + padding.left() + padding.right();
-	const auto right = std::max(
-		parentWidget()->width() - std::max(_right, width),
-		0);
+	const auto innerWidth = innerRect().width();
+	const auto right = tdesktop_tabbed_panel_right(
+		parentWidget()->width(), _right, innerWidth, padding.left(), padding.right());
 	moveToRight(right, y());
 	updateContentHeight();
 }
@@ -274,13 +277,17 @@ bool TabbedPanel::preventAutoHide() const {
 
 void TabbedPanel::leaveEventHook(QEvent *e) {
 	Core::App().unregisterLeaveSubscription(this);
-	if (preventAutoHide()) {
+	const auto blocked = preventAutoHide();
+	const auto animating = !blocked
+		&& (_a_show.animating() || _a_opacity.animating());
+	const auto delay = tdesktop_tabbed_panel_leave_delay(
+		blocked, animating, false, false);
+	if (delay == kSkipLeave) {
 		return;
-	}
-	if (_a_show.animating() || _a_opacity.animating()) {
+	} else if (delay == kHideNow) {
 		hideAnimated();
 	} else {
-		_hideTimer.callOnce(kHideTimeoutMs);
+		_hideTimer.callOnce(delay);
 	}
 	return RpWidget::leaveEventHook(e);
 }
@@ -290,18 +297,15 @@ void TabbedPanel::otherEnter() {
 }
 
 void TabbedPanel::otherLeave() {
-	if (preventAutoHide()) {
-		return;
-	}
-
-	if (_a_opacity.animating()) {
+	const auto blocked = preventAutoHide();
+	const auto animating = !blocked && _a_opacity.animating();
+	// With animations disabled, allow cursor travel past emoji suggestions.
+	const auto delay = tdesktop_tabbed_panel_leave_delay(
+		blocked, animating, true, !blocked && !animating && anim::Disabled());
+	if (delay == kHideNow) {
 		hideByTimerOrLeave();
-	} else {
-		// In case of animations disabled add some delay before hiding.
-		// Otherwise if emoji suggestions panel is shown in between
-		// (z-order wise) the emoji toggle button and tabbed panel,
-		// we won't be able to move cursor from the button to the panel.
-		_hideTimer.callOnce(anim::Disabled() ? kHideTimeoutMs : 0);
+	} else if (delay != kSkipLeave) {
+		_hideTimer.callOnce(delay);
 	}
 }
 
@@ -319,19 +323,26 @@ void TabbedPanel::hideFast() {
 
 void TabbedPanel::opacityAnimationCallback() {
 	update();
-	if (!_a_opacity.animating()) {
-		if (_hiding) {
-			_hiding = false;
-			hideFinished();
-		} else if (!_a_show.animating()) {
-			showChildren();
-			_selector->afterShown();
-		}
+	const auto opacityAnimating = _a_opacity.animating();
+	const auto hiding = _hiding;
+	const auto showAnimating = !opacityAnimating && !hiding && _a_show.animating();
+	switch (tdesktop_tabbed_panel_opacity(opacityAnimating, hiding, showAnimating)) {
+	case Opacity::Hidden:
+		_hiding = false;
+		hideFinished();
+		break;
+	case Opacity::Shown:
+		showChildren();
+		_selector->afterShown();
+		break;
+	case Opacity::Pending:
+		break;
 	}
 }
 
 void TabbedPanel::hideByTimerOrLeave() {
-	if (isHidden() || preventAutoHide()) {
+	const auto hidden = isHidden();
+	if (!tdesktop_tabbed_panel_can_hide(hidden, !hidden && preventAutoHide())) {
 		return;
 	}
 	hideAnimated();
@@ -427,7 +438,7 @@ QImage TabbedPanel::grabForAnimation() {
 }
 
 void TabbedPanel::hideAnimated() {
-	if (isHidden() || _hiding) {
+	if (!tdesktop_tabbed_panel_can_hide(isHidden(), _hiding)) {
 		return;
 	}
 
@@ -444,7 +455,7 @@ void TabbedPanel::hideAnimated() {
 }
 
 void TabbedPanel::toggleAnimated() {
-	if (isHidden() || _hiding || _hideAfterSlide) {
+	if (tdesktop_tabbed_panel_toggle_show(isHidden(), _hiding, _hideAfterSlide)) {
 		showAnimated();
 	} else {
 		hideAnimated();
@@ -468,27 +479,31 @@ void TabbedPanel::showAnimated() {
 }
 
 void TabbedPanel::showStarted() {
-	if (_shouldFinishHide) {
-		return;
-	}
-	if (isHidden()) {
+	switch (tdesktop_tabbed_panel_show(
+			_shouldFinishHide, !_shouldFinishHide && isHidden(), _hiding)) {
+	case Show::Open:
 		_selector->showStarted();
 		moveHorizontally();
 		raise();
 		show();
 		startShowAnimation();
-	} else if (_hiding) {
+		break;
+	case Show::Reverse:
 		startOpacityAnimation(false);
+		break;
+	case Show::Skip:
+		break;
 	}
 }
 
 bool TabbedPanel::eventFilter(QObject *obj, QEvent *e) {
-	if (TabbedPanelShowOnClick.value()) {
-		return false;
-	} else if (e->type() == QEvent::Enter) {
-		otherEnter();
-	} else if (e->type() == QEvent::Leave) {
-		otherLeave();
+	const auto clickOnly = TabbedPanelShowOnClick.value();
+	const auto type = clickOnly ? QEvent::None : e->type();
+	switch (tdesktop_tabbed_panel_hover(
+			clickOnly, type == QEvent::Enter, type == QEvent::Leave)) {
+	case Hover::Enter: otherEnter(); break;
+	case Hover::Leave: otherLeave(); break;
+	case Hover::Ignore: break;
 	}
 	return false;
 }
@@ -512,13 +527,28 @@ QRect TabbedPanel::innerRect() const {
 }
 
 bool TabbedPanel::overlaps(const QRect &globalRect) const {
-	if (isHidden() || !_cache.isNull()) return false;
+	const auto hidden = isHidden();
+	if (!tdesktop_tabbed_panel_can_hide(hidden, !hidden && !_cache.isNull())) {
+		return false;
+	}
 
-	auto testRect = QRect(mapFromGlobal(globalRect.topLeft()), globalRect.size());
-	auto inner = rect().marginsRemoved(st::emojiPanMargins);
-	const auto radius = st::emojiPanRadius;
-	return inner.marginsRemoved(QMargins(radius, 0, radius, 0)).contains(testRect)
-		|| inner.marginsRemoved(QMargins(0, radius, 0, radius)).contains(testRect);
+	struct Rectangles {
+		QRect test;
+		QRect inner;
+	};
+	const auto rectangles = Rectangles{
+		QRect(mapFromGlobal(globalRect.topLeft()), globalRect.size()),
+		innerRect(),
+	};
+	return tdesktop_tabbed_panel_overlap(
+		st::emojiPanRadius,
+		&rectangles,
+		[](const void *context, int horizontal, int vertical) {
+			const auto &rects = *static_cast<const Rectangles*>(context);
+			return rects.inner.marginsRemoved(
+				QMargins(horizontal, vertical, horizontal, vertical)
+			).contains(rects.test);
+		});
 }
 
 TabbedPanel::~TabbedPanel() {
