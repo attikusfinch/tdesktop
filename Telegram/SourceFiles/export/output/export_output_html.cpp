@@ -5102,6 +5102,21 @@ QByteArray HtmlWriter::Wrap::pushGiveaway(
 	return result;
 }
 
+void WriteMessageMediaCard(
+		void *context,
+		const HtmlRust::MessageMediaCard *card) {
+	const auto result = static_cast<MediaData*>(context);
+	result->title = QByteArray(card->title.data, qsizetype(card->title.size));
+	result->description = QByteArray(
+		card->description.data,
+		qsizetype(card->description.size));
+	result->status = QByteArray(card->status.data, qsizetype(card->status.size));
+	result->classes = QByteArray(card->classes.data, qsizetype(card->classes.size));
+	result->link = QString::fromUtf8(QByteArray(
+		card->link.data,
+		qsizetype(card->link.size)));
+}
+
 MediaData HtmlWriter::Wrap::prepareMediaData(
 		const Data::Message &message,
 		const QString &basePath,
@@ -5150,62 +5165,50 @@ MediaData HtmlWriter::Wrap::prepareMediaData(
 			HtmlRust::DocumentMediaMode::Message,
 			message.media.ttl != 0);
 	}, [&](const SharedContact &data) {
-		result.title = data.info.firstName + ' ' + data.info.lastName;
-		result.classes = "media_contact";
-		result.status = FormatPhoneNumber(data.info.phoneNumber);
-		if (!data.vcard.content.isEmpty()) {
-			result.status += " - vCard";
+		if (HtmlRust::tg_export_html_message_contact({
+			.firstName = data.info.firstName,
+			.lastName = data.info.lastName,
+			.phone = FormatPhoneNumber(data.info.phoneNumber),
+			.hasVcard = !data.vcard.content.isEmpty(),
+		}, &result, WriteMessageMediaCard)) {
 			result.link = data.vcard.relativePath;
 		}
 	}, [&](const GeoPoint &data) {
-		if (message.media.ttl) {
-			result.classes = "media_live_location";
-			result.title = "Live location";
-			result.status = "";
-		} else {
-			result.classes = "media_location";
-			result.title = "Location";
-		}
-		if (data.valid) {
-			const auto latitude = NumberToString(data.latitude);
-			const auto longitude = NumberToString(data.longitude);
-			const auto coords = latitude + ',' + longitude;
-			result.status = latitude + ", " + longitude;
-			result.link = "https://maps.google.com/maps?q="
-				+ coords
-				+ "&ll="
-				+ coords
-				+ "&z=16";
-		}
+		const auto latitude = data.valid
+			? NumberToString(data.latitude)
+			: QByteArray();
+		const auto longitude = data.valid
+			? NumberToString(data.longitude)
+			: QByteArray();
+		HtmlRust::tg_export_html_message_location({
+			.point = { latitude, longitude, data.valid },
+			.live = message.media.ttl != 0,
+		}, &result, WriteMessageMediaCard);
 	}, [&](const Venue &data) {
-		result.classes = "media_venue";
-		result.title = data.title;
-		result.description = data.address;
-		if (data.point.valid) {
-			const auto latitude = NumberToString(data.point.latitude);
-			const auto longitude = NumberToString(data.point.longitude);
-			const auto coords = latitude + ',' + longitude;
-			result.link = "https://maps.google.com/maps?q="
-				+ coords
-				+ "&ll="
-				+ coords
-				+ "&z=16";
-		}
+		const auto &point = data.point;
+		const auto latitude = point.valid
+			? NumberToString(point.latitude)
+			: QByteArray();
+		const auto longitude = point.valid
+			? NumberToString(point.longitude)
+			: QByteArray();
+		HtmlRust::tg_export_html_message_venue({
+			.point = { latitude, longitude, point.valid },
+			.title = data.title,
+			.address = data.address,
+		}, &result, WriteMessageMediaCard);
 	}, [&](const Game &data) {
-		result.classes = "media_game";
-		result.title = data.title;
-		result.description = data.description;
-		if (data.botId != 0 && !data.shortName.isEmpty()) {
-			const auto bot = peers.user(data.botId);
-			if (bot.isBot && !bot.username.isEmpty()) {
-				const auto link = internalLinksDomain.toUtf8()
-					+ bot.username
-					+ "?game="
-					+ data.shortName;
-				result.link = link;
-				result.status = link;
-			}
-		}
+		const auto bot = (data.botId != 0 && !data.shortName.isEmpty())
+			? &peers.user(data.botId)
+			: nullptr;
+		HtmlRust::tg_export_html_message_game({
+			.title = data.title,
+			.description = data.description,
+			.domain = internalLinksDomain.toUtf8(),
+			.username = bot ? HtmlRust::Bytes(bot->username) : HtmlRust::Bytes(),
+			.shortName = data.shortName,
+			.isBot = bot && bot->isBot,
+		}, &result, WriteMessageMediaCard);
 	}, [&](const Invoice &data) {
 		result.classes = "media_invoice";
 		result.title = data.title;
@@ -6309,89 +6312,58 @@ Result HtmlWriter::writeDialogEnd() {
 	}
 
 	using Type = Data::DialogInfo::Type;
-	const auto TypeString = [](Type type) {
-		switch (type) {
-		case Type::Unknown: return "unknown";
-		case Type::Self:
-		case Type::Replies:
-		case Type::VerifyCodes:
-		case Type::Personal: return "private";
-		case Type::Bot: return "bot";
-		case Type::PrivateGroup:
-		case Type::PrivateSupergroup:
-		case Type::PublicSupergroup: return "group";
-		case Type::PrivateChannel:
-		case Type::PublicChannel: return "channel";
-		}
-		Unexpected("Dialog type in TypeString.");
-	};
-	const auto DeletedString = [](Type type) {
-		switch (type) {
-		case Type::Unknown:
-		case Type::Self:
-		case Type::Replies:
-		case Type::VerifyCodes:
-		case Type::Personal:
-		case Type::Bot: return "Deleted Account";
-		case Type::PrivateGroup:
-		case Type::PrivateSupergroup:
-		case Type::PublicSupergroup: return "Deleted Group";
-		case Type::PrivateChannel:
-		case Type::PublicChannel: return "Deleted Channel";
-		}
-		Unexpected("Dialog type in TypeString.");
-	};
-	const auto NameString = [](
-			const Data::DialogInfo &dialog) -> QByteArray {
-		if (dialog.type == Type::Self) {
-			return "Saved messages";
-		} else if (dialog.type == Type::Replies) {
-			return "Replies";
-		} else if (dialog.type == Type::VerifyCodes) {
-			return "Verification Codes";
-		}
-		return dialog.name;
-	};
-	const auto LastNameString = [](
-			const Data::DialogInfo &dialog) -> QByteArray {
-		if (dialog.type != Type::Personal && dialog.type != Type::Bot) {
-			return {};
-		}
-		return dialog.lastName;
-	};
-	const auto CountString = [](int count, bool outgoing) -> QByteArray {
-		if (count == 1) {
-			return outgoing ? "1 outgoing message" : "1 message";
-		} else if (!count) {
-			return outgoing ? "No outgoing messages" : "No messages";
-		}
-		return Data::NumberToString(count)
-			+ (outgoing ? " outgoing messages" : " messages");
-	};
-	auto userpic = UserpicData{
-		((_dialog.type == Type::Self
-			|| _dialog.type == Type::Replies
-			|| _dialog.type == Type::VerifyCodes)
-			? kSavedMessagesColorIndex
-			: Data::PeerColorIndex(_dialog.peerId)),
-		kEntryUserpicSize
-	};
-	userpic.firstName = NameString(_dialog);
-	userpic.lastName = LastNameString(_dialog);
+	static_assert(std::uint32_t(Type::Unknown) == 0);
+	static_assert(std::uint32_t(Type::Self) == 1);
+	static_assert(std::uint32_t(Type::Replies) == 2);
+	static_assert(std::uint32_t(Type::VerifyCodes) == 3);
+	static_assert(std::uint32_t(Type::Personal) == 4);
+	static_assert(std::uint32_t(Type::Bot) == 5);
+	static_assert(std::uint32_t(Type::PrivateGroup) == 6);
+	static_assert(std::uint32_t(Type::PrivateSupergroup) == 7);
+	static_assert(std::uint32_t(Type::PublicSupergroup) == 8);
+	static_assert(std::uint32_t(Type::PrivateChannel) == 9);
+	static_assert(std::uint32_t(Type::PublicChannel) == 10);
 
-	const auto result = validateDialogsMode(_dialog.isLeftChannel);
-	if (!result) {
-		return result;
-	}
+	auto result = Result::Success();
+	auto write = [&](const HtmlRust::DialogCardPlan &plan) {
+		const auto bytes = [](HtmlRust::Bytes value) {
+			return QByteArray::fromRawData(value.data, qsizetype(value.size));
+		};
+		auto userpic = UserpicData{
+			(plan.savedMessagesColor
+				? kSavedMessagesColorIndex
+				: Data::PeerColorIndex(_dialog.peerId)),
+			kEntryUserpicSize
+		};
+		userpic.firstName = plan.firstNameOverride.size
+			? bytes(plan.firstNameOverride)
+			: _dialog.name;
+		if (plan.useLastName) {
+			userpic.lastName = _dialog.lastName;
+		}
 
-	return _chats->writeBlock(_chats->pushListEntry(
-		userpic,
-		ComposeName(userpic, DeletedString(_dialog.type)),
-		CountString(_messagesCount, _dialog.onlyMyMessages),
-		TypeString(_dialog.type),
-		(_messagesCount > 0
-			? (_dialog.relativePath + "messages.html")
-			: QString())));
+		result = validateDialogsMode(_dialog.isLeftChannel);
+		if (!result) {
+			return;
+		}
+		if (!plan.typeLabel.size) {
+			Unexpected("Dialog type in TypeString.");
+		}
+		result = _chats->writeBlock(_chats->pushListEntry(
+			userpic,
+			ComposeName(userpic, bytes(plan.fallbackName)),
+			bytes(plan.countText),
+			bytes(plan.typeLabel),
+			(plan.link ? (_dialog.relativePath + "messages.html") : QString())));
+	};
+	HtmlRust::tg_export_html_plan_dialog_card({
+		.type = std::uint32_t(_dialog.type),
+		.count = _messagesCount,
+		.outgoing = std::uint8_t(_dialog.onlyMyMessages),
+	}, &write, [](void *context, const HtmlRust::DialogCardPlan *plan) {
+		(*static_cast<decltype(write)*>(context))(*plan);
+	});
+	return result;
 }
 
 Result HtmlWriter::validateDialogsMode(bool isLeftChannel) {

@@ -7,6 +7,7 @@ mod embeds;
 mod giveaways;
 mod keyboards;
 mod lists;
+mod message_media;
 mod other_data;
 mod poll_todos;
 mod reactions;

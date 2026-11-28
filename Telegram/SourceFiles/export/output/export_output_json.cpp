@@ -2027,57 +2027,99 @@ QByteArray SerializeMessage(
 			appendFields,
 			&values);
 	}, [&](const SharedContact &data) {
-		pushBare("contact_information", SerializeObject(context, {
-			{ "first_name", SerializeString(data.info.firstName) },
-			{ "last_name", SerializeString(data.info.lastName) },
-			{
-				"phone_number",
-				SerializeString(FormatPhoneNumber(data.info.phoneNumber))
-			}
-		}));
-		if (!data.vcard.content.isEmpty()) {
-			pushPath(data.vcard, "contact_vcard");
-			push("contact_vcard_file_size", data.vcard.size);
-		}
+		const auto phone = FormatPhoneNumber(data.info.phoneNumber);
+		const auto hasVcard = !data.vcard.content.isEmpty();
+		const auto path = hasVcard ? formatPath(data.vcard) : QByteArray();
+		const auto size = hasVcard
+			? NumberToString(data.vcard.size)
+			: QByteArray();
+		const auto input = details::JsonMessageSharedContact{
+			BorrowJsonBytes(data.info.firstName),
+			BorrowJsonBytes(data.info.lastName),
+			BorrowJsonBytes(phone),
+			BorrowJsonBytes(path),
+			BorrowJsonBytes(size),
+			context.nesting.size(),
+		};
+		details::desktop_export_json_message_shared_contact(
+			&input,
+			appendFields,
+			&values);
 	}, [&](const GeoPoint &data) {
-		pushBare(
-			"location_information",
-			data.valid ? SerializeObject(context, {
-			{ "latitude", NumberToString(data.latitude) },
-			{ "longitude", NumberToString(data.longitude) },
-			}) : QByteArray("null"));
-		pushTTL("live_location_period_seconds");
+		const auto latitude = data.valid
+			? NumberToString(data.latitude)
+			: QByteArray();
+		const auto longitude = data.valid
+			? NumberToString(data.longitude)
+			: QByteArray();
+		const auto ttl = message.media.ttl
+			? NumberToString(message.media.ttl)
+			: QByteArray();
+		const auto input = details::JsonMessageGeoPoint{
+			BorrowJsonBytes(latitude),
+			BorrowJsonBytes(longitude),
+			BorrowJsonBytes(ttl),
+			context.nesting.size(),
+		};
+		details::desktop_export_json_message_geo_point(
+			&input,
+			appendFields,
+			&values);
 	}, [&](const Venue &data) {
-		push("place_name", data.title);
-		push("address", data.address);
-		if (data.point.valid) {
-			pushBare("location_information", SerializeObject(context, {
-				{ "latitude", NumberToString(data.point.latitude) },
-				{ "longitude", NumberToString(data.point.longitude) },
-			}));
-		}
+		const auto latitude = data.point.valid
+			? NumberToString(data.point.latitude)
+			: QByteArray();
+		const auto longitude = data.point.valid
+			? NumberToString(data.point.longitude)
+			: QByteArray();
+		const auto input = details::JsonMessageVenue{
+			BorrowJsonBytes(data.title),
+			BorrowJsonBytes(data.address),
+			BorrowJsonBytes(latitude),
+			BorrowJsonBytes(longitude),
+			context.nesting.size(),
+		};
+		details::desktop_export_json_message_venue(
+			&input,
+			appendFields,
+			&values);
 	}, [&](const Game &data) {
-		push("game_title", data.title);
-		push("game_description", data.description);
+		auto link = QByteArray();
 		if (data.botId != 0 && !data.shortName.isEmpty()) {
 			const auto bot = user(data.botId);
 			if (bot.isBot && !bot.username.isEmpty()) {
-				push("game_link", internalLinksDomain.toUtf8()
+				link = internalLinksDomain.toUtf8()
 					+ bot.username
 					+ "?game="
-					+ data.shortName);
+					+ data.shortName;
 			}
 		}
+		const auto input = details::JsonMessageGame{
+			BorrowJsonBytes(data.title),
+			BorrowJsonBytes(data.description),
+			BorrowJsonBytes(link),
+		};
+		details::desktop_export_json_message_game(
+			&input,
+			appendFields,
+			&values);
 	}, [&](const Invoice &data) {
-		push("invoice_information", SerializeObject(context, {
-			{ "title", SerializeString(data.title) },
-			{ "description", SerializeString(data.description) },
-			{ "amount", NumberToString(data.amount) },
-			{ "currency", SerializeString(data.currency) },
-			{ "receipt_message_id", (data.receiptMsgId
-				? NumberToString(data.receiptMsgId)
-				: QByteArray()) }
-		}));
+		const auto amount = NumberToString(data.amount);
+		const auto receipt = data.receiptMsgId
+			? NumberToString(data.receiptMsgId)
+			: QByteArray();
+		const auto input = details::JsonMessageInvoice{
+			BorrowJsonBytes(data.title),
+			BorrowJsonBytes(data.description),
+			BorrowJsonBytes(amount),
+			BorrowJsonBytes(data.currency),
+			BorrowJsonBytes(receipt),
+			context.nesting.size(),
+		};
+		details::desktop_export_json_message_invoice(
+			&input,
+			appendFields,
+			&values);
 	}, [&](const Poll &data) {
 		context.nesting.push_back(Context::kObject);
 		context.nesting.push_back(Context::kArray);

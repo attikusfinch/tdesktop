@@ -394,6 +394,45 @@ struct JsonPaidMessagesPrice {
 	std::uint8_t broadcastAllowed;
 };
 
+struct JsonMessageSharedContact {
+	JsonBytes firstName;
+	JsonBytes lastName;
+	JsonBytes phoneNumber;
+	JsonBytes vcardPath;
+	JsonBytes vcardSize;
+	std::size_t depth;
+};
+
+struct JsonMessageGeoPoint {
+	JsonBytes latitude;
+	JsonBytes longitude;
+	JsonBytes ttl;
+	std::size_t depth;
+};
+
+struct JsonMessageVenue {
+	JsonBytes title;
+	JsonBytes address;
+	JsonBytes latitude;
+	JsonBytes longitude;
+	std::size_t depth;
+};
+
+struct JsonMessageGame {
+	JsonBytes title;
+	JsonBytes description;
+	JsonBytes link;
+};
+
+struct JsonMessageInvoice {
+	JsonBytes title;
+	JsonBytes description;
+	JsonBytes amount;
+	JsonBytes currency;
+	JsonBytes receiptMsgId;
+	std::size_t depth;
+};
+
 struct JsonRichNode {
 	JsonBytes text;
 	JsonBytes additional;
@@ -642,6 +681,30 @@ void desktop_export_json_paid_messages_refund(
 
 void desktop_export_json_paid_messages_price_change(
 	const JsonPaidMessagesPrice *input,
+	JsonWriteFields write,
+	void *context) noexcept;
+void desktop_export_json_message_shared_contact(
+	const JsonMessageSharedContact *input,
+	JsonWriteFields write,
+	void *context) noexcept;
+
+void desktop_export_json_message_geo_point(
+	const JsonMessageGeoPoint *input,
+	JsonWriteFields write,
+	void *context) noexcept;
+
+void desktop_export_json_message_venue(
+	const JsonMessageVenue *input,
+	JsonWriteFields write,
+	void *context) noexcept;
+
+void desktop_export_json_message_game(
+	const JsonMessageGame *input,
+	JsonWriteFields write,
+	void *context) noexcept;
+
+void desktop_export_json_message_invoice(
+	const JsonMessageInvoice *input,
 	JsonWriteFields write,
 	void *context) noexcept;
 void desktop_export_json_item_start(

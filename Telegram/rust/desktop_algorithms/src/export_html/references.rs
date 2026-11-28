@@ -133,15 +133,7 @@ pub unsafe extern "C" fn tg_export_html_plan_map_reference(
         let latitude = unsafe { input.latitude_text.read() };
         let longitude = unsafe { input.longitude_text.read() };
         let status = [latitude, b", ", longitude].concat();
-        let joined = [latitude, b",", longitude].concat();
-        let target = [
-            b"https://maps.google.com/maps?q=".as_slice(),
-            &joined,
-            b"&ll=",
-            &joined,
-            b"&z=16",
-        ]
-        .concat();
+        let target = super::message_media::map_url(latitude, longitude);
         unsafe {
             write(status_context, status.as_ptr(), status.len());
             write(target_context, target.as_ptr(), target.len());
