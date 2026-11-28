@@ -21,9 +21,32 @@ pub struct TextPart {
     kind: u8,
 }
 
+#[repr(C)]
+pub struct RichNode {
+    text: Bytes,
+    additional: Bytes,
+    id: u64,
+    subtree_size: u64,
+    first_extra: u64,
+    extra_count: u64,
+    width: i32,
+    height: i32,
+    kind: u8,
+    date_flags: u8,
+}
+
+#[derive(Clone, Copy)]
+struct RichTree<'a> {
+    nodes: &'a [RichNode],
+    extras: &'a [Field],
+}
+
+#[derive(Clone, Copy)]
 enum Value<'a> {
     Raw(&'a [u8]),
     String(&'a [u8]),
+    Rich(RichTree<'a>),
+    RichArray(RichTree<'a>),
 }
 
 type Write = extern "C" fn(*mut c_void, *const u8, usize);
@@ -117,6 +140,8 @@ fn append_object<'a>(
         match value {
             Value::Raw(bytes) => output.extend_from_slice(bytes),
             Value::String(bytes) => append_string(output, bytes),
+            Value::Rich(tree) => append_rich_text(output, depth + 1, tree, false),
+            Value::RichArray(tree) => append_rich_texts(output, depth + 1, tree),
         }
     });
 }
@@ -276,5 +301,203 @@ pub extern "C" fn desktop_export_json_close(
 ) {
     let mut output = Vec::with_capacity(depth + 2);
     close(&mut output, depth, delimiter);
+    write(context, output.as_ptr(), output.len());
+}
+
+impl<'a> RichTree<'a> {
+    fn take_first(&mut self) -> Self {
+        let (first, rest) = self.nodes.split_at(self.nodes[0].subtree_size as usize);
+        self.nodes = rest;
+        Self {
+            nodes: first,
+            extras: self.extras,
+        }
+    }
+}
+
+fn append_rich_texts(output: &mut Vec<u8>, depth: usize, mut tree: RichTree<'_>) {
+    if tree.nodes.is_empty() {
+        output.extend_from_slice(b"[]");
+        return;
+    }
+    let children = std::iter::from_fn(|| {
+        if tree.nodes.is_empty() {
+            None
+        } else {
+            Some(tree.take_first())
+        }
+    });
+    append_container(output, depth, *b"[]", children, |output, child| {
+        append_rich_text(output, depth + 1, child, false);
+    });
+}
+
+fn append_rich_text(output: &mut Vec<u8>, depth: usize, mut tree: RichTree<'_>, omit_type: bool) {
+    const KINDS: [&[u8]; 32] = [
+        b"empty",
+        b"plain",
+        b"concat",
+        b"bold",
+        b"italic",
+        b"underline",
+        b"strikethrough",
+        b"code",
+        b"text_link",
+        b"email",
+        b"phone",
+        b"subscript",
+        b"superscript",
+        b"marked",
+        b"anchor",
+        b"math",
+        b"custom_emoji",
+        b"spoiler",
+        b"mention",
+        b"hashtag",
+        b"bot_command",
+        b"cashtag",
+        b"link",
+        b"email",
+        b"phone",
+        b"bank_card",
+        b"ton_address",
+        b"mention_name",
+        b"formatted_date",
+        b"inline_image",
+        b"diff",
+        b"button",
+    ];
+    const EMPTY: u8 = 0;
+    const PLAIN: u8 = 1;
+    const CONCAT: u8 = 2;
+    const URL: u8 = 8;
+    const EMAIL: u8 = 9;
+    const PHONE: u8 = 10;
+    const ANCHOR: u8 = 14;
+    const MATH: u8 = 15;
+    const CUSTOM_EMOJI: u8 = 16;
+    const MENTION_NAME: u8 = 27;
+    const FORMATTED_DATE: u8 = 28;
+    const INLINE_IMAGE: u8 = 29;
+    const DIFF: u8 = 30;
+    const OMIT: (&[u8], Value<'_>) = (b"", Value::Raw(b""));
+
+    let node = &tree.nodes[0];
+    tree.nodes = &tree.nodes[1..];
+    let text = Value::String(unsafe { borrow(node.text.data, node.text.size) });
+    let additional = Value::String(unsafe { borrow(node.additional.data, node.additional.size) });
+    let child = Value::Rich(tree);
+    let id;
+    let fields: [(&[u8], Value<'_>); 3] = match node.kind {
+        EMPTY => [OMIT; 3],
+        PLAIN => [(b"text", text), OMIT, OMIT],
+        CONCAT => [(b"text", Value::RichArray(tree)), OMIT, OMIT],
+        URL => {
+            let webpage = if node.id == 0 {
+                OMIT
+            } else {
+                id = node.id.to_string();
+                (b"webpage_id", Value::String(id.as_bytes()))
+            };
+            [(b"href", additional), webpage, (b"text", child)]
+        }
+        EMAIL => [(b"email", additional), (b"text", child), OMIT],
+        PHONE => [(b"phone", additional), (b"text", child), OMIT],
+        ANCHOR => [(b"name", additional), (b"text", child), OMIT],
+        MATH => [(b"source", additional), OMIT, OMIT],
+        CUSTOM_EMOJI => [(b"text", text), (b"document_id", additional), OMIT],
+        MENTION_NAME => {
+            id = node.id.to_string();
+            [
+                (b"user_id", Value::String(id.as_bytes())),
+                (b"text", child),
+                OMIT,
+            ]
+        }
+        INLINE_IMAGE => {
+            id = node.id.to_string();
+            [(b"document_id", Value::String(id.as_bytes())), OMIT, OMIT]
+        }
+        DIFF => {
+            let current = tree.take_first();
+            [
+                (b"unsupported", Value::Raw(b"true")),
+                (b"text", Value::Rich(current)),
+                (b"old_text", Value::Rich(tree)),
+            ]
+        }
+        _ => [(b"text", child), OMIT, OMIT],
+    };
+
+    let extra_start = node.first_extra as usize;
+    let extras = tree.extras[extra_start..extra_start + node.extra_count as usize]
+        .iter()
+        .map(|field| unsafe {
+            (
+                borrow(field.key.data, field.key.size),
+                Value::Raw(borrow(field.value.data, field.value.size)),
+            )
+        });
+    let width;
+    let height;
+    let suffix: [(&[u8], Value<'_>); 6] = match node.kind {
+        FORMATTED_DATE => {
+            let keys: [&[u8]; 6] = [
+                b"relative",
+                b"short_time",
+                b"long_time",
+                b"short_date",
+                b"long_date",
+                b"day_of_week",
+            ];
+            std::array::from_fn(|index| {
+                let value: &[u8] = if node.date_flags & (1 << index) != 0 {
+                    b"true"
+                } else {
+                    b"false"
+                };
+                (keys[index], Value::Raw(value))
+            })
+        }
+        INLINE_IMAGE => {
+            width = node.width.to_string();
+            height = node.height.to_string();
+            [
+                (b"width", Value::Raw(width.as_bytes())),
+                (b"height", Value::Raw(height.as_bytes())),
+                OMIT,
+                OMIT,
+                OMIT,
+                OMIT,
+            ]
+        }
+        _ => [OMIT; 6],
+    };
+    let kind: &[u8] = KINDS[usize::from(node.kind)];
+    let tag = (!omit_type).then_some((&b"type"[..], Value::String(kind)));
+    append_object(
+        output,
+        depth,
+        tag.into_iter().chain(fields).chain(extras).chain(suffix),
+    );
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn desktop_export_json_rich_text(
+    nodes: *const RichNode,
+    count: u64,
+    extras: *const Field,
+    extra_count: u64,
+    depth: u64,
+    omit_type: u8,
+    write: Write,
+    context: *mut c_void,
+) {
+    let tree = RichTree {
+        nodes: unsafe { borrow(nodes, count as usize) },
+        extras: unsafe { borrow(extras, extra_count as usize) },
+    };
+    let mut output = Vec::new();
+    append_rich_text(&mut output, depth as usize, tree, omit_type != 0);
     write(context, output.as_ptr(), output.len());
 }
