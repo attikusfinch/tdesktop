@@ -406,6 +406,17 @@ QByteArray HtmlContext::pushTag(
 	return result;
 }
 
+QByteArray HtmlContext::pushRichFigure(const HtmlRust::RichFigure &figure) {
+	auto result = QByteArray();
+	HtmlRust::tg_export_html_open_rich_figure(
+		figure,
+		_tags.size(),
+		&result,
+		WriteHtmlBytes);
+	_tags.push_back({ QByteArray("figure") });
+	return result;
+}
+
 QByteArray HtmlContext::popTag() {
 	Expects(!_tags.empty());
 
@@ -1488,17 +1499,13 @@ QByteArray RichHtmlRenderer::renderSourceMeta(
 
 QByteArray RichHtmlRenderer::renderPhoto(
 		const Data::RichBlock &block) {
-	auto attributes = RichBlockAttributes("rich_media_item", "photo");
-	attributes.emplace(
-		"data-photo-id",
-		Data::NumberToString(block.photoId));
-	attributes.emplace("data-spoiler", RichBoolAttribute(block.spoiler));
-	if (block.optionalWebpageId) {
-		attributes.emplace(
-			"data-webpage-id",
-			Data::NumberToString(*block.optionalWebpageId));
-	}
-	auto result = _context.pushTag("figure", std::move(attributes));
+	auto result = _context.pushRichFigure({
+		.mediaId = block.photoId,
+		.webpageId = block.optionalWebpageId.value_or(0),
+		.kind = HtmlRust::RichFigure::Photo,
+		.hasWebpageId = block.optionalWebpageId.has_value(),
+		.spoiler = block.spoiler,
+	});
 	result += _media.photo(findPhoto(block.photoId));
 	if (block.optionalUrl) {
 		result += renderSourceMeta(
@@ -1512,14 +1519,13 @@ QByteArray RichHtmlRenderer::renderPhoto(
 
 QByteArray RichHtmlRenderer::renderVideo(
 		const Data::RichBlock &block) {
-	auto attributes = RichBlockAttributes("rich_media_item", "video");
-	attributes.emplace(
-		"data-document-id",
-		Data::NumberToString(block.documentId));
-	attributes.emplace("data-autoplay", RichBoolAttribute(block.autoplay));
-	attributes.emplace("data-loop", RichBoolAttribute(block.loop));
-	attributes.emplace("data-spoiler", RichBoolAttribute(block.spoiler));
-	auto result = _context.pushTag("figure", std::move(attributes));
+	auto result = _context.pushRichFigure({
+		.mediaId = block.documentId,
+		.kind = HtmlRust::RichFigure::Video,
+		.autoplay = block.autoplay,
+		.looping = block.loop,
+		.spoiler = block.spoiler,
+	});
 	result += _media.video(findDocument(block.documentId));
 	result += renderCaption(block.caption);
 	result += _context.popTag();
@@ -1528,11 +1534,10 @@ QByteArray RichHtmlRenderer::renderVideo(
 
 QByteArray RichHtmlRenderer::renderAudio(
 		const Data::RichBlock &block) {
-	auto attributes = RichBlockAttributes("rich_media_item", "audio");
-	attributes.emplace(
-		"data-document-id",
-		Data::NumberToString(block.documentId));
-	auto result = _context.pushTag("figure", std::move(attributes));
+	auto result = _context.pushRichFigure({
+		.mediaId = block.documentId,
+		.kind = HtmlRust::RichFigure::Audio,
+	});
 	result += _media.audio(findDocument(block.documentId));
 	result += renderCaption(block.caption);
 	result += _context.popTag();
@@ -1541,11 +1546,10 @@ QByteArray RichHtmlRenderer::renderAudio(
 
 QByteArray RichHtmlRenderer::renderFile(
 		const Data::RichBlock &block) {
-	auto attributes = RichBlockAttributes("rich_media_item", "file");
-	attributes.emplace(
-		"data-document-id",
-		Data::NumberToString(block.documentId));
-	auto result = _context.pushTag("figure", std::move(attributes));
+	auto result = _context.pushRichFigure({
+		.mediaId = block.documentId,
+		.kind = HtmlRust::RichFigure::File,
+	});
 	result += _media.file(findDocument(block.documentId));
 	result += renderCaption(block.caption);
 	result += _context.popTag();
@@ -2614,15 +2618,13 @@ QByteArray RichHtmlRenderer::renderAuthorDate(
 	result += renderText(block.text);
 	if (block.date) {
 		const auto datetime = QDateTime::fromSecsSinceEpoch(block.date);
-		result += " \xE2\x80\xA2 ";
-		result += _context.pushTag("time", {
-			{ "data-date", Data::NumberToString(block.date) },
-			{ "datetime", datetime.toString(Qt::ISODate).toUtf8() },
-			{ "dir", "ltr" },
-			{ "inline", QByteArray() },
+		HtmlRust::tg_export_html_rich_author_date({
+			.datetime = datetime.toString(Qt::ISODate).toUtf8(),
+			.label = Data::FormatDateTime(block.date),
+			.date = block.date,
+		}, &result, [](void *context, const char *data, std::size_t size) {
+			static_cast<QByteArray*>(context)->append(data, size);
 		});
-		result += SerializeString(Data::FormatDateTime(block.date));
-		result += _context.popTag();
 	}
 	result += _context.popTag();
 	return result;

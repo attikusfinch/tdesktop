@@ -27,6 +27,8 @@ mod polls;
 mod profile_media;
 mod reactions;
 mod references;
+mod rich_dates;
+mod rich_figures;
 mod rich_leaves;
 mod sessions;
 mod tables;

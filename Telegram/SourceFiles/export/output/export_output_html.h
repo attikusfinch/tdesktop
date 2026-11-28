@@ -14,6 +14,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 namespace Export {
 namespace Output {
+namespace HtmlRust {
+struct RichFigure;
+} // namespace HtmlRust
+
 namespace details {
 
 class HtmlContext {
@@ -21,6 +25,7 @@ public:
 	[[nodiscard]] QByteArray pushTag(
 		const QByteArray &tag,
 		std::map<QByteArray, QByteArray> &&attributes = {});
+	[[nodiscard]] QByteArray pushRichFigure(const HtmlRust::RichFigure &figure);
 	[[nodiscard]] QByteArray popTag();
 	[[nodiscard]] QByteArray indent() const;
 	[[nodiscard]] bool empty() const;
