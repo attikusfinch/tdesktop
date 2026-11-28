@@ -17,6 +17,8 @@ namespace Output {
 namespace HtmlRust {
 struct ButtonInput;
 struct Bytes;
+struct ListInput;
+struct ListItemInput;
 struct ProseBlock;
 struct RichFigure;
 } // namespace HtmlRust
@@ -28,6 +30,7 @@ public:
 	[[nodiscard]] QByteArray pushTag(
 		const QByteArray &tag,
 		std::map<QByteArray, QByteArray> &&attributes = {});
+	[[nodiscard]] QByteArray pushPageShell(const QByteArray &base);
 	[[nodiscard]] QByteArray pushProseBlock(const HtmlRust::ProseBlock &block);
 	[[nodiscard]] QByteArray pushRichFigure(const HtmlRust::RichFigure &figure);
 	[[nodiscard]] QByteArray pushRichButton(
@@ -36,6 +39,12 @@ public:
 		HtmlRust::Bytes href);
 	[[nodiscard]] QByteArray pushRichTable(bool bordered, bool striped, bool compact);
 	void pushRichTableCell(bool header);
+	[[nodiscard]] QByteArray pushRichQuote(bool pullquote, bool blocks);
+	[[nodiscard]] QByteArray pushRichDetails(bool open);
+	[[nodiscard]] QByteArray pushRichList(const HtmlRust::ListInput &input);
+	[[nodiscard]] QByteArray pushRichListItem(
+		const HtmlRust::ListItemInput &input,
+		bool ordered);
 	[[nodiscard]] QByteArray popTag();
 	[[nodiscard]] QByteArray indent() const;
 	[[nodiscard]] bool empty() const;

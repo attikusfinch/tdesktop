@@ -49,26 +49,22 @@ struct ButtonInput {
 	bool samePeer;
 };
 
+struct ListInput {
+	Bytes listType;
+	std::int32_t start;
+	bool ordered;
+	bool reversed;
+	bool hasStart;
+};
+
 struct ListItemInput {
-	bool hasMarkerText;
+	Bytes num;
+	Bytes itemType;
+	std::int32_t value;
+	bool hasValue;
 	bool blocks;
 	bool task;
 	bool checked;
-};
-
-struct ListPlan {
-	const char *tag;
-	const char *kind;
-	const char *typeAttribute;
-};
-
-struct ListItemPlan {
-	const char *classes;
-	const char *contentKind;
-	const char *contentTag;
-	const char *markerClass;
-	const char *ariaChecked;
-	const char *taskGlyph;
 };
 
 struct TableCell {
@@ -885,6 +881,12 @@ using Write = void (*)(void *, const char *, std::size_t);
 // the output synchronously and owns any storage needed after it returns.
 extern "C" {
 
+void tg_export_html_open_page_shell(
+	Bytes stylesheet,
+	Bytes script,
+	void *context,
+	Write write);
+
 void tg_export_html_open_rich_button(
 	const ButtonInput &input,
 	Bytes tag,
@@ -892,13 +894,31 @@ void tg_export_html_open_rich_button(
 	void *context,
 	Write write);
 
-void tg_export_html_plan_list(
+const char *tg_export_html_open_rich_list(
+	const ListInput &input,
+	std::size_t depth,
+	void *context,
+	Write write);
+
+const char *tg_export_html_open_rich_list_item(
+	const ListItemInput &input,
 	bool ordered,
-	Bytes listType,
-	const ListItemInput *items,
-	std::size_t count,
-	ListPlan *listPlan,
-	ListItemPlan *itemPlans);
+	std::size_t depth,
+	void *context,
+	Write write);
+
+void tg_export_html_open_rich_quote(
+	bool pullquote,
+	bool blocks,
+	std::size_t depth,
+	void *context,
+	Write write);
+
+void tg_export_html_open_rich_details(
+	bool open,
+	std::size_t depth,
+	void *context,
+	Write write);
 
 void tg_export_html_open_table(
 	bool bordered,
