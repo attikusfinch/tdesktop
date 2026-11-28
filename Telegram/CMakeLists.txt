@@ -2162,6 +2162,7 @@ PRIVATE
     storage/serialize_common.h
     storage/serialize_document.cpp
     storage/serialize_document.h
+    storage/serialize_document_rust.h
     storage/serialize_peer.cpp
     storage/serialize_peer.h
     storage/storage_account.cpp

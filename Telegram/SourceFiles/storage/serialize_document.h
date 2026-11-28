@@ -37,6 +37,7 @@ public:
 	static int sizeInStream(DocumentData *document);
 
 private:
+	static int writeOrSize(QDataStream *stream, DocumentData *document);
 	static DocumentData *readFromStreamHelper(
 		not_null<Main::Session*> session,
 		int streamAppVersion,
