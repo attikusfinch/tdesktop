@@ -58,6 +58,7 @@ mod lang_file_parser;
 mod lang_plural_rules;
 mod lang_values_runtime;
 mod message_entities;
+mod message_field;
 mod message_reactions;
 mod message_slices;
 mod notify_settings;
