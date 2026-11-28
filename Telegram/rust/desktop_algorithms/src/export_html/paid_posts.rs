@@ -1,3 +1,4 @@
+use super::history_calendar::{append_date_and_time, HistoryCalendarDateTime};
 use super::{append_escaped, Bytes, Write};
 use std::ffi::c_void;
 
@@ -20,8 +21,7 @@ pub struct PaidMessagesPriceInput {
 pub struct SuggestedPostApprovalInput {
     from: Bytes,
     price: Bytes,
-    date: Bytes,
-    time: Bytes,
+    calendar: HistoryCalendarDateTime,
     comment: Bytes,
     rejected: bool,
     ton: bool,
@@ -116,9 +116,7 @@ pub unsafe extern "C" fn tg_export_html_suggested_post_approval(
     }
     if input.scheduled {
         text.extend_from_slice(b", ");
-        text.extend_from_slice(unsafe { input.date.read() });
-        text.extend_from_slice(b" at ");
-        text.extend_from_slice(unsafe { input.time.read() });
+        append_date_and_time(&mut text, &input.calendar);
     }
     let comment = unsafe { input.comment.read() };
     if comment.is_empty() {

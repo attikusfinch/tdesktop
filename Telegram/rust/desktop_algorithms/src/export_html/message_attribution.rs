@@ -1,10 +1,11 @@
+use super::history_calendar::{append_time, HistoryCalendarTime};
 use super::{append_close_tag, append_escaped, append_open_tag, open_div, Bytes, Write};
 use std::ffi::c_void;
 
 #[repr(C)]
 pub struct MessageHeaderInput {
     date_title: Bytes,
-    time_text: Bytes,
+    time: HistoryCalendarTime,
     sender_name: Bytes,
     escaped_via: Bytes,
     depth: usize,
@@ -54,7 +55,7 @@ pub unsafe extern "C" fn tg_export_html_message_header(
         true,
         false,
     );
-    output.extend_from_slice(unsafe { input.time_text.read() });
+    append_time(&mut output, &input.time);
     append_close_tag(&mut output, b"</div>\n", input.depth);
     if input.show_sender {
         append_sender(

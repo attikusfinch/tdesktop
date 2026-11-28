@@ -25,6 +25,7 @@ mod poll_todos;
 mod prose_blocks;
 mod reactions;
 mod references;
+mod section_envelopes;
 mod sessions;
 mod star_gifts;
 mod story_slices;

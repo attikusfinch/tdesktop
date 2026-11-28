@@ -76,6 +76,10 @@ private:
 		Left,
 	};
 
+	[[nodiscard]] QByteArray prepareSectionStart(
+		const QByteArray &name,
+		const QByteArray &about,
+		bool streamed);
 	[[nodiscard]] QByteArray pushNesting(Context::Type type);
 	[[nodiscard]] QByteArray prepareObjectItemStart(const QByteArray &key);
 	[[nodiscard]] QByteArray prepareArrayItemStart();
