@@ -10,6 +10,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <rpl/event_stream.h>
 #include "storage/storage_facade.h"
 #include "storage/storage_sparse_ids_list.h"
+#include "storage/tg_shared_media.hpp"
 
 namespace Storage {
 
@@ -271,6 +272,11 @@ struct SharedMediaUnloadAllTopics {
 class SharedMedia {
 public:
 	using Type = SharedMediaType;
+	SharedMedia() = default;
+	SharedMedia(const SharedMedia&) = delete;
+	SharedMedia &operator=(const SharedMedia&) = delete;
+	SharedMedia(SharedMedia&&);
+	SharedMedia &operator=(SharedMedia&&);
 
 	void add(SharedMediaAddNew &&query);
 	void add(SharedMediaAddExisting &&query);
@@ -290,18 +296,11 @@ public:
 	rpl::producer<SharedMediaInvalidateBottom> bottomInvalidated() const;
 
 private:
-	struct Key {
-		PeerId peerId = 0;
-		MsgId topicRootId = 0;
-		PeerId monoforumPeerId = 0;
-
-		friend inline constexpr auto operator<=>(Key, Key) = default;
-	};
 	using Lists = std::array<SparseIdsList, kSharedMediaTypeCount>;
-
-	std::map<Key, Lists>::iterator enforceLists(Key key);
-
-	std::map<Key, Lists> _lists;
+	template <typename Query> void drive(uint8_t command, Query &query);
+	const Lists *lookup(const SharedMediaKey &key) const;
+	TgSharedOwner _owner;
+	std::map<uint64_t, Lists> _banks;
 
 	rpl::event_stream<SharedMediaSliceUpdate> _sliceUpdated;
 	rpl::event_stream<SharedMediaRemoveOne> _oneRemoved;

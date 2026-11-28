@@ -10,419 +10,273 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <rpl/combine.h>
 #include "storage/storage_sparse_ids_list.h"
 
-SparseIdsMergedSlice::SparseIdsMergedSlice(Key key)
-: SparseIdsMergedSlice(
-	key,
-	SparseIdsSlice(),
-	MigratedSlice(key)) {
+TgMergedKey SparseIdsMergedSlice::Raw(const Key &key) {
+	return {
+	    key.peerId.value,         key.topicRootId.bare, key.monoforumPeerId.value,
+	    key.migratedPeerId.value, key.universalId.bare,
+	};
 }
 
-SparseIdsMergedSlice::SparseIdsMergedSlice(
-	Key key,
-	SparseIdsSlice part,
-	std::optional<SparseIdsSlice> migrated)
-: _key(key)
-, _part(std::move(part))
-, _migrated(std::move(migrated)) {
+TgMergedMapping SparseIdsMergedSlice::Map(const Key &key) {
+	const auto raw = Raw(key);
+	TgMergedMapping result{};
+	MergedRequire(tg_merged_key_map(&raw, &result));
+	return result;
 }
 
-SparseIdsMergedSlice::SparseIdsMergedSlice(
-	Key key,
-	SparseUnsortedIdsSlice unsorted)
-: _key(key)
-, _unsorted(std::move(unsorted)) {
+SparseIdsSlice::Key SparseIdsMergedSlice::PartKey(const Key &key) {
+	return MsgId(Map(key).part_key);
 }
 
+SparseIdsSlice::Key SparseIdsMergedSlice::MigratedKey(const Key &key) {
+	return MsgId(Map(key).migrated_key);
+}
+
+MergedOwner SparseIdsMergedSlice::Make(Key key) {
+	TgMergedInput input{};
+	input.key = Raw(key);
+	input.kind = TG_MERGED_KEY_ONLY;
+	return MergedOwner(input);
+}
+MergedOwner SparseIdsMergedSlice::Make(Key key, const SparseIdsSlice &part,
+                                       const std::optional<SparseIdsSlice> &migrated) {
+	std::vector<int64_t> ids, old;
+	TgMergedInput input{};
+	input.key = Raw(key);
+	input.kind = TG_MERGED_SORTED;
+	input.part = MergedInputSlice(part, ids);
+	if (migrated) {
+		input.flags = TG_MERGED_HAS_MIGRATED;
+		input.migrated = MergedInputSlice(*migrated, old);
+	}
+	return MergedOwner(input);
+}
+MergedOwner SparseIdsMergedSlice::Make(Key key, const SparseUnsortedIdsSlice &part) {
+	std::vector<int64_t> ids;
+	TgMergedInput input{};
+	input.key = Raw(key);
+	input.kind = TG_MERGED_UNSORTED;
+	input.part = MergedInputSlice(part, ids);
+	return MergedOwner(input);
+}
+SparseIdsMergedSlice::SparseIdsMergedSlice(Key key) : _owner(Make(key)) {}
+SparseIdsMergedSlice::SparseIdsMergedSlice(Key key, SparseIdsSlice part,
+                                           std::optional<SparseIdsSlice> migrated)
+    : _owner(Make(key, part, migrated)) {}
+SparseIdsMergedSlice::SparseIdsMergedSlice(Key key, SparseUnsortedIdsSlice part)
+    : _owner(Make(key, part)) {}
+std::optional<int> SparseIdsMergedSlice::count(uint32_t kind) const {
+	TgMergedOptionalInt out{};
+	MergedRequire(tg_merged_slice_count(_owner.handle, kind, &out));
+	return MergedOptional(out);
+}
 std::optional<int> SparseIdsMergedSlice::fullCount() const {
-	return _unsorted
-		? _unsorted->fullCount()
-		: Add(
-			_part.fullCount(),
-			_migrated ? _migrated->fullCount() : 0);
+	return count(TG_MERGED_FULL);
 }
-
 std::optional<int> SparseIdsMergedSlice::skippedBefore() const {
-	return _unsorted
-		? _unsorted->skippedBefore()
-		: Add(
-			isolatedInMigrated() ? 0 : _part.skippedBefore(),
-			_migrated
-				? (isolatedInPart()
-					? _migrated->fullCount()
-					: _migrated->skippedBefore())
-				: 0
-		);
+	return count(TG_MERGED_BEFORE);
 }
-
 std::optional<int> SparseIdsMergedSlice::skippedAfter() const {
-	return _unsorted
-		? _unsorted->skippedAfter()
-		: Add(
-			isolatedInMigrated() ? _part.fullCount() : _part.skippedAfter(),
-			isolatedInPart() ? 0 : _migrated->skippedAfter()
-		);
+	return count(TG_MERGED_AFTER);
 }
-
-std::optional<int> SparseIdsMergedSlice::indexOf(
-		FullMsgId fullId) const {
-	return _unsorted
-		? _unsorted->indexOf(fullId.msg)
-		: isFromPart(fullId)
-		? (_part.indexOf(fullId.msg) | func::add(migratedSize()))
-		: isolatedInPart()
-			? std::nullopt
-			: isFromMigrated(fullId)
-				? _migrated->indexOf(fullId.msg)
-				: std::nullopt;
+std::optional<int> SparseIdsMergedSlice::indexOf(FullMsgId id) const {
+	TgMergedOptionalInt out{};
+	MergedRequire(
+	    tg_merged_slice_index_of(_owner.handle, {id.peer.value, id.msg.bare}, &out));
+	return MergedOptional(out);
 }
-
 int SparseIdsMergedSlice::size() const {
-	return _unsorted
-		? _unsorted->size()
-		: (isolatedInPart() ? 0 : migratedSize())
-			+ (isolatedInMigrated() ? 0 : _part.size());
+	int32_t out = 0;
+	MergedRequire(tg_merged_slice_size(_owner.handle, &out));
+	return out;
 }
-
 FullMsgId SparseIdsMergedSlice::operator[](int index) const {
-	Expects(index >= 0 && index < size());
-
-	if (_unsorted) {
-		return ComputeId(_key.peerId, (*_unsorted)[index]);
-	}
-
-	if (const auto size = migratedSize()) {
-		if (index < size) {
-			return ComputeId(_key.migratedPeerId, (*_migrated)[index]);
-		}
-		index -= size;
-	}
-	return ComputeId(_key.peerId, _part[index]);
+	TgMergedFullId out{};
+	MergedRequire(tg_merged_slice_get(_owner.handle, index, &out));
+	return FullMsgId(PeerId(out.peer), MsgId(out.message));
 }
-
-std::optional<int> SparseIdsMergedSlice::distance(
-		const Key &a,
-		const Key &b) const {
-	if (const auto i = indexOf(ComputeId(a))) {
-		if (const auto j = indexOf(ComputeId(b))) {
-			return *j - *i;
-		}
-	}
-	return std::nullopt;
+std::optional<int> SparseIdsMergedSlice::distance(const Key &a, const Key &b) const {
+	auto ra = Raw(a), rb = Raw(b);
+	TgMergedOptionalInt out{};
+	MergedRequire(tg_merged_slice_distance(_owner.handle, &ra, &rb, &out));
+	return MergedOptional(out);
 }
-
-auto SparseIdsMergedSlice::nearest(
-		UniversalMsgId id) const -> std::optional<FullMsgId> {
-	if (_unsorted) {
-		if (_unsorted->indexOf(id).has_value()) {
-			return ComputeId(_key.peerId, id);
-		} else if (const auto count = _unsorted->size()) {
-			return ComputeId(_key.peerId, (*_unsorted)[count / 2]);
-		}
+std::optional<FullMsgId> SparseIdsMergedSlice::nearest(UniversalMsgId id) const {
+	TgMergedOptionalId out{};
+	MergedRequire(tg_merged_slice_nearest(_owner.handle, id.bare, &out));
+	if (!out.present)
 		return std::nullopt;
-	}
-	const auto convertFromPartNearest = [&](MsgId result) {
-		return ComputeId(_key.peerId, result);
-	};
-	const auto convertFromMigratedNearest = [&](MsgId result) {
-		return ComputeId(_key.migratedPeerId, result);
-	};
-	if (IsServerMsgId(id)) {
-		if (auto partNearestId = _part.nearest(id)) {
-			return partNearestId
-				| convertFromPartNearest;
-		} else if (isolatedInPart()) {
-			return std::nullopt;
-		}
-		return _migrated->nearest(ServerMaxMsgId - 1)
-			| convertFromMigratedNearest;
-	}
-	if (auto migratedNearestId = _migrated
-		? _migrated->nearest(id + ServerMaxMsgId)
-		: std::nullopt) {
-		return migratedNearestId
-			| convertFromMigratedNearest;
-	} else if (isolatedInMigrated()) {
-		return std::nullopt;
-	}
-	return _part.nearest(0)
-		| convertFromPartNearest;
+	return FullMsgId(PeerId(out.id.peer), MsgId(out.id.message));
 }
 
-SparseIdsSliceBuilder::SparseIdsSliceBuilder(
-	Key key,
-	int limitBefore,
-	int limitAfter)
-: _key(key)
-, _limitBefore(limitBefore)
-, _limitAfter(limitAfter) {
+SparseIdsSliceBuilder::SparseIdsSliceBuilder(Key key, int before, int after)
+    : _owner(key.bare, before, after) {}
+SparseIdsSliceBuilder::SparseIdsSliceBuilder(SparseIdsSliceBuilder &&other)
+    : _owner(0, 0, 0) {
+	SparseBuilderRequire(tg_sparse_builder_move_into(_owner.handle, other._owner.handle));
+	_insufficientAround = std::move(other._insufficientAround);
 }
-
-bool SparseIdsSliceBuilder::applyInitial(
-		const Storage::SparseIdsListResult &result) {
-	mergeSliceData(
-		result.count,
-		result.messageIds,
-		result.skippedBefore,
-		result.skippedAfter);
-	return true;
+SparseIdsSliceBuilder &SparseIdsSliceBuilder::operator=(SparseIdsSliceBuilder &&other) {
+	if (this != &other)
+		SparseBuilderRequire(
+		    tg_sparse_builder_move_into(_owner.handle, other._owner.handle));
+	_insufficientAround = std::move(other._insufficientAround);
+	return *this;
 }
-
-bool SparseIdsSliceBuilder::applyUpdate(
-		const Storage::SparseIdsSliceUpdate &update) {
-	auto intersects = [](MsgRange range1, MsgRange range2) {
-		return (range1.from <= range2.till)
-			&& (range2.from <= range1.till);
-	};
-	auto needMergeMessages = (update.messages != nullptr)
-		&& intersects(update.range, {
-			_ids.empty() ? _key : _ids.front(),
-			_ids.empty() ? _key : _ids.back()
-		});
-	if (!needMergeMessages && !update.count) {
-		return false;
-	}
-	auto skippedBefore = (update.range.from == 0)
-		? 0
-		: std::optional<int> {};
-	auto skippedAfter = (update.range.till == ServerMaxMsgId)
-		? 0
-		: std::optional<int> {};
-	mergeSliceData(
-		update.count,
-		needMergeMessages
-			? *update.messages
-			: base::flat_set<MsgId> {},
-		skippedBefore,
-		skippedAfter);
-	return true;
-}
-
-bool SparseIdsSliceBuilder::removeOne(MsgId messageId) {
-	auto changed = false;
-	if (_fullCount && *_fullCount > 0) {
-		--*_fullCount;
-		changed = true;
-	}
-	if (_ids.contains(messageId)) {
-		_ids.remove(messageId);
-		changed = true;
-	} else if (!_ids.empty()) {
-		if (_ids.front() > messageId
-			&& _skippedBefore
-			&& *_skippedBefore > 0) {
-			--*_skippedBefore;
-			changed = true;
-		} else if (_ids.back() < messageId
-			&& _skippedAfter
-			&& *_skippedAfter > 0) {
-			--*_skippedAfter;
-			changed = true;
-		}
-	}
-	if (changed) {
-		checkInsufficient();
-	}
-	return changed;
-}
-
-bool SparseIdsSliceBuilder::removeAll() {
-	_ids = {};
-	_fullCount = 0;
-	_skippedBefore = 0;
-	_skippedAfter = 0;
-	return true;
-}
-
-bool SparseIdsSliceBuilder::invalidateBottom() {
-	_fullCount = _skippedAfter = std::nullopt;
-	checkInsufficient();
-	return true;
-}
-
-void SparseIdsSliceBuilder::checkInsufficient() {
-	sliceToLimits();
-}
-
-void SparseIdsSliceBuilder::mergeSliceData(
-		std::optional<int> count,
-		const base::flat_set<MsgId> &messageIds,
-		std::optional<int> skippedBefore,
-		std::optional<int> skippedAfter) {
-	if (messageIds.empty()) {
-		if (count && _fullCount != count) {
-			_fullCount = count;
-			if (*_fullCount <= _ids.size()) {
-				_fullCount = _ids.size();
-				_skippedBefore = _skippedAfter = 0;
+bool SparseIdsSliceBuilder::run(const TgBuilderOperation &operation) {
+	SparseBuilderFrame frame(_owner.handle, operation);
+	for (;;) {
+		TgBuilderStep step{};
+		SparseBuilderRequire(
+		    tg_sparse_builder_advance(_owner.handle, frame.frame, &step));
+		if (step.kind == TG_BUILDER_DONE) {
+			if (operation.kind == TG_BUILDER_CHECK) {
+				if (step.result != TG_BUILDER_VOID)
+					std::abort();
+				return false;
 			}
+			if (step.result == TG_BUILDER_FALSE)
+				return false;
+			if (step.result == TG_BUILDER_TRUE)
+				return true;
+			std::abort();
 		}
-		fillSkippedAndSliceToLimits();
-		return;
-	}
-	if (count) {
-		_fullCount = count;
-	}
-	auto wasMinId = _ids.empty() ? -1 : _ids.front();
-	auto wasMaxId = _ids.empty() ? -1 : _ids.back();
-	_ids.merge(messageIds.begin(), messageIds.end());
-
-	auto adjustSkippedBefore = [&](MsgId oldId, int oldSkippedBefore) {
-		auto it = _ids.find(oldId);
-		Assert(it != _ids.end());
-		_skippedBefore = oldSkippedBefore - (it - _ids.begin());
-		accumulate_max(*_skippedBefore, 0);
-	};
-	if (skippedBefore) {
-		adjustSkippedBefore(messageIds.front(), *skippedBefore);
-	} else if (wasMinId >= 0 && _skippedBefore) {
-		adjustSkippedBefore(wasMinId, *_skippedBefore);
-	} else {
-		_skippedBefore = std::nullopt;
-	}
-
-	auto adjustSkippedAfter = [&](MsgId oldId, int oldSkippedAfter) {
-		auto it = _ids.find(oldId);
-		Assert(it != _ids.end());
-		_skippedAfter = oldSkippedAfter - (_ids.end() - it - 1);
-		accumulate_max(*_skippedAfter, 0);
-	};
-	if (skippedAfter) {
-		adjustSkippedAfter(messageIds.back(), *skippedAfter);
-	} else if (wasMaxId >= 0 && _skippedAfter) {
-		adjustSkippedAfter(wasMaxId, *_skippedAfter);
-	} else {
-		_skippedAfter = std::nullopt;
-	}
-	fillSkippedAndSliceToLimits();
-}
-
-void SparseIdsSliceBuilder::fillSkippedAndSliceToLimits() {
-	if (_fullCount) {
-		if (_skippedBefore && !_skippedAfter) {
-			_skippedAfter = *_fullCount
-				- *_skippedBefore
-				- int(_ids.size());
-		} else if (_skippedAfter && !_skippedBefore) {
-			_skippedBefore = *_fullCount
-				- *_skippedAfter
-				- int(_ids.size());
-		}
-	}
-	sliceToLimits();
-}
-
-void SparseIdsSliceBuilder::sliceToLimits() {
-	if (!_key) {
-		if (!_fullCount) {
-			requestMessagesCount();
-		}
-		return;
-	}
-	auto requestedSomething = false;
-	auto aroundIt = ranges::lower_bound(_ids, _key);
-	auto removeFromBegin = (aroundIt - _ids.begin() - _limitBefore);
-	auto removeFromEnd = (_ids.end() - aroundIt - _limitAfter - 1);
-	if (removeFromBegin > 0) {
-		_ids.erase(_ids.begin(), _ids.begin() + removeFromBegin);
-		if (_skippedBefore) {
-			*_skippedBefore += removeFromBegin;
-		}
-	} else if (removeFromBegin < 0
-		&& (!_skippedBefore || *_skippedBefore > 0)) {
-		requestedSomething = true;
-		requestMessages(RequestDirection::Before);
-	}
-	if (removeFromEnd > 0) {
-		_ids.erase(_ids.end() - removeFromEnd, _ids.end());
-		if (_skippedAfter) {
-			*_skippedAfter += removeFromEnd;
-		}
-	} else if (removeFromEnd < 0
-		&& (!_skippedAfter || *_skippedAfter > 0)) {
-		requestedSomething = true;
-		requestMessages(RequestDirection::After);
-	}
-	if (!_fullCount && !requestedSomething) {
-		requestMessagesCount();
+		if (step.kind != TG_BUILDER_REQUEST)
+			std::abort();
+		auto direction = Data::LoadDirection::Around;
+		if (step.direction == TG_BUILDER_DIRECTION_BEFORE)
+			direction = Data::LoadDirection::Before;
+		else if (step.direction == TG_BUILDER_DIRECTION_AFTER)
+			direction = Data::LoadDirection::After;
+		else if (step.direction != TG_BUILDER_AROUND)
+			std::abort();
+		_insufficientAround.fire({MsgId(step.around), direction});
 	}
 }
-
-void SparseIdsSliceBuilder::requestMessages(
-		RequestDirection direction) {
-	auto requestAroundData = [&]() -> AroundData {
-		if (_ids.empty()) {
-			return { _key, Data::LoadDirection::Around };
-		} else if (direction == RequestDirection::Before) {
-			return { _ids.front(), Data::LoadDirection::Before };
-		}
-		return { _ids.back(), Data::LoadDirection::After };
-	};
-	_insufficientAround.fire(requestAroundData());
+bool SparseIdsSliceBuilder::applyInitial(const Storage::SparseIdsListResult &result) {
+	std::vector<int64_t> ids;
+	ids.reserve(result.messageIds.size());
+	for (const auto id : result.messageIds)
+		ids.push_back(id.bare);
+	TgBuilderOperation op{};
+	op.kind = TG_BUILDER_INITIAL;
+	op.ids = ids.data();
+	op.len = ids.size();
+	if (result.count) {
+		op.flags |= TG_BUILDER_COUNT;
+		op.count = *result.count;
+	}
+	if (result.skippedBefore) {
+		op.flags |= TG_BUILDER_BEFORE;
+		op.before = *result.skippedBefore;
+	}
+	if (result.skippedAfter) {
+		op.flags |= TG_BUILDER_AFTER;
+		op.after = *result.skippedAfter;
+	}
+	return run(op);
 }
-
-void SparseIdsSliceBuilder::requestMessagesCount() {
-	_insufficientAround.fire({ 0, Data::LoadDirection::Around });
+bool SparseIdsSliceBuilder::applyUpdate(const Storage::SparseIdsSliceUpdate &update) {
+	uint8_t needed = 0;
+	SparseBuilderRequire(tg_sparse_builder_update_needs_messages(
+	    _owner.handle, update.range.from.bare, update.range.till.bare,
+	    update.messages != nullptr, &needed));
+	std::vector<int64_t> ids;
+	if (needed) {
+		const auto &messages = *update.messages;
+		ids.reserve(messages.size());
+		for (const auto id : messages)
+			ids.push_back(id.bare);
+	}
+	TgBuilderOperation op{};
+	op.kind = TG_BUILDER_UPDATE;
+	op.from = update.range.from.bare;
+	op.till = update.range.till.bare;
+	if (needed) {
+		op.flags |= TG_BUILDER_MESSAGES;
+		op.ids = ids.data();
+		op.len = ids.size();
+	}
+	if (update.count) {
+		op.flags |= TG_BUILDER_COUNT;
+		op.count = *update.count;
+	}
+	return run(op);
 }
-
+bool SparseIdsSliceBuilder::removeOne(MsgId id) {
+	TgBuilderOperation op{};
+	op.kind = TG_BUILDER_REMOVE_ONE;
+	op.from = id.bare;
+	return run(op);
+}
+bool SparseIdsSliceBuilder::removeAll() {
+	TgBuilderOperation op{};
+	op.kind = TG_BUILDER_REMOVE_ALL;
+	return run(op);
+}
+bool SparseIdsSliceBuilder::invalidateBottom() {
+	TgBuilderOperation op{};
+	op.kind = TG_BUILDER_INVALIDATE;
+	return run(op);
+}
+void SparseIdsSliceBuilder::checkInsufficient() {
+	TgBuilderOperation op{};
+	op.kind = TG_BUILDER_CHECK;
+	(void)run(op);
+}
 SparseIdsSlice SparseIdsSliceBuilder::snapshot() const {
-	return SparseIdsSlice(
-		_ids,
-		_fullCount,
-		_skippedBefore,
-		_skippedAfter);
+	TgBuilderSnapshot snapshot{};
+	std::vector<int64_t> ids;
+	{
+		const std::lock_guard lock(_owner.reads);
+		SparseBuilderRequire(
+		    tg_sparse_builder_snapshot_prepare(_owner.handle, &snapshot));
+		ids.resize(size_t(snapshot.len));
+		SparseBuilderRequire(
+		    tg_sparse_builder_snapshot_copy_ids(_owner.handle, ids.data(), ids.size()));
+	}
+	base::flat_set<MsgId> messages;
+	for (const auto id : ids)
+		messages.emplace(MsgId(id));
+	std::optional<int> count, before, after;
+	if (snapshot.flags & TG_BUILDER_COUNT)
+		count = snapshot.count;
+	if (snapshot.flags & TG_BUILDER_BEFORE)
+		before = snapshot.before;
+	if (snapshot.flags & TG_BUILDER_AFTER)
+		after = snapshot.after;
+	return SparseIdsSlice(messages, count, before, after);
 }
 
-rpl::producer<SparseIdsMergedSlice> SparseIdsMergedSlice::CreateViewer(
-		SparseIdsMergedSlice::Key key,
-		int limitBefore,
-		int limitAfter,
-		Fn<SimpleViewerFunction> simpleViewer) {
-	Expects(!key.topicRootId
-		|| (!key.monoforumPeerId && !key.migratedPeerId));
-	Expects(!key.monoforumPeerId
-		|| (!key.topicRootId && !key.migratedPeerId));
-	Expects(IsServerMsgId(key.universalId)
-		|| (key.universalId == 0)
-		|| (IsServerMsgId(ServerMaxMsgId + key.universalId) && key.migratedPeerId != 0));
-	Expects((key.universalId != 0)
-		|| (limitBefore == 0 && limitAfter == 0));
+rpl::producer<SparseIdsMergedSlice>
+SparseIdsMergedSlice::CreateViewer(SparseIdsMergedSlice::Key key, int limitBefore,
+                                   int limitAfter,
+                                   Fn<SimpleViewerFunction> simpleViewer) {
+	Expects(!key.topicRootId || (!key.monoforumPeerId && !key.migratedPeerId));
+	Expects(!key.monoforumPeerId || (!key.topicRootId && !key.migratedPeerId));
+	Expects(IsServerMsgId(key.universalId) || (key.universalId == 0) ||
+	        (IsServerMsgId(ServerMaxMsgId + key.universalId) && key.migratedPeerId != 0));
+	Expects((key.universalId != 0) || (limitBefore == 0 && limitAfter == 0));
 
 	return [=](auto consumer) {
-		auto partViewer = simpleViewer(
-			key.peerId,
-			key.topicRootId,
-			key.monoforumPeerId,
-			SparseIdsMergedSlice::PartKey(key),
-			limitBefore,
-			limitAfter
-		);
+		auto partViewer =
+		    simpleViewer(key.peerId, key.topicRootId, key.monoforumPeerId,
+		                 SparseIdsMergedSlice::PartKey(key), limitBefore, limitAfter);
 		if (!key.migratedPeerId) {
-			return std::move(
-				partViewer
-			) | rpl::on_next([=](SparseIdsSlice &&part) {
-				consumer.put_next(SparseIdsMergedSlice(
-					key,
-					std::move(part),
-					std::nullopt));
-			});
+			return std::move(partViewer) | rpl::on_next([=](SparseIdsSlice &&part) {
+				       consumer.put_next(
+				           SparseIdsMergedSlice(key, std::move(part), std::nullopt));
+			       });
 		}
-		auto migratedViewer = simpleViewer(
-			key.migratedPeerId,
-			MsgId(0), // topicRootId
-			PeerId(0), // monoforumPeerId
-			SparseIdsMergedSlice::MigratedKey(key),
-			limitBefore,
-			limitAfter);
-		return rpl::combine(
-			std::move(partViewer),
-			std::move(migratedViewer)
-		) | rpl::on_next([=](
-				SparseIdsSlice &&part,
-				SparseIdsSlice &&migrated) {
-			consumer.put_next(SparseIdsMergedSlice(
-				key,
-				std::move(part),
-				std::move(migrated)));
-		});
+		auto migratedViewer =
+		    simpleViewer(key.migratedPeerId,
+		                 MsgId(0),  // topicRootId
+		                 PeerId(0), // monoforumPeerId
+		                 SparseIdsMergedSlice::MigratedKey(key), limitBefore, limitAfter);
+		return rpl::combine(std::move(partViewer), std::move(migratedViewer)) |
+		       rpl::on_next([=](SparseIdsSlice &&part, SparseIdsSlice &&migrated) {
+			       consumer.put_next(
+			           SparseIdsMergedSlice(key, std::move(part), std::move(migrated)));
+		       });
 	};
 }

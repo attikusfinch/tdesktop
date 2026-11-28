@@ -9,6 +9,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "data/data_abstract_sparse_ids.h"
 #include "data/data_messages.h"
+#include "data/tg_merged_slice.hpp"
+#include "data/tg_sparse_builder.hpp"
 
 namespace Storage {
 struct SparseIdsListResult;
@@ -87,62 +89,20 @@ public:
 		Fn<SimpleViewerFunction> simpleViewer);
 
 private:
-	static SparseIdsSlice::Key PartKey(const Key &key) {
-		return (key.universalId < 0) ? 1 : key.universalId;
-	}
-	static SparseIdsSlice::Key MigratedKey(const Key &key) {
-		return (key.universalId < 0)
-			? (ServerMaxMsgId + key.universalId)
-			: (key.universalId > 0) ? (ServerMaxMsgId - 1) : 0;
-	}
-	static std::optional<SparseIdsSlice> MigratedSlice(const Key &key) {
-		return key.migratedPeerId
-			? base::make_optional(SparseIdsSlice())
-			: std::nullopt;
-	}
+	static TgMergedKey Raw(const Key &key);
+	static TgMergedMapping Map(const Key &key);
+	static SparseIdsSlice::Key PartKey(const Key &key);
+	static SparseIdsSlice::Key MigratedKey(const Key &key);
+	static MergedOwner Make(Key key);
+	static MergedOwner Make(
+		Key key,
+		const SparseIdsSlice &part,
+		const std::optional<SparseIdsSlice> &migrated);
+	static MergedOwner Make(Key key, const SparseUnsortedIdsSlice &part);
 
-	static bool IsFromSlice(PeerId peerId, FullMsgId fullId) {
-		return (peerId == fullId.peer);
-	}
-	static FullMsgId ComputeId(PeerId peerId, MsgId msgId) {
-		return FullMsgId(peerId, msgId);
-	}
-	static FullMsgId ComputeId(const Key &key) {
-		return (key.universalId >= 0)
-			? ComputeId(key.peerId, key.universalId)
-			: ComputeId(key.migratedPeerId, ServerMaxMsgId + key.universalId);
-	}
-	static std::optional<int> Add(
-			const std::optional<int> &a,
-			const std::optional<int> &b) {
-		return (a && b) ? base::make_optional(*a + *b) : std::nullopt;
-	}
+	std::optional<int> count(uint32_t kind) const;
 
-	bool isFromPart(FullMsgId fullId) const {
-		return IsFromSlice(_key.peerId, fullId);
-	}
-	bool isFromMigrated(FullMsgId fullId) const {
-		return _migrated
-			? IsFromSlice(_key.migratedPeerId, fullId)
-			: false;
-	}
-	int migratedSize() const {
-		return isolatedInPart() ? 0 : _migrated->size();
-	}
-	bool isolatedInPart() const {
-		return IsServerMsgId(_key.universalId)
-			&& (!_migrated || _part.skippedBefore() != 0);
-	}
-	bool isolatedInMigrated() const {
-		return IsServerMsgId(ServerMaxMsgId + _key.universalId)
-			&& (_migrated->skippedAfter() != 0);
-	}
-
-	Key _key;
-	SparseIdsSlice _part;
-	std::optional<SparseIdsSlice> _migrated;
-	std::optional<SparseUnsortedIdsSlice> _unsorted;
-
+	MergedOwner _owner;
 };
 
 class SparseIdsSliceBuilder {
@@ -150,6 +110,8 @@ public:
 	using Key = SparseIdsSlice::Key;
 
 	SparseIdsSliceBuilder(Key key, int limitBefore, int limitAfter);
+	SparseIdsSliceBuilder(SparseIdsSliceBuilder &&other);
+	SparseIdsSliceBuilder &operator=(SparseIdsSliceBuilder &&other);
 
 	bool applyInitial(const Storage::SparseIdsListResult &result);
 	bool applyUpdate(const Storage::SparseIdsSliceUpdate &update);
@@ -175,29 +137,7 @@ public:
 	SparseIdsSlice snapshot() const;
 
 private:
-	enum class RequestDirection {
-		Before,
-		After,
-	};
-	void requestMessages(RequestDirection direction);
-	void requestMessagesCount();
-	void fillSkippedAndSliceToLimits();
-	void sliceToLimits();
-
-	void mergeSliceData(
-		std::optional<int> count,
-		const base::flat_set<MsgId> &messageIds,
-		std::optional<int> skippedBefore = std::nullopt,
-		std::optional<int> skippedAfter = std::nullopt);
-
-	Key _key;
-	base::flat_set<MsgId> _ids;
-	std::optional<int> _fullCount;
-	std::optional<int> _skippedBefore;
-	std::optional<int> _skippedAfter;
-	int _limitBefore = 0;
-	int _limitAfter = 0;
-
+	bool run(const TgBuilderOperation &operation);
+	SparseBuilderOwner _owner;
 	rpl::event_stream<AroundData> _insufficientAround;
-
 };

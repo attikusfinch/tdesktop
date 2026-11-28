@@ -19,54 +19,46 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "history/history_item.h"
 #include "main/main_session.h"
 #include "storage/storage_facade.h"
+#include "storage/tg_shared_media.h"
 
 namespace {
 
 using Type = Storage::SharedMediaType;
+
+static_assert(int(Type::Photo) == 0
+	&& int(Type::Video) == 1
+	&& int(Type::PhotoVideo) == 2
+	&& int(Type::MusicFile) == 3
+	&& int(Type::File) == 4
+	&& int(Type::VoiceFile) == 5
+	&& int(Type::RoundVoiceFile) == 8
+	&& int(Type::GIF) == 9
+	&& int(Type::RoundFile) == 10);
 
 bool IsItemGoodForType(const not_null<HistoryItem*> item, Type type) {
 	const auto media = item->media();
 	if (!media || media->webpage()) {
 		return false;
 	}
-	const auto photo = media->photo();
-	const auto photoType = (type == Type::Photo);
-	const auto photoVideoType = (type == Type::PhotoVideo);
-	if ((photoType || photoVideoType) && photo) {
+	const auto photo = media->photo() != nullptr;
+	if ((type == Type::Photo || type == Type::PhotoVideo) && photo) {
 		return true;
 	}
-
 	const auto document = media->document();
 	if (!document) {
 		return false;
 	}
-	const auto voiceType = (type == Type::VoiceFile);
-	const auto voiceDoc = document->isVoiceMessage();
-
-	const auto roundType = (type == Type::RoundFile);
-	const auto roundDoc = document->isVideoMessage();
-
-	const auto audioType = (type == Type::MusicFile);
-	const auto audioDoc = document->isAudioFile();
-
-	const auto gifType = (type == Type::GIF);
-	const auto gifDoc = document->isGifv();
-
-	const auto videoType = (type == Type::Video);
-	const auto videoDoc = document->isVideoFile();
-
-	const auto voiceRoundType = (type == Type::RoundVoiceFile);
-	const auto fileType = (type == Type::File);
-
-	return (audioType && audioDoc)
-		|| (voiceType && voiceDoc)
-		|| (roundType && roundDoc)
-		|| (voiceRoundType && (roundDoc || voiceDoc))
-		|| (gifType && gifDoc)
-		|| ((videoType || photoVideoType) && videoDoc)
-		|| (fileType && (document->isTheme()
+	const auto voice = document->isVoiceMessage();
+	const auto round = document->isVideoMessage();
+	const auto audio = document->isAudioFile();
+	const auto gif = document->isGifv();
+	const auto video = document->isVideoFile();
+	const auto file = (type == Type::File)
+		&& (document->isTheme()
 			|| document->isImage()
-			|| !document->canBeStreamed()));
+			|| !document->canBeStreamed());
+	return tg_shared_media_matches_document(
+		int(type), voice, round, audio, gif, video, file) != 0;
 }
 
 } // namespace
