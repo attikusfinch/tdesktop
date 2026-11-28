@@ -18,9 +18,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_file_origin.h"
 #include "data/data_session.h"
 #include "main/main_session.h"
-#include "storage/serialize_common.h"
 #include "ui/chat/chat_theme.h"
 #include "ui/color_int_conversion.h"
+
+#include <QtEndian>
 
 namespace Ui {
 
@@ -38,36 +39,10 @@ std::optional<QColor> MaybeColorFromSerialized(
 namespace Data {
 namespace {
 
-constexpr auto FromLegacyBackgroundId(int32 legacyId) -> WallPaperId {
-	return uint64(0xFFFFFFFF00000000ULL) | uint64(uint32(legacyId));
-}
-
-constexpr auto kUninitializedBackground = FromLegacyBackgroundId(-999);
-constexpr auto kTestingThemeBackground = FromLegacyBackgroundId(-666);
-constexpr auto kTestingDefaultBackground = FromLegacyBackgroundId(-665);
-constexpr auto kTestingEditorBackground = FromLegacyBackgroundId(-664);
-constexpr auto kThemeBackground = FromLegacyBackgroundId(-2);
-constexpr auto kCustomBackground = FromLegacyBackgroundId(-1);
-constexpr auto kLegacy1DefaultBackground = FromLegacyBackgroundId(0);
-constexpr auto kLegacy2DefaultBackground = 5947530738516623361;
-constexpr auto kLegacy3DefaultBackground = 5778236420632084488;
-constexpr auto kLegacy4DefaultBackground = 5945087215657811969;
-constexpr auto kDefaultBackground = 5933856211186221059;
-constexpr auto kIncorrectDefaultBackground = FromLegacyBackgroundId(105);
-
-constexpr auto kVersionTag = qint32(0x7FFFFFFF);
-constexpr auto kVersion = 1;
-
-using Ui::MaybeColorFromSerialized;
-
 [[nodiscard]] quint32 SerializeColor(const QColor &color) {
 	return (quint32(std::clamp(color.red(), 0, 255)) << 16)
 		| (quint32(std::clamp(color.green(), 0, 255)) << 8)
 		| quint32(std::clamp(color.blue(), 0, 255));
-}
-
-[[nodiscard]] quint32 SerializeMaybeColor(std::optional<QColor> color) {
-	return color ? SerializeColor(*color) : quint32(-1);
 }
 
 [[nodiscard]] WallpaperText WallpaperUnits(const QString &text) {
@@ -118,14 +93,6 @@ using Ui::MaybeColorFromSerialized;
 		rgb.size(),
 		encoded.data());
 	return QString::fromLatin1(encoded.constData(), qsizetype(size));
-}
-
-[[nodiscard]] qint32 RawFromLegacyFlags(qint32 legacyFlags) {
-	using Flag = WallPaperFlag;
-	return ((legacyFlags & (1 << 0)) ? qint32(Flag::Creator) : 0)
-		| ((legacyFlags & (1 << 1)) ? qint32(Flag::Default) : 0)
-		| ((legacyFlags & (1 << 3)) ? qint32(Flag::Pattern) : 0)
-		| ((legacyFlags & (1 << 4)) ? qint32(Flag::Dark) : 0);
 }
 
 } // namespace
@@ -465,134 +432,67 @@ std::optional<WallPaper> WallPaper::Create(const MTPDwallPaperNoFile &data) {
 }
 
 QByteArray WallPaper::serialize() const {
-	auto size = sizeof(quint64) // _id
-		+ sizeof(quint64) // _accessHash
-		+ sizeof(qint32) // version tag
-		+ sizeof(qint32) // version
-		+ sizeof(qint32) // _flags
-		+ Serialize::stringSize(_slug)
-		+ sizeof(qint32) // _settings
-		+ sizeof(qint32) // _backgroundColors.size()
-		+ (_backgroundColors.size() * sizeof(quint32)) // _backgroundColors
-		+ sizeof(qint32) // _intensity
-		+ sizeof(qint32) // _rotation
-		+ sizeof(quint64); // ownerId
-
-	auto result = QByteArray();
-	result.reserve(size);
-	{
-		auto stream = QDataStream(&result, QIODevice::WriteOnly);
-		stream.setVersion(QDataStream::Qt_5_1);
-		stream
-			<< quint64(_id)
-			<< quint64(_accessHash)
-			<< qint32(kVersionTag)
-			<< qint32(kVersion)
-			<< qint32(_flags)
-			<< _slug
-			<< qint32(_blurred ? 1 : 0)
-			<< qint32(_backgroundColors.size());
-		for (const auto &color : _backgroundColors) {
-			stream << SerializeMaybeColor(color);
-		}
-		stream
-			<< qint32(_intensity)
-			<< qint32(_rotation)
-			<< quint64(_ownerId.bare);
+	auto colors = std::vector<std::uint32_t>();
+	colors.reserve(_backgroundColors.size());
+	for (const auto &color : _backgroundColors) {
+		colors.push_back(SerializeColor(color));
 	}
+	const auto fields = WallpaperPersistence{
+		_id,
+		_accessHash,
+		_ownerId.bare,
+		std::uint32_t(qint32(_flags)),
+		_intensity,
+		_rotation,
+		_blurred ? 1U : 0U,
+	};
+	const auto slug = _slug.isNull() ? WallpaperText{} : WallpaperUnits(_slug);
+	const auto encode = [&](std::uint8_t *out, std::size_t capacity) {
+		return tdesktop_wallpaper_encode(
+			&fields, slug, colors.data(), colors.size(), out, capacity);
+	};
+	using Size = decltype(QByteArray().size());
+	const auto size = encode(nullptr, 0);
+	if (!size || size > std::size_t(std::numeric_limits<Size>::max())) {
+		return {};
+	}
+	auto result = QByteArray(Size(size), Qt::Uninitialized);
+	const auto written = encode(
+		reinterpret_cast<std::uint8_t*>(result.data()),
+		std::size_t(result.size()));
+	Assert(written == size);
 	return result;
 }
 
 std::optional<WallPaper> WallPaper::FromSerialized(
 		const QByteArray &serialized) {
-	if (serialized.isEmpty()) {
+	auto decoded = WallpaperDecoded();
+	if (!tdesktop_wallpaper_decode(
+			reinterpret_cast<const std::uint8_t*>(serialized.constData()),
+			std::size_t(serialized.size()),
+			&decoded)) {
 		return std::nullopt;
 	}
-
-	auto id = quint64();
-	auto accessHash = quint64();
-	auto versionTag = qint32();
-	auto version = qint32(0);
-
-	auto stream = QDataStream(serialized);
-	stream.setVersion(QDataStream::Qt_5_1);
-	stream
-		>> id
-		>> accessHash
-		>> versionTag;
-
-	auto flags = qint32();
-	auto ownerId = UserId();
-	auto slug = QString();
-	auto blurred = qint32();
-	auto backgroundColors = std::vector<QColor>();
-	auto intensity = qint32();
-	auto rotation = qint32();
-	if (versionTag == kVersionTag) {
-		auto bareOwnerId = quint64();
-		auto backgroundColorsCount = qint32();
-		stream
-			>> version
-			>> flags
-			>> slug
-			>> blurred
-			>> backgroundColorsCount;
-		if (backgroundColorsCount < 0 || backgroundColorsCount > 4) {
-			return std::nullopt;
-		}
-		backgroundColors.reserve(backgroundColorsCount);
-		for (auto i = 0; i != backgroundColorsCount; ++i) {
-			auto serialized = quint32();
-			stream >> serialized;
-			const auto color = MaybeColorFromSerialized(serialized);
-			if (!color) {
-				return std::nullopt;
-			}
-			backgroundColors.push_back(*color);
-		}
-		stream
-			>> intensity
-			>> rotation
-			>> bareOwnerId;
-		ownerId = UserId(BareId(bareOwnerId));
-	} else {
-		auto settings = qint32();
-		auto backgroundColor = quint32();
-		stream
-			>> slug
-			>> settings
-			>> backgroundColor
-			>> intensity;
-		if (!stream.atEnd()) {
-			auto field1 = qint32();
-			auto field2 = qint32();
-			stream >> field1;
-			if (!stream.atEnd()) {
-				stream >> field2;
-			}
-			ownerId = UserId(
-				BareId(uint32(field1)) | (BareId(uint32(field2)) << 32));
-		}
-		flags = RawFromLegacyFlags(versionTag);
-		blurred = (settings & qint32(1U << 1)) ? 1 : 0;
-		if (const auto color = MaybeColorFromSerialized(backgroundColor)) {
-			backgroundColors.push_back(*color);
+	const auto &fields = decoded.fields;
+	auto result = WallPaper(fields.id);
+	result._accessHash = fields.accessHash;
+	result._ownerId = UserId(BareId(fields.ownerId));
+	result._flags = WallPaperFlags::from_raw(qint32(fields.flags));
+	if (decoded.slugOffset) {
+		result._slug = QStringLiteral("");
+		if (decoded.slugSize) {
+			const auto count = qsizetype(decoded.slugSize / sizeof(char16_t));
+			result._slug.resize(count);
+			qFromBigEndian<quint16>(
+				serialized.constData() + decoded.slugOffset,
+				count,
+				result._slug.data());
 		}
 	}
-	if (stream.status() != QDataStream::Ok) {
-		return std::nullopt;
-	} else if (intensity < -100 || intensity > 100) {
-		return std::nullopt;
-	}
-	auto result = WallPaper(id);
-	result._accessHash = accessHash;
-	result._ownerId = ownerId;
-	result._flags = WallPaperFlags::from_raw(flags);
-	result._slug = slug;
-	result._blurred = (blurred == 1);
-	result._backgroundColors = std::move(backgroundColors);
-	result._intensity = intensity;
-	result._rotation = rotation;
+	result._blurred = (fields.blurred == 1);
+	result._backgroundColors = NativeColors(decoded.colors);
+	result._intensity = fields.intensity;
+	result._rotation = fields.rotation;
 	return result;
 }
 
@@ -603,7 +503,8 @@ std::optional<WallPaper> WallPaper::FromLegacySerialized(
 		QString slug) {
 	auto result = WallPaper(id);
 	result._accessHash = accessHash;
-	result._flags = WallPaperFlags::from_raw(RawFromLegacyFlags(flags));
+	result._flags = WallPaperFlags::from_raw(
+		qint32(tdesktop_wallpaper_legacy_flags(flags)));
 	result._slug = slug;
 	if (const auto colors = ParseColors(slug); colors.count == 1) {
 		result._backgroundColors = NativeColors(colors);
@@ -612,10 +513,10 @@ std::optional<WallPaper> WallPaper::FromLegacySerialized(
 }
 
 std::optional<WallPaper> WallPaper::FromLegacyId(qint32 legacyId) {
-	auto result = WallPaper(FromLegacyBackgroundId(legacyId));
-	if (!IsCustomWallPaper(result)) {
-		result._flags = WallPaperFlag::Default;
-	}
+	const auto id = tdesktop_wallpaper_legacy_id(legacyId);
+	auto result = WallPaper(id);
+	result._flags = WallPaperFlags::from_raw(
+		qint32(tdesktop_wallpaper_legacy_id_flags(id)));
 	return result;
 }
 
@@ -638,7 +539,7 @@ WallPaper WallPaper::FromEmojiId(const QString &emojiId) {
 
 WallPaper WallPaper::ConstructDefault() {
 	auto result = WallPaper(
-		kDefaultBackground
+		tdesktop_wallpaper_builtin_id(WallpaperIdentity::Default)
 	).withPatternIntensity(50).withBackgroundColors({
 		QColor(219, 221, 187),
 		QColor(107, 165, 135),
@@ -650,40 +551,46 @@ WallPaper WallPaper::ConstructDefault() {
 }
 
 WallPaper ThemeWallPaper() {
-	return WallPaper(kThemeBackground);
+	return WallPaper(tdesktop_wallpaper_builtin_id(WallpaperIdentity::Theme));
 }
 
 bool IsThemeWallPaper(const WallPaper &paper) {
-	return (paper.id() == kThemeBackground);
+	return tdesktop_wallpaper_classify_id(paper.id())
+		== WallpaperIdentity::Theme;
 }
 
 WallPaper CustomWallPaper() {
-	return WallPaper(kCustomBackground);
+	return WallPaper(tdesktop_wallpaper_builtin_id(WallpaperIdentity::Custom));
 }
 
 bool IsCustomWallPaper(const WallPaper &paper) {
-	return (paper.id() == kCustomBackground);
+	return tdesktop_wallpaper_classify_id(paper.id())
+		== WallpaperIdentity::Custom;
 }
 
 WallPaper Legacy1DefaultWallPaper() {
-	return WallPaper(kLegacy1DefaultBackground);
+	return WallPaper(
+		tdesktop_wallpaper_builtin_id(WallpaperIdentity::Legacy1Default));
 }
 
 bool IsLegacy1DefaultWallPaper(const WallPaper &paper) {
-	return (paper.id() == kLegacy1DefaultBackground);
+	return tdesktop_wallpaper_classify_id(paper.id())
+		== WallpaperIdentity::Legacy1Default;
 }
 
 bool IsLegacy2DefaultWallPaper(const WallPaper &paper) {
-	return (paper.id() == kLegacy2DefaultBackground)
-		|| (paper.id() == kIncorrectDefaultBackground);
+	return tdesktop_wallpaper_classify_id(paper.id())
+		== WallpaperIdentity::Legacy2Default;
 }
 
 bool IsLegacy3DefaultWallPaper(const WallPaper &paper) {
-	return (paper.id() == kLegacy3DefaultBackground);
+	return tdesktop_wallpaper_classify_id(paper.id())
+		== WallpaperIdentity::Legacy3Default;
 }
 
 bool IsLegacy4DefaultWallPaper(const WallPaper &paper) {
-	return (paper.id() == kLegacy4DefaultBackground);
+	return tdesktop_wallpaper_classify_id(paper.id())
+		== WallpaperIdentity::Legacy4Default;
 }
 
 WallPaper DefaultWallPaper() {
@@ -691,18 +598,12 @@ WallPaper DefaultWallPaper() {
 }
 
 bool IsDefaultWallPaper(const WallPaper &paper) {
-	return (paper.id() == kDefaultBackground);
+	return tdesktop_wallpaper_classify_id(paper.id())
+		== WallpaperIdentity::Default;
 }
 
 bool IsCloudWallPaper(const WallPaper &paper) {
-	return (paper.id() != kIncorrectDefaultBackground)
-		&& !IsThemeWallPaper(paper)
-		&& !IsCustomWallPaper(paper)
-		&& !IsLegacy1DefaultWallPaper(paper)
-		&& !details::IsUninitializedWallPaper(paper)
-		&& !details::IsTestingThemeWallPaper(paper)
-		&& !details::IsTestingDefaultWallPaper(paper)
-		&& !details::IsTestingEditorWallPaper(paper);
+	return tdesktop_wallpaper_is_cloud_id(paper.id()) != 0;
 }
 
 QImage GenerateDitheredGradient(const Data::WallPaper &paper) {
@@ -714,37 +615,44 @@ QImage GenerateDitheredGradient(const Data::WallPaper &paper) {
 namespace details {
 
 WallPaper UninitializedWallPaper() {
-	return WallPaper(kUninitializedBackground);
+	return WallPaper(
+		tdesktop_wallpaper_builtin_id(WallpaperIdentity::Uninitialized));
 }
 
 bool IsUninitializedWallPaper(const WallPaper &paper) {
-	return (paper.id() == kUninitializedBackground);
+	return tdesktop_wallpaper_classify_id(paper.id())
+		== WallpaperIdentity::Uninitialized;
 }
 
 WallPaper TestingThemeWallPaper() {
-	return WallPaper(kTestingThemeBackground);
+	return WallPaper(
+		tdesktop_wallpaper_builtin_id(WallpaperIdentity::TestingTheme));
 }
 
 bool IsTestingThemeWallPaper(const WallPaper &paper) {
-	return (paper.id() == kTestingThemeBackground);
+	return tdesktop_wallpaper_classify_id(paper.id())
+		== WallpaperIdentity::TestingTheme;
 }
 
 WallPaper TestingDefaultWallPaper() {
 	return WallPaper(
-		kTestingDefaultBackground
+		tdesktop_wallpaper_builtin_id(WallpaperIdentity::TestingDefault)
 	).withParamsFrom(DefaultWallPaper());
 }
 
 bool IsTestingDefaultWallPaper(const WallPaper &paper) {
-	return (paper.id() == kTestingDefaultBackground);
+	return tdesktop_wallpaper_classify_id(paper.id())
+		== WallpaperIdentity::TestingDefault;
 }
 
 WallPaper TestingEditorWallPaper() {
-	return WallPaper(kTestingEditorBackground);
+	return WallPaper(
+		tdesktop_wallpaper_builtin_id(WallpaperIdentity::TestingEditor));
 }
 
 bool IsTestingEditorWallPaper(const WallPaper &paper) {
-	return (paper.id() == kTestingEditorBackground);
+	return tdesktop_wallpaper_classify_id(paper.id())
+		== WallpaperIdentity::TestingEditor;
 }
 
 } // namespace details
