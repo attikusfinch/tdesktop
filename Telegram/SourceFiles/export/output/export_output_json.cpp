@@ -689,24 +689,6 @@ QByteArray SerializeRichCaption(
 	return SerializeObject(context.json, values);
 }
 
-QByteArray RichListKindToString(Data::RichListKind kind) {
-	using Kind = Data::RichListKind;
-	switch (kind) {
-	case Kind::Bullet: return "bullet";
-	case Kind::Ordered: return "ordered";
-	}
-	Unexpected("Kind in RichListKind.");
-}
-
-QByteArray RichQuoteContentToString(Data::RichQuoteContent content) {
-	using Content = Data::RichQuoteContent;
-	switch (content) {
-	case Content::Text: return "text";
-	case Content::Blocks: return "blocks";
-	}
-	Unexpected("Content in RichQuoteContent.");
-}
-
 QByteArray SerializeRichBlock(
 		RichSerializeContext &context,
 		const Data::RichBlock &data);
@@ -1043,10 +1025,13 @@ QByteArray SerializeRichBlock(
 		RichSerializeContext &context,
 		const Data::RichBlock &data) {
 	using Kind = Data::RichBlock::Kind;
-	using ListKind = Data::RichListKind;
-	using QuoteContent = Data::RichQuoteContent;
 	auto values = std::vector<RichJsonField>();
-	if (data.kind != Kind::Embed && data.kind != Kind::EmbedPost) {
+	if (data.kind != Kind::Embed
+		&& data.kind != Kind::EmbedPost
+		&& data.kind != Kind::List
+		&& data.kind != Kind::Quote
+		&& data.kind != Kind::Table
+		&& data.kind != Kind::Details) {
 		values.emplace_back(
 			"type",
 			SerializeString(RichBlockKindToString(data.kind)));
@@ -1100,53 +1085,45 @@ QByteArray SerializeRichBlock(
 		case Kind::Anchor:
 			values.emplace_back("name", SerializeString(data.name));
 			break;
-		case Kind::List:
-			values.emplace_back(
-				"kind",
-				SerializeString(RichListKindToString(data.listKind)));
-			if (data.listKind == ListKind::Ordered) {
-				values.emplace_back(
-					"reversed",
-					SerializeRichBool(data.orderedList.reversed));
-				if (data.orderedList.start) {
-					values.emplace_back(
-						"start",
-						Data::NumberToString(*data.orderedList.start));
-				}
-				if (data.orderedList.type) {
-					values.emplace_back(
-						"list_type",
-						SerializeString(*data.orderedList.type));
-				}
-			}
-			values.emplace_back(
-				"items",
-				SerializeRichListItems(context, data.listItems));
-			break;
-		case Kind::Quote:
-			values.emplace_back(
-				"content",
-				SerializeString(RichQuoteContentToString(
-					data.quoteContent)));
-			values.emplace_back(
-				"pullquote",
-				SerializeRichBool(data.pullquote));
-			switch (data.quoteContent) {
-			case QuoteContent::Text:
-				values.emplace_back(
-					"text",
-					SerializeRichText(context, data.text));
-				break;
-			case QuoteContent::Blocks:
-				values.emplace_back(
-					"blocks",
-					SerializeRichBlocks(context, data.blocks));
-				break;
-			}
-			values.emplace_back(
-				"caption",
-				SerializeRichText(context, data.quoteCaption));
-			break;
+		case Kind::List: {
+			const auto items = SerializeRichListItems(context, data.listItems);
+			const auto block = details::JsonListBlock{
+				.items = BorrowJsonBytes(items),
+				.listType = BorrowOptionalJsonBytes(data.orderedList.type),
+				.start = data.orderedList.start.value_or(0),
+				.ordered = data.listKind == Data::RichListKind::Ordered,
+				.reversed = data.orderedList.reversed,
+				.hasStart = data.orderedList.start.has_value(),
+			};
+			auto result = QByteArray();
+			details::desktop_export_json_list_block(
+				&block,
+				context.json.nesting.size() - 1,
+				WriteExportJson,
+				&result);
+			return result;
+		}
+		case Kind::Quote: {
+			const auto hasBlocks = (data.quoteContent
+				== Data::RichQuoteContent::Blocks);
+			const auto content = hasBlocks
+				? SerializeRichBlocks(context, data.blocks)
+				: SerializeRichText(context, data.text);
+			const auto caption = SerializeRichText(context, data.quoteCaption);
+			const auto block = details::JsonQuoteBlock{
+				.content = BorrowJsonBytes(content),
+				.caption = BorrowJsonBytes(caption),
+				.hasBlocks = hasBlocks,
+				.pullquote = data.pullquote,
+			};
+			auto result = QByteArray();
+			details::desktop_export_json_quote_block(
+				&block,
+				context.json.nesting.size() - 1,
+				WriteExportJson,
+				&result);
+			return result;
+		}
 		case Kind::Photo:
 			values.emplace_back(
 				"photo_id",
@@ -1235,32 +1212,40 @@ QByteArray SerializeRichBlock(
 		case Kind::Math:
 			values.emplace_back("formula", SerializeString(data.formula));
 			break;
-		case Kind::Table:
-			values.emplace_back(
-				"title",
-				SerializeRichText(context, data.text));
-			values.emplace_back(
-				"bordered",
-				SerializeRichBool(data.bordered));
-			values.emplace_back(
-				"striped",
-				SerializeRichBool(data.striped));
-			values.emplace_back(
-				"compact",
-				SerializeRichBool(data.compact));
-			values.emplace_back(
-				"rows",
-				SerializeRichTableRows(context, data.tableRows));
-			break;
-		case Kind::Details:
-			values.emplace_back(
-				"title",
-				SerializeRichText(context, data.text));
-			values.emplace_back("open", SerializeRichBool(data.open));
-			values.emplace_back(
-				"blocks",
-				SerializeRichBlocks(context, data.blocks));
-			break;
+		case Kind::Table: {
+			const auto title = SerializeRichText(context, data.text);
+			const auto rows = SerializeRichTableRows(context, data.tableRows);
+			const auto block = details::JsonTableBlock{
+				.title = BorrowJsonBytes(title),
+				.rows = BorrowJsonBytes(rows),
+				.bordered = data.bordered,
+				.striped = data.striped,
+				.compact = data.compact,
+			};
+			auto result = QByteArray();
+			details::desktop_export_json_table_block(
+				&block,
+				context.json.nesting.size() - 1,
+				WriteExportJson,
+				&result);
+			return result;
+		}
+		case Kind::Details: {
+			const auto title = SerializeRichText(context, data.text);
+			const auto blocks = SerializeRichBlocks(context, data.blocks);
+			const auto block = details::JsonDetailsBlock{
+				.title = BorrowJsonBytes(title),
+				.blocks = BorrowJsonBytes(blocks),
+				.open = data.open,
+			};
+			auto result = QByteArray();
+			details::desktop_export_json_details_block(
+				&block,
+				context.json.nesting.size() - 1,
+				WriteExportJson,
+				&result);
+			return result;
+		}
 		case Kind::RelatedArticles:
 			values.emplace_back(
 				"title",
@@ -2475,29 +2460,19 @@ Result JsonWriter::writePersonal(const Data::PersonalInfo &data) {
 	Expects(_output != nullptr);
 
 	const auto &info = data.user.info;
-	return _output->writeBlock(
-		prepareObjectItemStart("personal_information")
-		+ SerializeObject(_context, {
-		{ "user_id", Data::NumberToString(data.user.bareId) },
-		{ "first_name", SerializeString(info.firstName) },
-		{ "last_name", SerializeString(info.lastName) },
-		{
-			"phone_number",
-			SerializeString(Data::FormatPhoneNumber(info.phoneNumber))
-		},
-		{
-			"username",
-			(!data.user.username.isEmpty()
-				? SerializeString(FormatUsername(data.user.username))
-				: QByteArray())
-		},
-		{
-			"bio",
-			(!data.bio.isEmpty()
-				? SerializeString(data.bio)
-				: QByteArray())
-		},
-	}));
+	const auto phone = Data::FormatPhoneNumber(info.phoneNumber);
+	const auto username = FormatUsername(data.user.username);
+	auto block = QByteArray();
+	details::desktop_export_json_personal({
+		data.user.bareId,
+		BorrowJsonBytes(info.firstName),
+		BorrowJsonBytes(info.lastName),
+		BorrowJsonBytes(phone),
+		BorrowJsonBytes(username),
+		BorrowJsonBytes(data.bio),
+	}, _context.nesting.size(), _currentNestingHadItem, WriteExportJson, &block);
+	_currentNestingHadItem = true;
+	return _output->writeBlock(block);
 }
 
 Result JsonWriter::writeUserpicsStart(const Data::UserpicsInfo &data) {
@@ -2975,40 +2950,22 @@ Result JsonWriter::writeDialogStart(const Data::DialogInfo &data) {
 		}
 	}
 
-	using Type = Data::DialogInfo::Type;
-	const auto TypeString = [](Type type) {
-		switch (type) {
-		case Type::Unknown: return "";
-		case Type::Self: return "saved_messages";
-		case Type::Replies: return "replies";
-		case Type::VerifyCodes: return "verification_codes";
-		case Type::Personal: return "personal_chat";
-		case Type::Bot: return "bot_chat";
-		case Type::PrivateGroup: return "private_group";
-		case Type::PrivateSupergroup: return "private_supergroup";
-		case Type::PublicSupergroup: return "public_supergroup";
-		case Type::PrivateChannel: return "private_channel";
-		case Type::PublicChannel: return "public_channel";
-		}
-		Unexpected("Dialog type in TypeString.");
+	const auto header = details::JsonDialogHeader{
+		.name = BorrowJsonBytes(data.name),
+		.id = Data::PeerToBareId(data.peerId),
+		.type = static_cast<std::int32_t>(data.type),
 	};
-
-	auto block = _settings.onlySinglePeer()
-		? QByteArray()
-		: prepareArrayItemStart();
-	block.append(pushNesting(Context::kObject));
-	if (data.type != Type::Self
-		&& data.type != Type::Replies
-		&& data.type != Type::VerifyCodes) {
-		block.append(prepareObjectItemStart("name")
-			+ StringAllowNull(data.name));
-	}
-	block.append(prepareObjectItemStart("type")
-		+ StringAllowNull(TypeString(data.type)));
-	block.append(prepareObjectItemStart("id")
-		+ Data::NumberToString(Data::PeerToBareId(data.peerId)));
-	block.append(prepareObjectItemStart("messages"));
-	block.append(pushNesting(Context::kArray));
+	auto block = QByteArray();
+	details::desktop_export_json_dialog_header(
+		&header,
+		_context.nesting.size(),
+		_settings.onlySinglePeer(),
+		_currentNestingHadItem,
+		WriteExportJson,
+		&block);
+	_context.nesting.push_back(Context::kObject);
+	_context.nesting.push_back(Context::kArray);
+	_currentNestingHadItem = false;
 	return _output->writeBlock(block);
 }
 

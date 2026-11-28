@@ -5451,34 +5451,15 @@ Result HtmlWriter::writePreparedPersonal(
 	block.append(_summary->pushDiv("pull_right userpic_wrap"));
 	block.append(_summary->pushUserpic(userpic));
 	block.append(_summary->popTag());
-	const auto pushRows = [&](
-			QByteArray name,
-			std::vector<std::pair<QByteArray, QByteArray>> &&values) {
-		block.append(_summary->pushDiv("rows " + name));
-		for (const auto &[key, value] : values) {
-			if (value.isEmpty()) {
-				continue;
-			}
-			block.append(_summary->pushDiv("row"));
-			block.append(_summary->pushDiv("label details"));
-			block.append(SerializeString(key));
-			block.append(_summary->popTag());
-			block.append(_summary->pushDiv("value bold"));
-			block.append(SerializeString(value));
-			block.append(_summary->popTag());
-			block.append(_summary->popTag());
-		}
-		block.append(_summary->popTag());
-	};
-	pushRows("names", {
-		{ "First name", info.firstName },
-		{ "Last name", info.lastName },
-	});
-	pushRows("info", {
-		{ "Phone number", Data::FormatPhoneNumber(info.phoneNumber) },
-		{ "Username", FormatUsername(data.user.username) },
-	});
-	pushRows("bio", { { "Bio", data.bio } });
+	auto rows = QByteArray();
+	HtmlRust::tg_export_html_personal_rows({
+		info.firstName,
+		info.lastName,
+		Data::FormatPhoneNumber(info.phoneNumber),
+		FormatUsername(data.user.username),
+		data.bio,
+	}, _summary->indent().size(), &rows, WriteHtmlBytes);
+	block.append(rows);
 	block.append(_summary->popTag());
 
 	_summaryNeedDivider = true;
