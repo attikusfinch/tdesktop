@@ -192,6 +192,7 @@ PRIVATE
     api/api_hash.h
     api/api_invite_links.cpp
     api/api_invite_links.h
+    api/api_invite_links_bridge.h
     api/api_media.cpp
     api/api_media.h
     api/api_messages_search.cpp
