@@ -24,10 +24,10 @@ namespace Media::Player {
 
 class PlayButtonLayout {
 public:
-	enum class State {
-		Play,
-		Pause,
-		Cancel,
+	enum class State : uint32 {
+		Play = 0,
+		Pause = 1,
+		Cancel = 2,
 	};
 	PlayButtonLayout(
 		const style::MediaPlayerPlayIcon &st,
