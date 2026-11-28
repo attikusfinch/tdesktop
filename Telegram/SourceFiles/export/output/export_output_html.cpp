@@ -207,101 +207,40 @@ QByteArray FormatText(
 		const QString &internalLinksDomain,
 		const QString &relativeLinkBase) {
 	using Type = Data::TextPart::Type;
-	using Target = HtmlRust::Target;
 	if (data.empty()) {
 		return QByteArray();
+	} else if (data.size() == 1 && data.front().type == Type::Text) {
+		return SerializeString(data.front().text);
 	}
 
 	auto domain = QByteArray();
 	auto targets = std::vector<QByteArray>();
-	auto parts = std::vector<HtmlRust::Part>();
+	auto parts = std::vector<HtmlRust::TextEntityInput>();
+	targets.reserve(data.size());
 	parts.reserve(data.size());
 	for (const auto &part : data) {
 		auto &out = parts.emplace_back();
 		out.text = part.text;
-		const auto wrap = [&](HtmlRust::Bytes prefix, HtmlRust::Bytes suffix) {
-			out.prefix = prefix;
-			out.suffix = suffix;
-		};
-		const auto link = [&](
-				HtmlRust::Bytes prefix,
-				Target type,
-				HtmlRust::Bytes target,
-				HtmlRust::Bytes afterTarget) {
-			wrap(prefix, "</a>");
-			out.targetType = type;
-			out.target = target;
-			out.afterTarget = afterTarget;
-		};
-		switch (part.type) {
-		case Type::Text:
-		case Type::Unknown:
-		case Type::BankCard:
-		case Type::TonAddress: break;
-		case Type::Mention:
-			if (domain.isNull()) {
-				domain = internalLinksDomain.toUtf8();
-			}
-			link("<a href=\"", Target::TextTail, domain, "\">");
-			break;
-		case Type::Hashtag:
-			link("<a href=\"\" onclick=\"return ShowHashtag(",
-				Target::ScriptTail, {}, ")\">");
-			break;
-		case Type::BotCommand:
-			link("<a href=\"\" onclick=\"return ShowBotCommand(",
-				Target::ScriptTail, {}, ")\">");
-			break;
-		case Type::Cashtag:
-			link("<a href=\"\" onclick=\"return ShowCashtag(",
-				Target::ScriptTail, {}, ")\">");
-			break;
-		case Type::Url:
-		case Type::TextUrl:
+		out.kind = static_cast<std::uint32_t>(part.type);
+		if (part.type == Type::Mention && domain.isNull()) {
+			domain = internalLinksDomain.toUtf8();
+		} else if (part.type == Type::Url || part.type == Type::TextUrl) {
 			if (auto href = SafeMessageHref(
 					part.type == Type::Url ? part.text : part.additional)) {
-				targets.push_back(std::move(*href));
-				link("<a href=\"", Target::Plain, targets.back(), "\">");
+				out.href = targets.emplace_back(std::move(*href));
 			}
-			break;
-		case Type::Email:
-			link("<a href=\"mailto:", Target::Text, {}, "\">");
-			break;
-		case Type::Phone:
-			link("<a href=\"tel:", Target::Text, {}, "\">");
-			break;
-		case Type::Bold: wrap("<strong>", "</strong>"); break;
-		case Type::Italic: wrap("<em>", "</em>"); break;
-		case Type::Code: wrap("<code>", "</code>"); break;
-		case Type::Pre: wrap("<pre>", "</pre>"); break;
-		case Type::Underline: wrap("<u>", "</u>"); break;
-		case Type::Strike: wrap("<s>", "</s>"); break;
-		case Type::Blockquote: wrap("<blockquote>", "</blockquote>"); break;
-		case Type::MentionName:
-			wrap("<a href=\"\" onclick=\"return ShowMentionName()\">", "</a>");
-			break;
-		case Type::Spoiler:
-			wrap("<span class=\"spoiler hidden\" onclick=\"ShowSpoiler(this)\">"
-				"<span aria-hidden=\"true\">", "</span></span>");
-			break;
-		case Type::CustomEmoji:
-			if (part.additional.isEmpty()) {
-				wrap("<a href=\"\" onclick=\"return ShowNotLoadedEmoji();\">", "</a>");
-			} else if (part.additional == Data::TextPart::UnavailableEmoji()) {
-				wrap("<a href=\"\" onclick=\"return ShowNotAvailableEmoji();\">", "</a>");
-			} else {
-				targets.push_back((relativeLinkBase + part.additional).toUtf8());
-				link("<a href = \"", Target::Plain, targets.back(), "\">");
+		} else if (part.type == Type::CustomEmoji && !part.additional.isEmpty()) {
+			out.unavailableEmoji = (part.additional
+				== Data::TextPart::UnavailableEmoji());
+			if (!out.unavailableEmoji) {
+				out.href = targets.emplace_back(
+					(relativeLinkBase + part.additional).toUtf8());
 			}
-			break;
 		}
 	}
-	if (parts.size() == 1 && !parts.front().prefix.size) {
-		return SerializeString(data.front().text);
-	}
 	auto result = QByteArray();
-	HtmlRust::tg_export_html_text(
-		parts.data(), parts.size(), &result, WriteHtmlBytes);
+	HtmlRust::tg_export_html_text_entities(
+		parts.data(), parts.size(), domain, &result, WriteHtmlBytes);
 	return result;
 }
 
@@ -2395,6 +2334,12 @@ QByteArray RichHtmlRenderer::renderCustomEmojiLink(
 	return result;
 }
 
+QByteArray RenderRichLeaf(const HtmlRust::RichLeafMarkup &input) {
+	auto result = QByteArray();
+	HtmlRust::tg_export_html_rich_leaf(input, &result, WriteHtmlBytes);
+	return result;
+}
+
 QByteArray RichHtmlRenderer::renderText(const Data::RichText &text) {
 	using Attributes = std::map<QByteArray, QByteArray>;
 	using Type = Data::RichText::Type;
@@ -2462,17 +2407,11 @@ QByteArray RichHtmlRenderer::renderText(const Data::RichText &text) {
 		result += _context.popTag();
 		return result;
 	}
-	case Type::Math: {
-		auto result = _context.pushTag("span", {
-			{ "class", "rich_math_inline" },
-			{ "data-rich-kind", "inline-math" },
-			{ "dir", "ltr" },
-			{ "inline", QByteArray() },
+	case Type::Math:
+		return RenderRichLeaf({
+			.text = text.data,
+			.kind = HtmlRust::RichLeafKind::InlineMath,
 		});
-		result += SerializeString(text.data);
-		result += _context.popTag();
-		return result;
-	}
 	case Type::CustomEmoji: {
 		auto result = _context.pushTag("span", {
 			{ "class", "rich_custom_emoji" },
@@ -2608,19 +2547,13 @@ QByteArray RichHtmlRenderer::renderText(const Data::RichText &text) {
 		result += _context.popTag();
 		return result;
 	}
-	case Type::InlineImage: {
-		auto result = _context.pushTag("span", {
-			{ "class", "rich_inline_fallback" },
-			{ "data-document-id", Data::NumberToString(text.id) },
-			{ "data-rich-kind", "inline-image" },
-			{ "data-source-height", Data::NumberToString(text.height) },
-			{ "data-source-width", Data::NumberToString(text.width) },
-			{ "inline", QByteArray() },
+	case Type::InlineImage:
+		return RenderRichLeaf({
+			.documentId = text.id,
+			.width = text.width,
+			.height = text.height,
+			.kind = HtmlRust::RichLeafKind::InlineImage,
 		});
-		result += "Inline image";
-		result += _context.popTag();
-		return result;
-	}
 	case Type::Diff: {
 		auto result = _context.pushTag("span", {
 			{ "class", "rich_diff" },
@@ -2961,12 +2894,12 @@ QByteArray RichHtmlRenderer::renderTableCell(
 QByteArray RichHtmlRenderer::renderFallback(
 		const QByteArray &kind,
 		const QByteArray &label) {
-	auto result = _context.pushTag(
-		"div",
-		RichBlockAttributes("rich_fallback", kind));
-	result += SerializeString(label);
-	result += _context.popTag();
-	return result;
+	return RenderRichLeaf({
+		.text = label,
+		.fallbackKind = kind,
+		.depth = std::size_t(_context.indent().size()),
+		.kind = HtmlRust::RichLeafKind::Fallback,
+	});
 }
 
 QByteArray RichHtmlRenderer::renderBlock(const Data::RichBlock &block) {
@@ -3004,22 +2937,20 @@ QByteArray RichHtmlRenderer::renderBlock(const Data::RichBlock &block) {
 		return renderAuthorDate(block);
 	case Kind::Code:
 		return renderCode(block);
-	case Kind::Divider: {
-		auto attributes = RichBlockAttributes("rich_divider", "divider");
-		attributes.emplace("empty", QByteArray());
-		return _context.pushTag("hr", std::move(attributes));
-	}
+	case Kind::Divider:
+		return RenderRichLeaf({
+			.depth = std::size_t(_context.indent().size()),
+			.kind = HtmlRust::RichLeafKind::Divider,
+		});
 	case Kind::Anchor: {
 		const auto id = blockAnchorId(block);
 		if (!id) {
 			return renderFallback("malformed", "Malformed rich content");
 		}
-		auto attributes = RichBlockAttributes("rich_anchor", "anchor");
-		attributes.emplace("id", *id);
-		attributes.emplace("inline", QByteArray());
-		auto result = _context.pushTag("span", std::move(attributes));
-		result += _context.popTag();
-		return result;
+		return RenderRichLeaf({
+			.text = *id,
+			.kind = HtmlRust::RichLeafKind::Anchor,
+		});
 	}
 	case Kind::List:
 		return renderList(block);
@@ -3045,15 +2976,11 @@ QByteArray RichHtmlRenderer::renderBlock(const Data::RichBlock &block) {
 		return renderAudio(block);
 	case Kind::File:
 		return renderFile(block);
-	case Kind::Math: {
-		auto attributes = RichBlockAttributes("rich_math_display", "math");
-		attributes.emplace("dir", "ltr");
-		attributes.emplace("inline", QByteArray());
-		auto result = _context.pushTag("div", std::move(attributes));
-		result += SerializeString(block.formula);
-		result += _context.popTag();
-		return result;
-	}
+	case Kind::Math:
+		return RenderRichLeaf({
+			.text = block.formula,
+			.kind = HtmlRust::RichLeafKind::DisplayMath,
+		});
 	case Kind::Table:
 		return renderTable(block);
 	case Kind::Details:
@@ -4182,22 +4109,21 @@ auto HtmlWriter::Wrap::pushMessage(
 		block.append(popTag());
 	}
 	block.append(pushDiv("body"));
-	block.append(pushTag("div", {
-		{ "class", "pull_right date details" },
-		{ "title", FormatDateTime(message.date, true) },
-	}));
-	block.append(FormatTimeText(message.date));
-	block.append(popTag());
-	if (wrap) {
-		block.append(pushDiv("from_name"));
-		block.append(SerializeString(
-			ComposeName(userpic, "Deleted Account")));
-		if (!via.isEmpty()
-			&& (!message.forwarded || message.showForwardedAsOriginal)) {
-			block.append(" via @" + via);
-		}
-		block.append(popTag());
-	}
+	auto attribution = QByteArray();
+	HtmlRust::tg_export_html_message_header({
+		.dateTitle = FormatDateTime(message.date, true),
+		.timeText = FormatTimeText(message.date),
+		.senderName = wrap
+			? ComposeName(userpic, "Deleted Account")
+			: QByteArray(),
+		.escapedVia = wrap
+				&& (!message.forwarded || message.showForwardedAsOriginal)
+			? via
+			: QByteArray(),
+		.depth = std::size_t(indent().size()),
+		.showSender = wrap,
+	}, &attribution, WriteHtmlBytes);
+	block.append(attribution);
 	if (showForwardedInfo) {
 		const auto forwardedWrap = grouping.forwardedWrap || previousWasService;
 		if (forwardedWrap) {
@@ -4207,31 +4133,25 @@ auto HtmlWriter::Wrap::pushMessage(
 		}
 		block.append(pushDiv("forwarded body"));
 		if (forwardedWrap) {
-			block.append(pushDiv("from_name"));
-			block.append(SerializeString(
-				ComposeName(forwardedUserpic, "Deleted Account")));
-			if (!via.isEmpty()) {
-				block.append(" via @" + via);
-			}
-			block.append(pushTag("span", {
-				{ "class", "date details" },
-				{ "title", FormatDateTime(message.forwardedDate, true) },
-				{ "inline", "" }
-			}));
-			block.append(' ' + FormatDateTime(message.forwardedDate));
-			block.append(popTag());
-			block.append(popTag());
+			HtmlRust::tg_export_html_forwarded_header({
+				.senderName = ComposeName(forwardedUserpic, "Deleted Account"),
+				.escapedVia = via,
+				.dateTitle = FormatDateTime(message.forwardedDate, true),
+				.dateText = FormatDateTime(message.forwardedDate),
+				.depth = std::size_t(indent().size()),
+			}, &attribution, WriteHtmlBytes);
+			block.append(attribution);
 		}
 	}
 	if (message.replyToMsgId) {
-		block.append(pushDiv("reply_to details"));
-		if (message.replyToPeerId) {
-			block.append("In reply to a message in another chat");
-		} else {
-			block.append("In reply to ");
-			block.append(wrapReplyToLink("this message"));
-		}
-		block.append(popTag());
+		HtmlRust::tg_export_html_message_reply({
+			.linkHtml = message.replyToPeerId
+				? QByteArray()
+				: wrapReplyToLink("this message"),
+			.depth = std::size_t(indent().size()),
+			.anotherChat = bool(message.replyToPeerId),
+		}, &attribution, WriteHtmlBytes);
+		block.append(attribution);
 	}
 
 	block.append(
