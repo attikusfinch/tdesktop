@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
+#include "api/api_unread_things_rust.h"
+
 class ApiWrap;
 class PeerData;
 class ChannelData;
@@ -44,9 +46,13 @@ private:
 
 	const not_null<ApiWrap*> _api;
 
-	base::flat_map<not_null<Data::Thread*>, mtpRequestId> _mentionsRequests;
-	base::flat_map<not_null<Data::Thread*>, mtpRequestId> _reactionsRequests;
-	base::flat_map<not_null<Data::Thread*>, mtpRequestId> _pollVotesRequests;
+	TgApiUnreadOwner _owner;
+	void drive(
+		TgApiUnreadCommand command,
+		Data::Thread *thread = nullptr,
+		const void *result = nullptr,
+		const base::flat_set<MsgId> *ids = nullptr,
+		ChannelData *channel = nullptr);
 
 };
 
