@@ -142,12 +142,17 @@ struct ArticleInput {
 	Bytes date;
 	Bytes description;
 	Bytes fileDescription;
+	std::uint64_t webpageId;
+	std::uint64_t photoId;
+	std::int64_t publishedDate;
+	std::int32_t index;
+	bool hasPhoto;
+	bool hasDate;
 };
 
 struct ArticlePlan {
 	Bytes title;
 	Bytes cardDescription;
-	Bytes afterCardDescription;
 };
 
 struct SessionDates {
@@ -947,6 +952,12 @@ bool tg_export_html_plan_slideshow(
 	std::size_t count,
 	SlideshowPlan *plan);
 
+void tg_export_html_render_slideshow_controls(
+	std::size_t count,
+	std::size_t depth,
+	void *context,
+	Write write);
+
 void tg_export_html_poll_rows(
 	const PollRow *rows,
 	std::size_t count,
@@ -967,11 +978,14 @@ void tg_export_html_giveaway_results(
 	void *context,
 	Write write);
 
-void tg_export_html_plan_article(
+void tg_export_html_open_related_article(
 	const ArticleInput &input,
 	ArticlePlan &plan,
-	void *context,
-	Write writeStatus);
+	std::size_t depth,
+	void *opening,
+	void *afterCard,
+	void *status,
+	Write write);
 
 void tg_export_html_session_entries(
 	const SessionInput *rows,
@@ -1054,16 +1068,18 @@ ThumbnailSize tg_export_html_thumbnail_size(
 	bool expandForRetina,
 	ThumbnailSize (*scale)(ThumbnailSize, ThumbnailSize));
 
-void tg_export_html_plan_embed(
+void tg_export_html_open_embed(
 	const EmbedInput &input,
 	EmbedPlan &plan,
+	std::size_t depth,
 	void *context,
-	void (*write)(void *, const Attribute *, std::size_t));
-void tg_export_html_plan_embed_post(
+	Write write);
+void tg_export_html_open_embed_post(
 	const EmbedPostInput &input,
 	EmbedCard &card,
+	std::size_t depth,
 	void *context,
-	void (*write)(void *, const Attribute *, std::size_t));
+	Write write);
 
 void tg_export_html_paid_messages_refunded(
 	const PaidMessagesRefundedInput &input,

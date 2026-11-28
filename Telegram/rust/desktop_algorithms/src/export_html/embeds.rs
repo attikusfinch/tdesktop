@@ -1,7 +1,5 @@
-use super::{Attribute, Bytes};
+use super::{append_open_tag, Bytes, Write};
 use std::ffi::c_void;
-
-type WriteAttributes = unsafe extern "C" fn(*mut c_void, *const Attribute, usize);
 
 #[repr(C)]
 pub struct EmbedInput {
@@ -49,13 +47,6 @@ fn bytes(value: &[u8]) -> Bytes {
     }
 }
 
-fn attribute(name: &[u8], value: &[u8]) -> Attribute {
-    Attribute {
-        name: bytes(name),
-        value: bytes(value),
-    }
-}
-
 fn flag(value: bool) -> &'static [u8] {
     if value {
         b"true"
@@ -65,31 +56,32 @@ fn flag(value: bool) -> &'static [u8] {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn tg_export_html_plan_embed(
+pub unsafe extern "C" fn tg_export_html_open_embed(
     input: &EmbedInput,
     plan: &mut EmbedPlan,
+    depth: usize,
     context: *mut c_void,
-    write: WriteAttributes,
+    write: Write,
 ) {
     let source = input.has_poster && input.has_url;
     let poster_id = input.poster_photo_id.to_string();
     let width = input.width.to_string();
     let height = input.height.to_string();
-    let mut attributes = vec![
-        attribute(b"class", b"rich_block rich_media_item rich_embed"),
-        attribute(b"data-rich-kind", b"embed"),
-        attribute(b"data-full-width", flag(input.full_width)),
-        attribute(b"data-allow-scrolling", flag(input.allow_scrolling)),
-        attribute(b"data-rich-has-meta", flag(source && input.url.size != 0)),
+    let mut attributes: Vec<(&[u8], &[u8])> = vec![
+        (b"class", b"rich_block rich_media_item rich_embed"),
+        (b"data-allow-scrolling", flag(input.allow_scrolling)),
+        (b"data-full-width", flag(input.full_width)),
     ];
     if input.has_poster {
-        attributes.push(attribute(b"data-poster-photo-id", poster_id.as_bytes()));
+        attributes.push((b"data-poster-photo-id", poster_id.as_bytes()));
+    }
+    attributes.push((b"data-rich-has-meta", flag(source && input.url.size != 0)));
+    attributes.push((b"data-rich-kind", b"embed"));
+    if input.has_height {
+        attributes.push((b"data-source-height", height.as_bytes()));
     }
     if input.has_width {
-        attributes.push(attribute(b"data-source-width", width.as_bytes()));
-    }
-    if input.has_height {
-        attributes.push(attribute(b"data-source-height", height.as_bytes()));
+        attributes.push((b"data-source-width", width.as_bytes()));
     }
     *plan = EmbedPlan {
         card: EmbedCard {
@@ -100,28 +92,31 @@ pub unsafe extern "C" fn tg_export_html_plan_embed(
         source,
         card_url: !input.has_poster && input.has_url,
     };
-    unsafe { write(context, attributes.as_ptr(), attributes.len()) };
+    let mut output = Vec::new();
+    append_open_tag(&mut output, b"figure", attributes, depth, true, false);
+    unsafe { write(context, output.as_ptr(), output.len()) };
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn tg_export_html_plan_embed_post(
+pub unsafe extern "C" fn tg_export_html_open_embed_post(
     input: &EmbedPostInput,
     card: &mut EmbedCard,
+    depth: usize,
     context: *mut c_void,
-    write: WriteAttributes,
+    write: Write,
 ) {
     let webpage = input.webpage_id.to_string();
     let photo = input.author_photo_id.to_string();
     let date = input.date.to_string();
-    let attributes = [
-        attribute(b"class", b"rich_block rich_embed_post"),
-        attribute(b"data-rich-kind", b"embed-post"),
-        attribute(b"data-webpage-id", webpage.as_bytes()),
-        attribute(b"data-author-photo-id", photo.as_bytes()),
-        attribute(b"data-date", date.as_bytes()),
-        attribute(b"data-rich-has-meta", flag(input.url.size != 0)),
-        attribute(b"data-rich-has-items", flag(input.has_items)),
-        attribute(b"data-rich-items-end-media", flag(input.items_end_media)),
+    let attributes: [(&[u8], &[u8]); 8] = [
+        (b"class", b"rich_block rich_embed_post"),
+        (b"data-author-photo-id", photo.as_bytes()),
+        (b"data-date", date.as_bytes()),
+        (b"data-rich-has-items", flag(input.has_items)),
+        (b"data-rich-has-meta", flag(input.url.size != 0)),
+        (b"data-rich-items-end-media", flag(input.items_end_media)),
+        (b"data-rich-kind", b"embed-post"),
+        (b"data-webpage-id", webpage.as_bytes()),
     ];
     let author = unsafe { input.author.read() };
     *card = EmbedCard {
@@ -132,5 +127,7 @@ pub unsafe extern "C" fn tg_export_html_plan_embed_post(
         }),
         classes: bytes(b"media_contact"),
     };
-    unsafe { write(context, attributes.as_ptr(), attributes.len()) };
+    let mut output = Vec::new();
+    append_open_tag(&mut output, b"section", attributes, depth, true, false);
+    unsafe { write(context, output.as_ptr(), output.len()) };
 }

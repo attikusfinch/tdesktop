@@ -15,8 +15,14 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace Export {
 namespace Output {
 namespace HtmlRust {
+struct ArticleInput;
+struct ArticlePlan;
 struct ButtonInput;
 struct Bytes;
+struct EmbedCard;
+struct EmbedInput;
+struct EmbedPlan;
+struct EmbedPostInput;
 struct ListInput;
 struct ListItemInput;
 struct ProseBlock;
@@ -45,6 +51,17 @@ public:
 	[[nodiscard]] QByteArray pushRichListItem(
 		const HtmlRust::ListItemInput &input,
 		bool ordered);
+	[[nodiscard]] QByteArray pushEmbed(
+		const HtmlRust::EmbedInput &input,
+		HtmlRust::EmbedPlan &plan);
+	[[nodiscard]] QByteArray pushEmbedPost(
+		const HtmlRust::EmbedPostInput &input,
+		HtmlRust::EmbedCard &card);
+	[[nodiscard]] QByteArray pushRelatedArticle(
+		const HtmlRust::ArticleInput &input,
+		HtmlRust::ArticlePlan &plan,
+		QByteArray &afterCard,
+		QByteArray &status);
 	[[nodiscard]] QByteArray popTag();
 	[[nodiscard]] QByteArray indent() const;
 	[[nodiscard]] bool empty() const;
