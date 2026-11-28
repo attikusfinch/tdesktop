@@ -4,6 +4,7 @@ mod album_layout;
 mod audio_waveform;
 mod auto_download;
 mod birthday;
+mod blocked_peers;
 mod business_hours;
 mod chat_filters;
 mod cloud_themes;
