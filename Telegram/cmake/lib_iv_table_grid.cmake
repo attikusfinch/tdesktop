@@ -4,9 +4,9 @@
 # For license and copyright information please follow this link:
 # https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
-set(iv_grid_root "${CMAKE_CURRENT_LIST_DIR}/../rust/iv_table_grid")
+set(iv_grid_root "${CMAKE_CURRENT_LIST_DIR}/../rust/desktop_algorithms")
 if (NOT EXISTS "${iv_grid_root}/Cargo.toml" OR NOT EXISTS "${iv_grid_root}/Cargo.lock")
-    message(FATAL_ERROR "Place iv_table_grid with its Cargo.toml and Cargo.lock in Telegram/rust/iv_table_grid.")
+    message(FATAL_ERROR "Place the desktop_algorithms crate with its Cargo.toml and Cargo.lock in Telegram/rust/desktop_algorithms.")
 endif()
 
 if (WIN32 AND NOT DESKTOP_APP_USE_PACKAGED AND TARGET desktop-app::external_tdesktop_rust)
@@ -64,7 +64,7 @@ if (WIN32 AND MSVC)
         # prepare.py installs rust-src and can use an x64-hosted compiler.
         set(iv_grid_build_std ON)
     endif()
-    set(iv_grid_filename iv_table_grid.lib)
+    set(iv_grid_filename desktop_algorithms.lib)
     list(APPEND iv_grid_platform_libraries kernel32 ntdll userenv ws2_32 dbghelp)
     set(iv_grid_runtime "${CMAKE_MSVC_RUNTIME_LIBRARY}")
     if (NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
@@ -105,7 +105,7 @@ elseif (APPLE AND CMAKE_SYSTEM_NAME STREQUAL "Darwin")
             set(iv_grid_lipo "${iv_grid_lipo_program}")
         endif()
     endif()
-    set(iv_grid_filename libiv_table_grid.a)
+    set(iv_grid_filename libdesktop_algorithms.a)
     if (CMAKE_OSX_DEPLOYMENT_TARGET)
         list(APPEND iv_grid_environment "MACOSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}")
     endif()
@@ -136,7 +136,7 @@ elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
     if (NOT iv_grid_targets MATCHES "^[a-zA-Z0-9_]+(-[a-zA-Z0-9_]+)*-linux-gnu[a-zA-Z0-9_]*$")
         message(FATAL_ERROR "iv_table_grid requires a GNU libc Rust target on Linux. Set TDESKTOP_IV_GRID_LINUX_TARGET to a matching *-linux-gnu triple.")
     endif()
-    set(iv_grid_filename libiv_table_grid.a)
+    set(iv_grid_filename libdesktop_algorithms.a)
     set(THREADS_PREFER_PTHREAD_FLAG ON)
     find_package(Threads REQUIRED)
     list(APPEND iv_grid_platform_libraries Threads::Threads ${CMAKE_DL_LIBS} gcc_s m rt util)
@@ -162,7 +162,7 @@ add_custom_target(iv_table_grid_rust_build
         "-DIV_GRID_DEBUG=$<CONFIG:Debug>"
         -P "${CMAKE_CURRENT_LIST_DIR}/build_iv_table_grid.cmake"
     BYPRODUCTS "${iv_grid_out}/${iv_grid_filename}"
-    COMMENT "Building iv_table_grid with Cargo"
+    COMMENT "Building desktop_algorithms with Cargo"
     VERBATIM
 )
 set_target_properties(iv_table_grid_rust_build PROPERTIES FOLDER "(external)")
