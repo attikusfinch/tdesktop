@@ -584,10 +584,13 @@ AudioMsgId Instance::trackInItem(
 	if (i == end(tracks)) {
 		return AudioMsgId();
 	}
-	const auto index = int(i - begin(tracks))
-		+ ((order(data) == OrderMode::Reverse) ? -delta : delta);
-	return (index >= 0 && index < int(tracks.size()))
-		? AudioMsgId(tracks[index], data->current.contextId())
+	const auto move = tdesktop_player_playlist_move(
+		int(i - begin(tracks)),
+		delta,
+		order(data) == OrderMode::Reverse,
+		0);
+	return (move.index >= 0 && move.index < int(tracks.size()))
+		? AudioMsgId(tracks[move.index], data->current.contextId())
 		: AudioMsgId();
 }
 
