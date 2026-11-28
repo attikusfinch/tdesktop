@@ -17,6 +17,7 @@ mod editor_snapping;
 mod editor_strokes;
 mod editor_trim;
 mod editor_zoom;
+mod emoji_keywords;
 mod export_dialogs;
 mod export_entities;
 mod export_html;

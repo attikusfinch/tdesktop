@@ -24,15 +24,42 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 namespace {
 
-constexpr auto kNonStorageLocationToken = quint8(0x10);
+using namespace ImageLocationBridge;
 
-enum class NonStorageLocationType : quint8 {
-	Web,
-	Geo,
-	Url,
-	Memory,
-	AudioAlbumThumb,
+struct DownloadEncoding {
+	QByteArray payload;
+	std::uint8_t fixed[44];
+	std::uint8_t fixedSize = 0;
+	bool hasPayload = false;
 };
+
+DownloadEncoding EncodeDownload(const DownloadLocation &location) {
+	auto result = DownloadEncoding();
+	const auto fields = v::match(location.data, [&](const WebFileLocation &data) {
+		result.payload = data.url();
+		return DownloadFields{ .value = data.accessHash(), .kind = Web };
+	}, [&](const PlainUrlLocation &data) {
+		result.payload = data.url.toUtf8();
+		return DownloadFields{ .kind = Url };
+	}, [&](const InMemoryLocation &data) {
+		result.payload = data.bytes;
+		return DownloadFields{ .kind = Memory };
+	}, [](const AudioAlbumThumbLocation &data) {
+		return DownloadFields{ .value = data.documentId, .kind = Album };
+	}, [](const GeoPointLocation &data) {
+		return GeoFields(data);
+	}, [](const StorageFileLocation &) -> DownloadFields {
+		Unexpected("Variant in EncodeDownload.");
+	});
+	auto wire = fields;
+	result.hasPayload = (wire.kind == Web || wire.kind == Url || wire.kind == Memory);
+	// Oversized arrays use the native stream's version-specific behavior.
+	wire.byteSize = (std::uint64_t(result.payload.size()) >= kNullBytes)
+		? 1
+		: std::uint32_t(result.payload.size());
+	result.fixedSize = tdesktop_image_download_encode(&wire, &result.fixed);
+	return result;
+}
 
 void AppendDimensions(QByteArray &bytes, int width, int height) {
 	std::uint8_t dimensions[8];
@@ -335,7 +362,7 @@ QByteArray StorageFileLocation::serialize() const {
 	if (_fileReference.size() >= ImageLocationBridge::kNullBytes) {
 		result.append(reinterpret_cast<const char *>(prefix), 40);
 		auto buffer = QBuffer(&result);
-		buffer.open(QIODevice::Append);
+		buffer.open(QIODevice::WriteOnly | QIODevice::Append);
 		auto stream = QDataStream(&buffer);
 		stream.setVersion(QDataStream::Qt_5_1);
 		stream << _fileReference;
@@ -582,11 +609,15 @@ InMemoryKey inMemoryKey(const WebFileLocation &location) {
 }
 
 InMemoryKey inMemoryKey(const GeoPointLocation &location) {
-	return InMemoryKey(
-		(uint64(base::SafeRound(
-			std::abs(location.lat + 360.) * 1000000)) << 32)
-		| uint64(base::SafeRound(std::abs(location.lon + 360.) * 1000000)),
-		(uint64(location.width) << 32) | uint64(location.height));
+	const auto fields = GeoFields(location);
+	std::uint64_t key[2];
+	tdesktop_image_geo_key(
+		&fields,
+		uint64(base::SafeRound(std::abs(location.lat + 360.) * 1000000)),
+		uint64(base::SafeRound(std::abs(location.lon + 360.) * 1000000)),
+		true,
+		&key);
+	return { key[0], key[1] };
 }
 
 InMemoryKey inMemoryKey(const PlainUrlLocation &location) {
@@ -655,146 +686,92 @@ std::optional<StorageImageLocation> StorageImageLocation::FromSerialized(
 QByteArray DownloadLocation::serialize() const {
 	if (v::is<StorageFileLocation>(data)) {
 		return v::get<StorageFileLocation>(data).serialize();
-	} else if (!valid()) {
-		return QByteArray();
+	}
+	const auto encoding = EncodeDownload(*this);
+	if (!encoding.fixedSize) {
+		return {};
+	}
+	const auto fixed = reinterpret_cast<const char *>(encoding.fixed);
+	if (!encoding.hasPayload) {
+		return QByteArray(fixed, encoding.fixedSize);
+	}
+	if (std::uint64_t(encoding.payload.size()) >= kNullBytes) {
+		auto result = QByteArray(fixed, 4);
+		auto buffer = QBuffer(&result);
+		buffer.open(QIODevice::WriteOnly | QIODevice::Append);
+		auto stream = QDataStream(&buffer);
+		stream.setVersion(QDataStream::Qt_5_1);
+		stream << encoding.payload;
+		if (v::is<WebFileLocation>(data)) {
+			stream << quint64(v::get<WebFileLocation>(data).accessHash());
+		}
+		return result;
 	}
 	auto result = QByteArray();
-	auto buffer = QBuffer(&result);
-	buffer.open(QIODevice::WriteOnly);
-	auto stream = QDataStream(&buffer);
-	stream.setVersion(QDataStream::Qt_5_1);
-	stream << quint16(0) << kNonStorageLocationToken;
-
-	v::match(data, [&](const StorageFileLocation &data) {
-		Unexpected("Variant in DownloadLocation::serialize.");
-	}, [&](const WebFileLocation &data) {
-		stream
-			<< quint8(NonStorageLocationType::Web)
-			<< data.url()
-			<< quint64(data.accessHash());
-	}, [&](const GeoPointLocation &data) {
-		stream
-			<< quint8(NonStorageLocationType::Geo)
-			<< qreal(data.lat)
-			<< qreal(data.lon)
-			<< quint64(data.access)
-			<< qint32(data.width)
-			<< qint32(data.height)
-			<< qint32(data.zoom)
-			<< qint32(data.scale);
-	}, [&](const AudioAlbumThumbLocation &data) {
-		stream
-			<< quint8(NonStorageLocationType::AudioAlbumThumb)
-			<< quint64(data.documentId);
-	}, [&](const PlainUrlLocation &data) {
-		stream << quint8(NonStorageLocationType::Url) << data.url.toUtf8();
-	}, [&](const InMemoryLocation &data) {
-		stream << quint8(NonStorageLocationType::Memory) << data.bytes;
-	});
-	buffer.close();
+	result.reserve(encoding.fixedSize + encoding.payload.size());
+	result.append(fixed, 8);
+	result.append(encoding.payload);
+	result.append(fixed + 8, encoding.fixedSize - 8);
 	return result;
 }
 
 int DownloadLocation::serializeSize() const {
 	if (v::is<StorageFileLocation>(data)) {
 		return v::get<StorageFileLocation>(data).serializeSize();
-	} else if (!valid()) {
-		return 0;
 	}
-	auto result = sizeof(quint16) + sizeof(quint8) + sizeof(quint8);
-	v::match(data, [&](const StorageFileLocation &data) {
-		Unexpected("Variant in DownloadLocation::serializeSize.");
-	}, [&](const WebFileLocation &data) {
-		result += Serialize::bytearraySize(data.url()) + sizeof(quint64);
-	}, [&](const GeoPointLocation &data) {
-		result += 2 * sizeof(qreal) + sizeof(quint64) + 4 * sizeof(qint32);
-	}, [&](const PlainUrlLocation &data) {
-		result += Serialize::bytearraySize(data.url.toUtf8());
-	}, [&](const AudioAlbumThumbLocation &data) {
-		result += sizeof(quint64);
-	}, [&](const InMemoryLocation &data) {
-		result += Serialize::bytearraySize(data.bytes);
-	});
-	return result;
+	const auto encoding = EncodeDownload(*this);
+	return encoding.fixedSize
+		? int(std::uint64_t(encoding.fixedSize) + encoding.payload.size())
+		: 0;
 }
 
 std::optional<DownloadLocation> DownloadLocation::FromSerialized(
 		const QByteArray &serialized) {
-	quint16 dcId = 0;
-	quint8 token = 0;
-	auto stream = QDataStream(serialized);
-	stream.setVersion(QDataStream::Qt_5_1);
-	stream >> dcId >> token;
-	if (dcId != 0 || token != kNonStorageLocationToken) {
+	auto fields = DownloadFields();
+	const auto status = tdesktop_image_download_decode(
+		reinterpret_cast<const std::uint8_t *>(serialized.constData()),
+		serialized.size(),
+		&fields);
+	if (status == 0) {
 		const auto storage = StorageFileLocation::FromSerialized(serialized);
 		return storage
 			? std::make_optional(DownloadLocation{ *storage })
 			: std::nullopt;
+	} else if (status != 2) {
+		return std::nullopt;
 	}
-	quint8 type = 0;
-	stream >> type;
-	switch (NonStorageLocationType(type)) {
-	case NonStorageLocationType::Web: {
-		QByteArray url;
-		quint64 accessHash = 0;
-		stream >> url >> accessHash;
-		return (stream.status() == QDataStream::Ok)
-			? std::make_optional(
-				DownloadLocation{ WebFileLocation(url, accessHash) })
-			: std::nullopt;
-	} break;
-
-	case NonStorageLocationType::Geo: {
-		qreal lat = 0.;
-		qreal lon = 0.;
-		quint64 access = 0;
-		qint32 width = 0;
-		qint32 height = 0;
-		qint32 zoom = 0;
-		qint32 scale = 0;
-		stream >> lat >> lon >> access >> width >> height >> zoom >> scale;
-		if (!Data::ValidGeoCoordinates(lat, lon)) {
-			return std::nullopt;
+	const auto payload = [&] {
+		if (fields.byteSize == kNullBytes) {
+			return QByteArray();
 		}
-		return (stream.status() == QDataStream::Ok)
-			? std::make_optional(
-				DownloadLocation{ GeoPointLocation{
-					.lat = lat,
-					.lon = lon,
-					.access = access,
-					.width = width,
-					.height = height,
-					.zoom = zoom,
-					.scale = scale } })
-			: std::nullopt;
-	} break;
-
-	case NonStorageLocationType::AudioAlbumThumb: {
-		quint64 id = 0;
-		stream >> id;
-		return (stream.status() == QDataStream::Ok)
-			? std::make_optional(DownloadLocation{
-				AudioAlbumThumbLocation{ id } })
-			: std::nullopt;
-	} break;
-
-	case NonStorageLocationType::Url: {
-		QByteArray utf;
-		stream >> utf;
-		const auto url = base::FromUtf8Safe(utf);
-		return (stream.status() == QDataStream::Ok)
-			? std::make_optional(DownloadLocation{ PlainUrlLocation{ url } })
-			: std::nullopt;
-	} break;
-
-	case NonStorageLocationType::Memory: {
-		QByteArray bytes;
-		stream >> bytes;
-		return (stream.status() == QDataStream::Ok)
-			? std::make_optional(
-				DownloadLocation{ InMemoryLocation{ bytes } })
-			: std::nullopt;
-	} break;
+		if (!fields.byteSize) {
+			// Stream extraction calls resize and data even for length zero.
+			auto empty = QByteArray();
+			empty.resize(0);
+			(void)empty.data();
+			return empty;
+		}
+		return QByteArray(serialized.constData() + 8, fields.byteSize);
+	};
+	switch (fields.kind) {
+	case Web:
+		return DownloadLocation{ WebFileLocation(payload(), fields.value) };
+	case Geo:
+		return DownloadLocation{ GeoPointLocation{
+			.lat = fields.lat,
+			.lon = fields.lon,
+			.access = fields.value,
+			.width = fields.width,
+			.height = fields.height,
+			.zoom = fields.zoom,
+			.scale = fields.scale,
+		} };
+	case Url:
+		return DownloadLocation{ PlainUrlLocation{ base::FromUtf8Safe(payload()) } };
+	case Memory:
+		return DownloadLocation{ InMemoryLocation{ payload() } };
+	case Album:
+		return DownloadLocation{ AudioAlbumThumbLocation{ fields.value } };
 	}
 	return std::nullopt;
 }
@@ -843,19 +820,23 @@ Storage::Cache::Key DownloadLocation::bigFileBaseCacheKey() const {
 }
 
 bool DownloadLocation::valid() const {
-	return v::match(data, [](const GeoPointLocation &data) {
-		return Data::ValidGeoCoordinates(data.lat, data.lon);
-	}, [](const StorageFileLocation &data) {
-		return data.valid();
+	if (v::is<StorageFileLocation>(data)) {
+		return v::get<StorageFileLocation>(data).valid();
+	}
+	const auto fields = v::match(data, [](const GeoPointLocation &data) {
+		return GeoFields(data);
 	}, [](const WebFileLocation &data) {
-		return !data.isNull();
+		return DownloadFields{ .byteSize = !data.isNull(), .kind = Web };
 	}, [](const PlainUrlLocation &data) {
-		return !data.url.isEmpty();
+		return DownloadFields{ .byteSize = !data.url.isEmpty(), .kind = Url };
 	}, [](const AudioAlbumThumbLocation &data) {
-		return data.documentId != 0;
+		return DownloadFields{ .value = data.documentId, .kind = Album };
 	}, [](const InMemoryLocation &data) {
-		return !data.bytes.isEmpty();
+		return DownloadFields{ .byteSize = !data.bytes.isEmpty(), .kind = Memory };
+	}, [](const StorageFileLocation &) -> DownloadFields {
+		Unexpected("Variant in DownloadLocation::valid.");
 	});
+	return tdesktop_image_download_valid(&fields);
 }
 
 bool DownloadLocation::isLegacy() const {

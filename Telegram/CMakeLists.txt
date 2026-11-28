@@ -581,6 +581,7 @@ PRIVATE
     chat_helpers/emoji_interactions.h
     chat_helpers/emoji_keywords.cpp
     chat_helpers/emoji_keywords.h
+    chat_helpers/emoji_keywords_rust.h
     chat_helpers/emoji_list_widget.cpp
     chat_helpers/emoji_list_widget.h
     chat_helpers/emoji_picker_overlay.cpp

@@ -7,9 +7,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "chat_helpers/emoji_keywords.h"
 
+#include "chat_helpers/emoji_keywords_rust.h"
+
 #include "apiwrap.h"
 #include "base/platform/base_platform_info.h"
-#include "core/application.h"
 #include "core/application.h"
 #include "core/core_settings.h"
 #include "emoji_suggestions_helper.h"
@@ -33,15 +34,72 @@ using namespace Ui::Emoji;
 
 using Result = EmojiKeywords::Result;
 
-struct LangPackEmoji {
-	EmojiPtr emoji = nullptr;
-	QString text;
-};
+using namespace EmojiKeywordsRust;
+using LangPackData = std::unique_ptr<
+	Dictionary,
+	decltype(&td_emoji_keywords_free)>;
 
-struct LangPackData {
-	int version = 0;
-	int maxKeyLength = 0;
-	std::map<QString, std::vector<LangPackEmoji>> emoji;
+[[nodiscard]] LangPackData EmptyDictionary() {
+	return { td_emoji_keywords_new(), &td_emoji_keywords_free };
+}
+
+[[nodiscard]] Text ViewText(const QString &text) {
+	return {
+		text.isNull()
+			? nullptr
+			: reinterpret_cast<const char16_t*>(text.constData()),
+		std::size_t(text.size()),
+	};
+}
+
+[[nodiscard]] QString CopyText(Text text) {
+	if (!text.size) {
+		return text.data ? u""_q : QString();
+	}
+	return QString(reinterpret_cast<const QChar*>(text.data), text.size);
+}
+
+[[nodiscard]] std::uintptr_t EmojiToken(EmojiPtr emoji) {
+	return emoji ? reinterpret_cast<std::uintptr_t>(emoji) : 0;
+}
+
+class KeywordChanges final {
+public:
+	void addKey(QString key, bool remove) {
+		_changes.push_back({
+			store(std::move(key)),
+			nullptr,
+			0,
+			std::uint8_t(remove),
+		});
+	}
+
+	void addEntry(QString text, EmojiPtr emoji) {
+		_entries.push_back({ EmojiToken(emoji), store(std::move(text)) });
+		++_changes.back().count;
+	}
+
+	void apply(Dictionary *dictionary, int version) {
+		auto offset = std::size_t(0);
+		for (auto &change : _changes) {
+			if (change.count) {
+				change.entries = _entries.data() + offset;
+				offset += change.count;
+			}
+		}
+		td_emoji_keywords_apply(
+			dictionary, version, _changes.data(), _changes.size());
+	}
+
+private:
+	[[nodiscard]] Text store(QString text) {
+		_text.push_back(std::move(text));
+		return ViewText(_text.back());
+	}
+
+	std::deque<QString> _text;
+	std::vector<Entry> _entries;
+	std::vector<Change> _changes;
 };
 
 [[nodiscard]] bool MustAddPostfix(const QString &text) {
@@ -94,12 +152,19 @@ void CreateCacheFilePath() {
 	return internal::CacheFileFolder() + u"/keywords/"_q + id;
 }
 
+[[nodiscard]] EmojiPtr ResolveKeywordEmoji(const QString &text) {
+	return FindExact(MustAddPostfix(text)
+		? (text + QChar(Ui::Emoji::kPostfix))
+		: text);
+}
+
 [[nodiscard]] LangPackData ReadLocalCache(const QString &id) {
+	auto result = EmptyDictionary();
 	auto file = QFile(CacheFilePath(id));
 	if (!file.open(QIODevice::ReadOnly)) {
-		return {};
+		return result;
 	}
-	auto result = LangPackData();
+	auto changes = KeywordChanges();
 	auto stream = QDataStream(&file);
 	stream.setVersion(QDataStream::Qt_5_1);
 	auto version = qint32();
@@ -108,7 +173,7 @@ void CreateCacheFilePath() {
 		>> version
 		>> count;
 	if (version < 0 || count < 0 || stream.status() != QDataStream::Ok) {
-		return {};
+		return result;
 	}
 	for (auto i = 0; i != count; ++i) {
 		auto key = QString();
@@ -117,89 +182,54 @@ void CreateCacheFilePath() {
 			>> key
 			>> size;
 		if (size < 0 || stream.status() != QDataStream::Ok) {
-			return {};
+			return result;
 		}
-		auto &list = result.emoji[key];
+		changes.addKey(std::move(key), false);
 		for (auto j = 0; j != size; ++j) {
 			auto text = QString();
 			stream >> text;
 			if (stream.status() != QDataStream::Ok) {
-				return {};
+				return result;
 			}
-			const auto emoji = MustAddPostfix(text)
-				? (text + QChar(Ui::Emoji::kPostfix))
-				: text;
-			const auto entry = LangPackEmoji{ FindExact(emoji), text };
-			if (!entry.emoji) {
-				return {};
+			const auto emoji = ResolveKeywordEmoji(text);
+			if (!emoji) {
+				return result;
 			}
-			list.push_back(entry);
+			changes.addEntry(std::move(text), emoji);
 		}
-		result.maxKeyLength = std::max(result.maxKeyLength, int(key.size()));
 	}
-	result.version = version;
+	changes.apply(result.get(), version);
 	return result;
 }
 
-void WriteLocalCache(const QString &id, const LangPackData &data) {
-	if (!data.version && data.emoji.empty()) {
-		return;
-	}
-	CreateCacheFilePath();
-	auto file = QFile(CacheFilePath(id));
-	if (!file.open(QIODevice::WriteOnly)) {
-		return;
-	}
-	auto stream = QDataStream(&file);
-	stream.setVersion(QDataStream::Qt_5_1);
-	stream
-		<< qint32(data.version)
-		<< qint32(data.emoji.size());
-	for (const auto &[key, list] : data.emoji) {
-		stream
-			<< key
-			<< qint32(list.size());
-		for (const auto &emoji : list) {
-			stream << emoji.text;
+void WriteLocalCache(const QString &id, const Dictionary *dictionary) {
+	td_emoji_keywords_snapshot(dictionary, &id, [](
+			const void *context,
+			std::int32_t version,
+			const Change *keys,
+			std::size_t count) noexcept {
+		if (!version && !count) {
+			return;
 		}
-	}
-}
-
-[[nodiscard]] QString NormalizeQuery(const QString &query) {
-	return query.toLower();
-}
-
-[[nodiscard]] QString NormalizeKey(const QString &key) {
-	return key.toLower().trimmed();
-}
-
-void AppendFoundEmoji(
-		std::vector<Result> &result,
-		const QString &label,
-		const std::vector<LangPackEmoji> &list) {
-	// It is important that the 'result' won't relocate while inserting.
-	result.reserve(result.size() + list.size());
-	const auto alreadyBegin = begin(result);
-	const auto alreadyEnd = alreadyBegin + result.size();
-
-	auto &&add = ranges::views::all(
-		list
-	) | ranges::views::filter([&](const LangPackEmoji &entry) {
-		const auto i = ranges::find(
-			alreadyBegin,
-			alreadyEnd,
-			entry.emoji,
-			&Result::emoji);
-		return (i == alreadyEnd);
-	}) | ranges::views::transform([&](const LangPackEmoji &entry) {
-		return Result{ entry.emoji, label, entry.text };
+		CreateCacheFilePath();
+		auto file = QFile(CacheFilePath(*static_cast<const QString*>(context)));
+		if (!file.open(QIODevice::WriteOnly)) {
+			return;
+		}
+		auto stream = QDataStream(&file);
+		stream.setVersion(QDataStream::Qt_5_1);
+		stream << qint32(version) << qint32(count);
+		for (auto i = std::size_t(0); i != count; ++i) {
+			const auto &key = keys[i];
+			stream << CopyText(key.key) << qint32(key.count);
+			for (auto j = std::size_t(0); j != key.count; ++j) {
+				stream << CopyText(key.entries[j].text);
+			}
+		}
 	});
-	result.insert(end(result), add.begin(), add.end());
 }
 
-void AppendLegacySuggestions(
-		std::vector<Result> &result,
-		const QString &query) {
+[[nodiscard]] std::vector<Result> LegacySuggestions(const QString &query) {
 	const auto badSuggestionChar = [](QChar ch) {
 		return (ch < 'a' || ch > 'z')
 			&& (ch < 'A' || ch > 'Z')
@@ -209,98 +239,52 @@ void AppendLegacySuggestions(
 			&& (ch != '+');
 	};
 	if (ranges::any_of(query, badSuggestionChar)) {
-		return;
+		return {};
 	}
 
 	const auto suggestions = GetSuggestions(QStringToUTF16(query));
-
-	// It is important that the 'result' won't relocate while inserting.
-	result.reserve(result.size() + suggestions.size());
-	const auto alreadyBegin = begin(result);
-	const auto alreadyEnd = alreadyBegin + result.size();
-
-	auto &&add = ranges::views::all(
-		suggestions
-	) | ranges::views::transform([](const Suggestion &suggestion) {
-		return Result{
+	auto result = std::vector<Result>();
+	result.reserve(suggestions.size());
+	for (const auto &suggestion : suggestions) {
+		result.push_back({
 			Find(QStringFromUTF16(suggestion.emoji())),
 			QStringFromUTF16(suggestion.label()),
-			QStringFromUTF16(suggestion.replacement())
-		};
-	}) | ranges::views::filter([&](const Result &entry) {
-		const auto i = entry.emoji
-			? ranges::find(
-				alreadyBegin,
-				alreadyEnd,
-				entry.emoji,
-				&Result::emoji)
-			: alreadyEnd;
-		return (entry.emoji != nullptr)
-			&& (i == alreadyEnd);
-	});
-	result.insert(end(result), add.begin(), add.end());
+			QStringFromUTF16(suggestion.replacement()),
+		});
+	}
+	return result;
 }
 
 void ApplyDifference(
-		LangPackData &data,
+		Dictionary *dictionary,
 		const QVector<MTPEmojiKeyword> &keywords,
 		int version) {
-	data.version = version;
+	auto changes = KeywordChanges();
+	const auto append = [&](const auto &keyword, bool remove) {
+		const auto word = qs(keyword.vkeyword()).toLower().trimmed();
+		if (word.isEmpty()) {
+			return;
+		}
+		changes.addKey(word, remove);
+		for (const auto &value : keyword.vemoticons().v) {
+			auto text = qs(value);
+			const auto emoji = remove ? nullptr : ResolveKeywordEmoji(text);
+			if (!remove && !emoji) {
+				LOG(("API Warning: emoji %1 is not supported, word: %2."
+					).arg(text, word));
+			} else {
+				changes.addEntry(std::move(text), emoji);
+			}
+		}
+	};
 	for (const auto &keyword : keywords) {
 		keyword.match([&](const MTPDemojiKeyword &keyword) {
-			const auto word = NormalizeKey(qs(keyword.vkeyword()));
-			if (word.isEmpty()) {
-				return;
-			}
-			auto &list = data.emoji[word];
-			auto &&emoji = ranges::views::all(
-				keyword.vemoticons().v
-			) | ranges::views::transform([](const MTPstring &string) {
-				const auto text = qs(string);
-				const auto emoji = MustAddPostfix(text)
-					? (text + QChar(Ui::Emoji::kPostfix))
-					: text;
-				return LangPackEmoji{ FindExact(emoji), text };
-			}) | ranges::views::filter([&](const LangPackEmoji &entry) {
-				if (!entry.emoji) {
-					LOG(("API Warning: emoji %1 is not supported, word: %2."
-						).arg(
-							entry.text,
-							word));
-				}
-				return (entry.emoji != nullptr);
-			});
-			list.insert(end(list), emoji.begin(), emoji.end());
+			append(keyword, false);
 		}, [&](const MTPDemojiKeywordDeleted &keyword) {
-			const auto word = NormalizeKey(qs(keyword.vkeyword()));
-			if (word.isEmpty()) {
-				return;
-			}
-			const auto i = data.emoji.find(word);
-			if (i == end(data.emoji)) {
-				return;
-			}
-			auto &list = i->second;
-			for (const auto &emoji : keyword.vemoticons().v) {
-				list.erase(
-					ranges::remove(list, qs(emoji), &LangPackEmoji::text),
-					end(list));
-			}
-			if (list.empty()) {
-				data.emoji.erase(i);
-			}
+			append(keyword, true);
 		});
 	}
-	if (data.emoji.empty()) {
-		data.maxKeyLength = 0;
-	} else {
-		auto &&lengths = ranges::views::all(
-			data.emoji
-		) | ranges::views::transform([](auto &&pair) {
-			return pair.first.size();
-		});
-		data.maxKeyLength = *ranges::max_element(lengths);
-	}
+	changes.apply(dictionary, version);
 }
 
 } // namespace
@@ -319,7 +303,7 @@ public:
 	void refresh();
 	void apiChanged();
 
-	[[nodiscard]] std::vector<Result> query(
+	[[nodiscard]] Locale queryLocale(
 		const QString &normalized,
 		bool exact) const;
 	[[nodiscard]] int maxQueryLength() const;
@@ -339,7 +323,7 @@ private:
 	not_null<Delegate*> _delegate;
 	QString _id;
 	State _state = State::ReadingCache;
-	LangPackData _data;
+	LangPackData _data = EmptyDictionary();
 	crl::time _lastRefreshTime = 0;
 	mtpRequestId _requestId = 0;
 	base::binary_guard _guard;
@@ -408,10 +392,11 @@ void EmojiKeywords::LangPack::refresh() {
 			_lastRefreshTime = crl::now();
 		}).send();
 	};
-	_requestId = (_data.version > 0)
+	const auto version = td_emoji_keywords_version(_data.get());
+	_requestId = (version > 0)
 		? send(MTPmessages_GetEmojiKeywordsDifference(
 			MTP_string(_id),
-			MTP_int(_data.version)))
+			MTP_int(version)))
 		: send(MTPmessages_GetEmojiKeywords(
 			MTP_string(_id)));
 }
@@ -426,15 +411,19 @@ void EmojiKeywords::LangPack::applyDifference(
 			LOG(("API Error: Bad lang_code for emoji keywords %1 -> %2").arg(
 				_id,
 				code));
-			_data.version = 0;
+			td_emoji_keywords_reset_version(_data.get());
 			_state = State::Refreshed;
 			return;
-		} else if (keywords.isEmpty() && _data.version >= version) {
+		} else if (keywords.isEmpty()
+			&& td_emoji_keywords_version(_data.get()) >= version) {
 			_state = State::Refreshed;
 			return;
 		}
 		const auto id = _id;
-		auto copy = _data;
+		// Rust shares the immutable dictionary until the worker applies changes.
+		auto copy = LangPackData(
+			td_emoji_keywords_clone(_data.get()),
+			&td_emoji_keywords_free);
 		auto callback = crl::guard(_guard.make_guard(), [=](
 				LangPackData &&result) {
 			applyData(std::move(result));
@@ -442,8 +431,8 @@ void EmojiKeywords::LangPack::applyDifference(
 		crl::async([=,
 			copy = std::move(copy),
 			callback = std::move(callback)]() mutable {
-			ApplyDifference(copy, keywords, version);
-			WriteLocalCache(id, copy);
+			ApplyDifference(copy.get(), keywords, version);
+			WriteLocalCache(id, copy.get());
 			crl::on_main([
 				result = std::move(copy),
 				callback = std::move(callback)
@@ -470,33 +459,17 @@ void EmojiKeywords::LangPack::apiChanged() {
 	refresh();
 }
 
-std::vector<Result> EmojiKeywords::LangPack::query(
+Locale EmojiKeywords::LangPack::queryLocale(
 		const QString &normalized,
 		bool exact) const {
-	if (normalized.size() > _data.maxKeyLength
-		|| _data.emoji.empty()
-		|| (exact && SkipExactKeyword(_id, normalized))) {
-		return {};
-	}
-
-	const auto from = _data.emoji.lower_bound(normalized);
-	auto &&chosen = ranges::make_subrange(
-		from,
-		end(_data.emoji)
-	) | ranges::views::take_while([&](const auto &pair) {
-		const auto &key = pair.first;
-		return exact ? (key == normalized) : key.startsWith(normalized);
-	});
-
-	auto result = std::vector<Result>();
-	for (const auto &[key, list] : chosen) {
-		AppendFoundEmoji(result, key, list);
-	}
-	return result;
+	return {
+		_data.get(),
+		std::uint8_t(exact && SkipExactKeyword(_id, normalized)),
+	};
 }
 
 int EmojiKeywords::LangPack::maxQueryLength() const {
-	return _data.maxKeyLength;
+	return int(td_emoji_keywords_max_length(_data.get()));
 }
 
 EmojiKeywords::EmojiKeywords() {
@@ -608,36 +581,46 @@ rpl::producer<> EmojiKeywords::refreshed() const {
 std::vector<Result> EmojiKeywords::query(
 		const QString &query,
 		bool exact) const {
-	const auto normalized = NormalizeQuery(query);
+	const auto normalized = query.toLower();
 	if (normalized.isEmpty()) {
 		return {};
 	}
-	auto result = std::vector<Result>();
+	auto locales = std::vector<Locale>();
+	locales.reserve(_data.size());
 	for (const auto &[language, item] : _data) {
-		const auto list = item->query(normalized, exact);
-
-		// It is important that the 'result' won't relocate while inserting.
-		result.reserve(result.size() + list.size());
-		const auto alreadyBegin = begin(result);
-		const auto alreadyEnd = alreadyBegin + result.size();
-
-		auto &&add = ranges::views::all(
-			list
-		) | ranges::views::filter([&](Result entry) {
-			// In each item->query() result the list has no duplicates.
-			// So we need to check only for duplicates between queries.
-			const auto i = ranges::find(
-				alreadyBegin,
-				alreadyEnd,
-				entry.emoji,
-				&Result::emoji);
-			return (i == alreadyEnd);
+		locales.push_back(item->queryLocale(normalized, exact));
+	}
+	const auto legacy = exact ? std::vector<Result>() : LegacySuggestions(query);
+	auto suggestions = std::vector<Match>();
+	suggestions.reserve(legacy.size());
+	for (const auto &entry : legacy) {
+		suggestions.push_back({
+			EmojiToken(entry.emoji),
+			ViewText(entry.label),
+			ViewText(entry.replacement),
 		});
-		result.insert(end(result), add.begin(), add.end());
 	}
-	if (!exact) {
-		AppendLegacySuggestions(result, query);
-	}
+	auto result = std::vector<Result>();
+	td_emoji_keywords_query(
+		locales.data(),
+		locales.size(),
+		ViewText(normalized),
+		std::uint8_t(exact),
+		suggestions.data(),
+		suggestions.size(),
+		&result,
+		[](void *context, const Match *matches, std::size_t count) noexcept {
+			auto &result = *static_cast<std::vector<Result>*>(context);
+			result.reserve(count);
+			for (auto i = std::size_t(0); i != count; ++i) {
+				const auto &match = matches[i];
+				result.push_back({
+					reinterpret_cast<EmojiPtr>(match.emoji),
+					CopyText(match.label),
+					CopyText(match.replacement),
+				});
+			}
+		});
 	return result;
 }
 
@@ -649,26 +632,33 @@ std::vector<Result> EmojiKeywords::queryMine(
 
 std::vector<Result> EmojiKeywords::PrioritizeRecent(
 		std::vector<Result> list) {
-	using Entry = Result;
-	auto lastRecent = begin(list);
 	const auto &recent = Core::App().settings().recentEmoji();
+	auto recentTokens = std::vector<std::uintptr_t>();
+	recentTokens.reserve(recent.size());
 	for (const auto &item : recent) {
-		const auto emoji = std::get_if<EmojiPtr>(&item.id.data);
-		if (!emoji) {
-			continue;
-		}
-		const auto original = (*emoji)->original()
-			? (*emoji)->original()
-			: (*emoji);
-		const auto it = ranges::find(list, original, [](const Entry &entry) {
-			return entry.emoji;
-		});
-		if (it > lastRecent && it != end(list)) {
-			std::rotate(lastRecent, it, it + 1);
-			++lastRecent;
+		if (const auto emoji = std::get_if<EmojiPtr>(&item.id.data)) {
+			const auto original = (*emoji)->original();
+			recentTokens.push_back(EmojiToken(original ? original : *emoji));
 		}
 	}
-	return list;
+	auto matches = std::vector<std::uintptr_t>();
+	matches.reserve(list.size());
+	for (const auto &item : list) {
+		matches.push_back(EmojiToken(item.emoji));
+	}
+	auto order = std::vector<std::size_t>(list.size());
+	td_emoji_keywords_rank(
+		matches.data(),
+		matches.size(),
+		recentTokens.data(),
+		recentTokens.size(),
+		order.data());
+	auto result = std::vector<Result>();
+	result.reserve(list.size());
+	for (const auto index : order) {
+		result.push_back(std::move(list[index]));
+	}
+	return result;
 }
 
 std::vector<Result> EmojiKeywords::ApplyVariants(std::vector<Result> list) {
