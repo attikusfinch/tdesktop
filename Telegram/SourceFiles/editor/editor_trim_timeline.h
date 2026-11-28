@@ -131,13 +131,10 @@ private:
 	void editDuration();
 	void finishDurationEdit(bool apply, bool restoreFocus);
 	void applyDurationText(const QString &text);
-	[[nodiscard]] crl::time minSelection() const;
-	void moveWindowTo(crl::time center);
 	[[nodiscard]] Grab grabAt(
 		QPoint position,
 		Qt::KeyboardModifiers modifiers) const;
 
-	[[nodiscard]] float64 maxZoom() const;
 	bool setVisibleRange(float64 zoom, float64 from);
 	void zoomBy(float64 factor, int anchorX);
 	bool scrollBy(float64 pixels);

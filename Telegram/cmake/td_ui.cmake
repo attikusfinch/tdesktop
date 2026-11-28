@@ -227,7 +227,10 @@ PRIVATE
     editor/editor_round_record_button.cpp
     editor/editor_round_record_button.h
     editor/editor_shape_rust.h
+    editor/editor_snapping_rust.h
     editor/editor_strokes_rust.h
+    editor/editor_trim_rust.h
+    editor/editor_zoom_rust.h
     editor/scene/scene.cpp
     editor/scene/scene.h
     editor/scene/scene_item_animated.cpp
