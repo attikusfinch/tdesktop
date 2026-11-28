@@ -1,4 +1,4 @@
-use super::{borrowed, Attribute, Bytes};
+use super::{append_open_tag, borrowed, Bytes, Write};
 use std::ffi::c_void;
 
 #[repr(C)]
@@ -15,22 +15,6 @@ pub struct ButtonInput {
     has_peers: bool,
     requires_password: bool,
     same_peer: bool,
-}
-
-type WriteAttributes = unsafe extern "C" fn(*mut c_void, *const Attribute, usize);
-
-fn bytes(value: &[u8]) -> Bytes {
-    Bytes {
-        data: value.as_ptr(),
-        size: value.len(),
-    }
-}
-
-fn attribute(name: &'static [u8], value: &[u8]) -> Attribute {
-    Attribute {
-        name: bytes(name),
-        value: bytes(value),
-    }
 }
 
 fn bool_value(value: bool) -> &'static [u8] {
@@ -56,11 +40,14 @@ fn peer_types(peers: &[Bytes]) -> Vec<u8> {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn tg_export_html_button_attributes(
+pub unsafe extern "C" fn tg_export_html_open_rich_button(
     input: &ButtonInput,
+    tag: Bytes,
+    href: Bytes,
     context: *mut c_void,
-    write: WriteAttributes,
+    write: Write,
 ) {
+    let tag = unsafe { tag.read() };
     let action = unsafe { input.action.read() };
     let style = unsafe { input.style.read() };
     let value = unsafe { input.value.read() };
@@ -73,56 +60,67 @@ pub unsafe extern "C" fn tg_export_html_button_attributes(
     classes.extend_from_slice(b" rich_button_action_");
     classes.extend_from_slice(action);
 
-    let mut attributes = Vec::with_capacity(7);
-    attributes.push(attribute(b"class", &classes));
-    attributes.push(attribute(b"data-button-type", action));
-    attributes.push(attribute(b"inline", b""));
+    let mut attributes: Vec<(&[u8], &[u8])> = Vec::with_capacity(7);
+    attributes.push((b"class", &classes));
+    attributes.push((b"data-button-type", action));
     if !style.is_empty() {
-        attributes.push(attribute(b"data-button-style", style));
+        attributes.push((b"data-button-style", style));
     }
 
     let id;
     let encoded_peers;
     match action {
         b"url" | b"auth" | b"web_view" => {
-            attributes.push(attribute(b"data-button-url", value));
+            attributes.push((b"data-button-url", value));
             if action == b"auth" {
                 if !input.forward_text.data.is_null() {
-                    attributes.push(attribute(b"data-button-forward-text", unsafe {
+                    attributes.push((b"data-button-forward-text", unsafe {
                         input.forward_text.read()
                     }));
                 }
                 id = input.button_id.to_string();
-                attributes.push(attribute(b"data-button-id", id.as_bytes()));
+                attributes.push((b"data-button-id", id.as_bytes()));
             }
         }
         b"callback" | b"callback_with_password" => {
-            attributes.push(attribute(b"data-callback-data-base64", value));
-            attributes.push(attribute(
+            attributes.push((b"data-callback-data-base64", value));
+            attributes.push((
                 b"data-button-requires-password",
                 bool_value(input.requires_password),
             ));
         }
         b"switch_inline" | b"switch_inline_same" => {
-            attributes.push(attribute(b"data-button-query", value));
-            attributes.push(attribute(
-                b"data-button-same-peer",
-                bool_value(input.same_peer),
-            ));
+            attributes.push((b"data-button-query", value));
+            attributes.push((b"data-button-same-peer", bool_value(input.same_peer)));
             if input.has_peers {
                 encoded_peers = peer_types(unsafe { borrowed(input.peers, input.peer_count) });
-                attributes.push(attribute(b"data-button-peer-types", &encoded_peers));
+                attributes.push((b"data-button-peer-types", &encoded_peers));
             }
         }
         b"user_profile" => {
             id = input.user_id.to_string();
-            attributes.push(attribute(b"data-button-user-id", id.as_bytes()));
+            attributes.push((b"data-button-user-id", id.as_bytes()));
         }
-        b"copy_text" => attributes.push(attribute(b"data-copy-text", value)),
-        b"disabled" => attributes.push(attribute(b"aria-disabled", b"true")),
+        b"copy_text" => attributes.push((b"data-copy-text", value)),
+        b"disabled" => attributes.push((b"aria-disabled", b"true")),
         b"game" | b"buy" => {}
         _ => unreachable!(),
     }
 
-    unsafe { write(context, attributes.as_ptr(), attributes.len()) };
+    match tag {
+        b"a" => attributes.push((b"href", unsafe { href.read() })),
+        b"button" => {
+            attributes.push((
+                b"onclick",
+                b"return ShowTextCopied(decodeURIComponent(this.dataset.copyText))",
+            ));
+            attributes.push((b"type", b"button"));
+        }
+        _ => {}
+    }
+
+    attributes.sort_unstable_by(|left, right| left.0.cmp(right.0));
+    let mut output = Vec::new();
+    append_open_tag(&mut output, tag, attributes, 0, false, false);
+    unsafe { write(context, output.as_ptr(), output.len()) };
 }

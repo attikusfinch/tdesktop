@@ -82,7 +82,7 @@ private:
 		bool streamed);
 	[[nodiscard]] QByteArray pushNesting(Context::Type type);
 	[[nodiscard]] QByteArray prepareObjectItemStart(const QByteArray &key);
-	[[nodiscard]] QByteArray prepareArrayItemStart();
+	[[nodiscard]] QByteArray prepareArrayItemStart(QByteArray &separator);
 	[[nodiscard]] QByteArray popNesting();
 
 	[[nodiscard]] QString mainFileRelativePath() const;

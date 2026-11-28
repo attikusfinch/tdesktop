@@ -1,5 +1,5 @@
-use super::{borrowed, Bytes};
-use std::ffi::{c_char, CStr};
+use super::{append_open_tag, borrowed, Write};
+use std::ffi::c_void;
 use std::mem::MaybeUninit;
 
 #[repr(C)]
@@ -9,23 +9,6 @@ pub struct TableCell {
     alignment: u8,
     vertical_alignment: u8,
     header: bool,
-}
-
-#[repr(C)]
-pub struct TableCellPlan {
-    tag: Bytes,
-    class_name: Bytes,
-    colspan: i32,
-    rowspan: i32,
-    source_colspan: i32,
-    source_rowspan: i32,
-}
-
-fn bytes(value: &'static str) -> Bytes {
-    Bytes {
-        data: value.as_ptr(),
-        size: value.len(),
-    }
 }
 
 fn span(source: i32) -> (i32, i32) {
@@ -42,24 +25,46 @@ fn alignment_index(alignment: u8) -> usize {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn tg_export_html_plan_table(
+pub unsafe extern "C" fn tg_export_html_open_table(
     bordered: bool,
     striped: bool,
     compact: bool,
+    depth: usize,
+    context: *mut c_void,
+    write: Write,
+) {
+    const TABLE_CLASSES: [&[u8]; 8] = [
+        b"rich_table",
+        b"rich_table bordered",
+        b"rich_table striped",
+        b"rich_table bordered striped",
+        b"rich_table compact",
+        b"rich_table bordered compact",
+        b"rich_table striped compact",
+        b"rich_table bordered striped compact",
+    ];
+    let index = bordered as usize | (striped as usize) << 1 | (compact as usize) << 2;
+    let mut output = Vec::new();
+    append_open_tag(
+        &mut output,
+        b"table",
+        [(b"class".as_slice(), TABLE_CLASSES[index])],
+        depth,
+        true,
+        false,
+    );
+    unsafe { write(context, output.as_ptr(), output.len()) };
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tg_export_html_open_table_cells(
     cells: *const TableCell,
     count: usize,
-    output: *mut MaybeUninit<TableCellPlan>,
-) -> *const c_char {
-    const TABLE_CLASSES: [&CStr; 8] = [
-        c"rich_table",
-        c"rich_table bordered",
-        c"rich_table striped",
-        c"rich_table bordered striped",
-        c"rich_table compact",
-        c"rich_table bordered compact",
-        c"rich_table striped compact",
-        c"rich_table bordered striped compact",
-    ];
+    depth: usize,
+    sizes: *mut MaybeUninit<usize>,
+    context: *mut c_void,
+    write: Write,
+) {
     const CELL_CLASSES: [[&str; 3]; 3] = [
         [
             "rich_align_left rich_valign_top",
@@ -78,20 +83,41 @@ pub unsafe extern "C" fn tg_export_html_plan_table(
         ],
     ];
 
+    let mut output = Vec::with_capacity(count * (depth + 64));
     for (index, cell) in unsafe { borrowed(cells, count) }.iter().enumerate() {
         let horizontal = alignment_index(cell.alignment);
         let vertical = alignment_index(cell.vertical_alignment);
         let (colspan, source_colspan) = span(cell.colspan);
         let (rowspan, source_rowspan) = span(cell.rowspan);
-        unsafe { &mut *output.add(index) }.write(TableCellPlan {
-            tag: bytes(if cell.header { "th" } else { "td" }),
-            class_name: bytes(CELL_CLASSES[horizontal][vertical]),
-            colspan,
-            rowspan,
-            source_colspan,
-            source_rowspan,
-        });
+        let spans = [
+            (b"colspan".as_slice(), colspan),
+            (b"data-source-colspan".as_slice(), source_colspan),
+            (b"data-source-rowspan".as_slice(), source_rowspan),
+            (b"rowspan".as_slice(), rowspan),
+        ];
+        let values = spans.map(|(_, value)| (value != 0).then(|| value.to_string()));
+        let attributes = std::iter::once((
+            b"class".as_slice(),
+            CELL_CLASSES[horizontal][vertical].as_bytes(),
+        ))
+        .chain(
+            spans
+                .into_iter()
+                .zip(&values)
+                .filter_map(|((name, _), value)| {
+                    value.as_ref().map(|value| (name, value.as_bytes()))
+                }),
+        );
+        let start = output.len();
+        append_open_tag(
+            &mut output,
+            if cell.header { b"th" } else { b"td" },
+            attributes,
+            depth,
+            true,
+            false,
+        );
+        unsafe { &mut *sizes.add(index) }.write(output.len() - start);
     }
-
-    TABLE_CLASSES[bordered as usize | (striped as usize) << 1 | (compact as usize) << 2].as_ptr()
+    unsafe { write(context, output.as_ptr(), output.len()) };
 }
