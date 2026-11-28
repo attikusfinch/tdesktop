@@ -3395,56 +3395,24 @@ QByteArray HtmlWriter::Wrap::pushDiv(
 }
 
 QByteArray HtmlWriter::Wrap::pushUserpic(const UserpicData &userpic) {
-	const auto size = Data::NumberToString(userpic.pixelSize) + "px";
+	const auto hasImage = !userpic.imageLink.isEmpty();
+	const auto hasLink = !userpic.largeLink.isEmpty();
+	const auto initial = [](const QByteArray &name) {
+		return QString::fromUtf8(name).trimmed().mid(0, 1).toUtf8();
+	};
 	auto result = QByteArray();
-	if (!userpic.largeLink.isEmpty()) {
-		result.append(pushTag("a", {
-			{ "class", "userpic_link" },
-			{ "href", relativePath(userpic.largeLink).toUtf8() }
-		}));
-	}
-	const auto sizeStyle = "width: " + size + "; height: " + size;
-	if (!userpic.imageLink.isEmpty()) {
-		result.append(pushTag("img", {
-			{ "class", "userpic" },
-			{ "style", sizeStyle },
-			{ "src", relativePath(userpic.imageLink).toUtf8() },
-			{ "empty", "" }
-		}));
-	} else {
-		result.append(pushTag("div", {
-			{
-				"class",
-				"userpic userpic"
-				+ Data::NumberToString(userpic.colorIndex + 1)
-			},
-			{ "style", sizeStyle }
-		}));
-		if (userpic.tooltip.isEmpty()) {
-			result.append(pushDiv(
-				"initials",
-				"line-height: " + size));
-		} else {
-			result.append(pushTag("div", {
-				{ "class", "initials" },
-				{ "style", "line-height: " + size },
-				{ "title", userpic.tooltip },
-			}));
-		}
-		auto character = [](const QByteArray &from) {
-			const auto utf = QString::fromUtf8(from).trimmed();
-			return utf.isEmpty()
-				? QByteArray()
-				: SerializeString(utf.mid(0, 1).toUtf8());
-		};
-		result.append(character(userpic.firstName));
-		result.append(character(userpic.lastName));
-		result.append(popTag());
-		result.append(popTag());
-	}
-	if (!userpic.largeLink.isEmpty()) {
-		result.append(popTag());
-	}
+	HtmlRust::tg_export_html_userpic({
+		hasImage ? relativePath(userpic.imageLink).toUtf8() : QByteArray(),
+		hasLink ? relativePath(userpic.largeLink).toUtf8() : QByteArray(),
+		hasImage ? QByteArray() : initial(userpic.firstName),
+		hasImage ? QByteArray() : initial(userpic.lastName),
+		userpic.tooltip,
+		std::size_t(indent().size()),
+		userpic.pixelSize,
+		userpic.colorIndex,
+		hasImage,
+		hasLink,
+	}, &result, WriteHtmlBytes);
 	return result;
 }
 

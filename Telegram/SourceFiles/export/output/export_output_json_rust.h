@@ -540,6 +540,87 @@ struct JsonPersonalInfo {
 	JsonBytes bio;
 };
 
+struct JsonPhotoBlock {
+	JsonBytes url;
+	JsonBytes caption;
+	const JsonRichField *fields;
+	std::size_t fieldCount;
+	std::uint64_t photoId;
+	std::uint64_t webpageId;
+	std::uint8_t hasWebpageId;
+	std::uint8_t spoiler;
+};
+
+enum class JsonDocumentBlockKind : std::uint8_t {
+	Video = 0,
+	Audio = 1,
+	File = 2,
+};
+
+struct JsonDocumentBlock {
+	JsonBytes caption;
+	const JsonRichField *fields;
+	std::size_t fieldCount;
+	std::uint64_t documentId;
+	JsonDocumentBlockKind kind;
+	std::uint8_t autoplay;
+	std::uint8_t loop;
+	std::uint8_t spoiler;
+};
+
+struct JsonPaymentSent {
+	std::uint64_t amount;
+	JsonBytes currency;
+	JsonBytes replyToPeerId;
+	std::int32_t replyToMsgId;
+	std::uint8_t recurringUsed;
+	std::uint8_t recurringInit;
+};
+
+struct JsonPaymentRefunded {
+	std::uint64_t amount;
+	JsonBytes currency;
+	JsonBytes peerName;
+	JsonBytes peerId;
+	JsonBytes chargeId;
+};
+
+struct JsonGiftPremium {
+	JsonBytes cost;
+	std::int32_t days;
+};
+
+struct JsonGiftCode {
+	JsonBytes code;
+	JsonBytes boostPeerId;
+	std::int32_t days;
+	std::uint8_t unclaimed;
+	std::uint8_t viaGiveaway;
+};
+
+struct JsonGiftCredits {
+	JsonBytes cost;
+	std::int64_t whole;
+	std::int64_t nano;
+	std::uint8_t ton;
+	std::uint8_t hasAmount;
+};
+
+struct JsonPrizeStars {
+	JsonBytes peerId;
+	JsonBytes peerName;
+	std::uint64_t amount;
+	JsonBytes transactionId;
+	std::int32_t giveawayMsgId;
+	std::uint8_t isUnclaimed;
+};
+
+struct JsonGiveawayServiceResults {
+	std::int32_t winners;
+	std::int32_t unclaimed;
+	std::uint8_t credits;
+};
+
 struct JsonRichNode {
 	JsonBytes text;
 	JsonBytes additional;
@@ -892,6 +973,51 @@ void desktop_export_json_personal(
 	std::size_t depth,
 	bool hadItem,
 	JsonWrite write,
+	void *context);
+void desktop_export_json_photo_block(
+	const JsonPhotoBlock *block,
+	std::size_t depth,
+	JsonWrite write,
+	void *context) noexcept;
+
+void desktop_export_json_document_block(
+	const JsonDocumentBlock *block,
+	std::size_t depth,
+	JsonWrite write,
+	void *context) noexcept;
+void desktop_export_json_payment_sent(
+	const JsonPaymentSent *input,
+	JsonWriteFields write,
+	void *context);
+
+void desktop_export_json_payment_refunded(
+	const JsonPaymentRefunded *input,
+	JsonWriteFields write,
+	void *context);
+
+void desktop_export_json_gift_premium(
+	const JsonGiftPremium *input,
+	JsonWriteFields write,
+	void *context);
+
+void desktop_export_json_gift_code(
+	const JsonGiftCode *input,
+	JsonWriteFields write,
+	void *context);
+
+void desktop_export_json_gift_credits(
+	const JsonGiftCredits *input,
+	JsonWriteFields write,
+	void *context);
+
+void desktop_export_json_prize_stars(
+	const JsonPrizeStars *input,
+	JsonWriteFields write,
+	void *context);
+
+void desktop_export_json_giveaway_service_results(
+	const JsonGiveawayServiceResults *input,
+	JsonWriteFields write,
 	void *context);
 void desktop_export_json_item_start(
 	const JsonBytes *key,

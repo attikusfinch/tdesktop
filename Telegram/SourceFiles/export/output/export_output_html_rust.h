@@ -670,6 +670,19 @@ struct PersonalRows {
 	Bytes bio;
 };
 
+struct UserpicInput {
+	Bytes image;
+	Bytes link;
+	Bytes firstInitial;
+	Bytes lastInitial;
+	Bytes tooltip;
+	std::size_t depth;
+	std::int32_t pixelSize;
+	std::uint8_t colorIndex;
+	bool hasImage;
+	bool hasLink;
+};
+
 using Write = void (*)(void *, const char *, std::size_t);
 
 // All buffers are borrowed for the duration of the call. The sink consumes
@@ -942,6 +955,11 @@ void tg_export_html_reactions(ReactionRow *rows, std::size_t count);
 void tg_export_html_personal_rows(
 	PersonalRows input,
 	std::size_t depth,
+	void *context,
+	Write write);
+
+void tg_export_html_userpic(
+	const UserpicInput &input,
 	void *context,
 	Write write);
 

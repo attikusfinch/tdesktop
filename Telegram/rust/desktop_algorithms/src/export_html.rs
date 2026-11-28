@@ -24,6 +24,7 @@ mod sessions;
 mod tables;
 mod thumbnails;
 mod timed_actions;
+mod userpics;
 mod wallet_actions;
 
 use std::{borrow::Cow, ffi::c_void, slice};
@@ -250,6 +251,36 @@ pub struct Attribute {
     value: Bytes,
 }
 
+fn append_open_tag<'a>(
+    output: &mut Vec<u8>,
+    name: &[u8],
+    attributes: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
+    indent: usize,
+    block: bool,
+    empty: bool,
+) {
+    if block {
+        output.push(b'\n');
+        output.resize(output.len() + indent, b' ');
+    }
+    output.push(b'<');
+    output.extend_from_slice(name);
+    for (key, value) in attributes {
+        output.push(b' ');
+        output.extend_from_slice(key);
+        output.extend_from_slice(b"=\"");
+        append_escaped(output, value);
+        output.push(b'"');
+    }
+    if empty {
+        output.push(b'/');
+    }
+    output.push(b'>');
+    if block {
+        output.push(b'\n');
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn tg_export_html_open_tag(
     name: Bytes,
@@ -263,25 +294,15 @@ pub unsafe extern "C" fn tg_export_html_open_tag(
 ) {
     let attributes = unsafe { borrowed(attributes, count) };
     let mut output = Vec::new();
-    if block {
-        output.push(b'\n');
-        output.resize(indent + 1, b' ');
-    }
-    output.push(b'<');
-    output.extend_from_slice(unsafe { name.read() });
-    for attribute in attributes {
-        output.push(b' ');
-        output.extend_from_slice(unsafe { attribute.name.read() });
-        output.extend_from_slice(b"=\"");
-        append_escaped(&mut output, unsafe { attribute.value.read() });
-        output.push(b'"');
-    }
-    if empty {
-        output.push(b'/');
-    }
-    output.push(b'>');
-    if block {
-        output.push(b'\n');
-    }
+    append_open_tag(
+        &mut output,
+        unsafe { name.read() },
+        attributes
+            .iter()
+            .map(|attribute| unsafe { (attribute.name.read(), attribute.value.read()) }),
+        indent,
+        block,
+        empty,
+    );
     unsafe { write(context, output.as_ptr(), output.len()) };
 }
