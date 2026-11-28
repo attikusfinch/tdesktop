@@ -33,6 +33,7 @@ public:
 		QString name, active, info, ip, location, system, platform;
 	};
 	using List = std::vector<Entry>;
+	static void SortByActiveTime(List &list, List &incomplete);
 
 	void reload();
 	void cancelCurrentRequest();

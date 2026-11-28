@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "api/api_polls.h"
 
+#include "api/api_polls_bridge.h"
+
 #include "api/api_common.h"
 #include "api/api_sending.h"
 #include "api/api_statistics_data_deserialize.h"
@@ -31,65 +33,36 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "styles/style_polls.h"
 
+#include <optional>
+
 namespace {
 
 constexpr auto kVoteRestrictionToastDuration = 5 * crl::time(1000);
 
-const auto kSubscribersOnlyVoteErrorPatterns = std::array{
-	u"POLL_SUBSCRIBERS_ONLY"_q,
-	u"POLL_MEMBER_RESTRICTED"_q,
-	u"VOTE_SUBSCRIBERS_ONLY"_q,
-	u"SUBSCRIBERS_ONLY"_q,
-	u"SUBSCRIBER_REQUIRED"_q,
-	u"SUBSCRIBER_ONLY"_q,
-};
-
-const auto kSubscribersJoinedTooRecentlyVoteErrorPatterns = std::array{
-	u"POLL_SUBSCRIBERS_TOO_RECENT"_q,
-	u"VOTE_SUBSCRIBERS_TOO_RECENT"_q,
-	u"SUBSCRIBERS_TOO_RECENT"_q,
-	u"SUBSCRIBER_TOO_RECENT"_q,
-	u"JOINED_TOO_RECENTLY"_q,
-	u"24_HOURS"_q,
-};
-
-const auto kCountriesVoteErrorPatterns = std::array{
-	u"POLL_COUNTRIES_ISO2"_q,
-	u"VOTE_COUNTRIES_ISO2"_q,
-	u"COUNTRIES_ISO2"_q,
-	u"COUNTRY_RESTRICTED"_q,
-	u"COUNTRY_ISO2"_q,
-};
-
-template <size_t Size>
-[[nodiscard]] bool MatchesErrorPattern(
-		const QString &type,
-		const std::array<QString, Size> &patterns) {
-	for (const auto &pattern : patterns) {
-		if (!pattern.isEmpty()
-			&& type.contains(pattern, Qt::CaseInsensitive)) {
-			return true;
-		}
-	}
-	return false;
-}
+namespace Bridge = Api::PollsBridge;
 
 [[nodiscard]] PollData::VoteRestriction ParseVoteRestrictionError(
 		const QString &type) {
-	if (MatchesErrorPattern(
-			type,
-			kSubscribersJoinedTooRecentlyVoteErrorPatterns)) {
-		return PollData::VoteRestriction::SubscribersJoinedTooRecently;
-	} else if (MatchesErrorPattern(
-			type,
-			kSubscribersOnlyVoteErrorPatterns)) {
-		return PollData::VoteRestriction::SubscribersOnly;
-	} else if (MatchesErrorPattern(
-			type,
-			kCountriesVoteErrorPatterns)) {
-		return PollData::VoteRestriction::Countries;
+	// Qt's case-insensitive substring search folds individual characters.
+	auto folded = QByteArray(type.size(), Qt::Uninitialized);
+	for (qsizetype i = 0; i != type.size(); ++i) {
+		const auto unit = type.at(i).toCaseFolded().unicode();
+		folded[i] = (unit < 128) ? char(unit) : char(0xFF);
 	}
-	return PollData::VoteRestriction::None;
+	using Restriction = PollData::VoteRestriction;
+	switch (Bridge::td_poll_request_restriction(
+			folded.constData(),
+			folded.size())) {
+	case Bridge::Restriction::Recent:
+		return Restriction::SubscribersJoinedTooRecently;
+	case Bridge::Restriction::Subscribers:
+		return Restriction::SubscribersOnly;
+	case Bridge::Restriction::Countries:
+		return Restriction::Countries;
+	case Bridge::Restriction::None:
+		return Restriction::None;
+	}
+	Unexpected("Poll vote restriction.");
 }
 
 void ShowVoteRestrictionToast(
@@ -213,8 +186,13 @@ void ShowVoteRestrictionToast(
 
 namespace Api {
 
+void Polls::RequestsDeleter::operator()(Bridge::Requests *requests) const {
+	Bridge::td_poll_requests_drop(requests);
+}
+
 Polls::Polls(not_null<ApiWrap*> api)
 : _session(&api->session())
+, _requests(Bridge::td_poll_requests_new())
 , _api(&api->instance()) {
 }
 
@@ -292,73 +270,74 @@ void Polls::create(
 void Polls::sendVotes(
 		FullMsgId itemId,
 		const std::vector<QByteArray> &options) {
-	if (_pollVotesRequestIds.contains(itemId)) {
-		return;
-	}
-	const auto item = _session->data().message(itemId);
-	const auto media = item ? item->media() : nullptr;
-	const auto poll = media ? media->poll() : nullptr;
-	if (!item) {
-		return;
-	}
-	const auto peer = item->history()->peer;
+	constexpr auto kind = Bridge::Kind::Votes;
+	Bridge::Start(_requests.get(), kind, itemId, [&]()
+	-> std::optional<mtpRequestId> {
+		const auto item = _session->data().message(itemId);
+		const auto media = item ? item->media() : nullptr;
+		const auto poll = media ? media->poll() : nullptr;
+		if (!item) {
+			return std::nullopt;
+		}
+		const auto peer = item->history()->peer;
 
-	const auto showSending = poll && !options.empty();
-	const auto hideSending = [=] {
-		if (showSending) {
-			if (const auto item = _session->data().message(itemId)) {
-				poll->sendingVotes.clear();
-				_session->data().requestItemRepaint(item);
-			}
-		}
-	};
-	if (showSending) {
-		poll->sendingVotes = options;
-		_session->data().requestItemRepaint(item);
-	} else if (poll && options.empty() && poll->voted()) {
-		for (auto &answer : poll->answers) {
-			answer.chosen = false;
-		}
-		++poll->version;
-		_session->data().notifyPollUpdateDelayed(poll);
-	}
-
-	auto prepared = QVector<MTPbytes>();
-	prepared.reserve(options.size());
-	ranges::transform(
-		options,
-		ranges::back_inserter(prepared),
-		[](const QByteArray &option) { return MTP_bytes(option); });
-	const auto requestId = _api.request(MTPmessages_SendVote(
-		peer->input(),
-		MTP_int(item->id),
-		MTP_vector<MTPbytes>(prepared)
-	)).done([=](const MTPUpdates &result) {
-		_pollVotesRequestIds.erase(itemId);
-		hideSending();
-		if (poll) {
-			if (poll->voteRestriction() != PollData::VoteRestriction::None) {
-				poll->setVoteRestriction(PollData::VoteRestriction::None);
-				_session->data().notifyPollUpdateDelayed(poll);
-			}
-		}
-		_session->updates().applyUpdates(result);
-	}).fail([=](const MTP::Error &error) {
-		_pollVotesRequestIds.erase(itemId);
-		hideSending();
-		if (poll) {
-			const auto restriction = ParseVoteRestrictionError(error.type());
-			if (restriction != PollData::VoteRestriction::None) {
-				poll->setVoteRestriction(restriction);
-				_session->data().notifyPollUpdateDelayed(poll);
+		const auto vote = Bridge::PrepareVote(poll, poll && options.empty());
+		const auto showSending = (vote == Bridge::VoteAction::ShowSending);
+		const auto hideSending = [=] {
+			if (showSending) {
 				if (const auto item = _session->data().message(itemId)) {
-					_session->data().requestItemResize(item);
+					poll->sendingVotes.clear();
+					_session->data().requestItemRepaint(item);
 				}
-				ShowVoteRestrictionToast(peer, poll, restriction);
 			}
+		};
+		if (showSending) {
+			poll->sendingVotes = options;
+			_session->data().requestItemRepaint(item);
+		} else if (vote == Bridge::VoteAction::ClearChosen) {
+			for (auto &answer : poll->answers) {
+				answer.chosen = false;
+			}
+			++poll->version;
+			_session->data().notifyPollUpdateDelayed(poll);
 		}
-	}).send();
-	_pollVotesRequestIds.emplace(itemId, requestId);
+
+		auto prepared = QVector<MTPbytes>();
+		prepared.reserve(options.size());
+		ranges::transform(
+			options,
+			ranges::back_inserter(prepared),
+			[](const QByteArray &option) { return MTP_bytes(option); });
+		return _api.request(MTPmessages_SendVote(
+			peer->input(),
+			MTP_int(item->id),
+			MTP_vector<MTPbytes>(prepared)
+		)).done([=](const MTPUpdates &result) {
+			Bridge::Finish(_requests.get(), kind, itemId);
+			hideSending();
+			if (poll) {
+				if (poll->voteRestriction() != PollData::VoteRestriction::None) {
+					poll->setVoteRestriction(PollData::VoteRestriction::None);
+					_session->data().notifyPollUpdateDelayed(poll);
+				}
+			}
+			_session->updates().applyUpdates(result);
+		}).fail([=](const MTP::Error &error) {
+			Bridge::Finish(_requests.get(), kind, itemId);
+			hideSending();
+			if (poll) {
+				const auto restriction = ParseVoteRestrictionError(error.type());
+				if (restriction != PollData::VoteRestriction::None) {
+					poll->setVoteRestriction(restriction);
+					_session->data().notifyPollUpdateDelayed(poll);
+					if (const auto item = _session->data().message(itemId)) {
+						_session->data().requestItemResize(item);
+					}
+					ShowVoteRestrictionToast(peer, poll, restriction);
+				}
+			}
+		}).send();
+	});
 }
 
 void Polls::addAnswer(
@@ -367,117 +346,120 @@ void Polls::addAnswer(
 		const PollMedia &media,
 		Fn<void()> done,
 		Fn<void(QString)> fail) {
-	if (_pollAddAnswerRequestIds.contains(itemId)) {
-		return;
-	}
-	const auto item = _session->data().message(itemId);
-	if (!item) {
-		return;
-	}
-	const auto sentEntities = Api::EntitiesToMTP(
-		_session,
-		text.entities,
-		Api::ConvertOption::SkipLocal);
-	using Flag = MTPDinputPollAnswer::Flag;
-	const auto flags = media
-		? Flag::f_media
-		: Flag();
-	const auto answer = MTP_inputPollAnswer(
-		MTP_flags(flags),
-		MTP_textWithEntities(
-			MTP_string(text.text),
-			sentEntities),
-		media ? PollMediaToMTP(media) : MTPInputMedia());
-	const auto requestId = _api.request(MTPmessages_AddPollAnswer(
-		item->history()->peer->input(),
-		MTP_int(item->id),
-		answer
-	)).done([=](const MTPUpdates &result) {
-		_pollAddAnswerRequestIds.erase(itemId);
-		_session->updates().applyUpdates(result);
-		if (done) {
-			done();
+	constexpr auto kind = Bridge::Kind::AddAnswer;
+	Bridge::Start(_requests.get(), kind, itemId, [&]()
+	-> std::optional<mtpRequestId> {
+		const auto item = _session->data().message(itemId);
+		if (!item) {
+			return std::nullopt;
 		}
-	}).fail([=](const MTP::Error &error) {
-		_pollAddAnswerRequestIds.erase(itemId);
-		if (fail) {
-			fail(error.type());
-		}
-	}).send();
-	_pollAddAnswerRequestIds.emplace(itemId, requestId);
+		const auto sentEntities = Api::EntitiesToMTP(
+			_session,
+			text.entities,
+			Api::ConvertOption::SkipLocal);
+		using Flag = MTPDinputPollAnswer::Flag;
+		const auto flags = media
+			? Flag::f_media
+			: Flag();
+		const auto answer = MTP_inputPollAnswer(
+			MTP_flags(flags),
+			MTP_textWithEntities(
+				MTP_string(text.text),
+				sentEntities),
+			media ? PollMediaToMTP(media) : MTPInputMedia());
+		return _api.request(MTPmessages_AddPollAnswer(
+			item->history()->peer->input(),
+			MTP_int(item->id),
+			answer
+		)).done([=](const MTPUpdates &result) {
+			Bridge::Finish(_requests.get(), kind, itemId);
+			_session->updates().applyUpdates(result);
+			if (done) {
+				done();
+			}
+		}).fail([=](const MTP::Error &error) {
+			Bridge::Finish(_requests.get(), kind, itemId);
+			if (fail) {
+				fail(error.type());
+			}
+		}).send();
+	});
 }
 
 void Polls::deleteAnswer(FullMsgId itemId, const QByteArray &option) {
-	if (_pollVotesRequestIds.contains(itemId)) {
-		return;
-	}
-	const auto item = _session->data().message(itemId);
-	if (!item) {
-		return;
-	}
-	const auto requestId = _api.request(MTPmessages_DeletePollAnswer(
-		item->history()->peer->input(),
-		MTP_int(item->id),
-		MTP_bytes(option)
-	)).done([=](const MTPUpdates &result) {
-		_pollVotesRequestIds.erase(itemId);
-		_session->updates().applyUpdates(result);
-	}).fail([=] {
-		_pollVotesRequestIds.erase(itemId);
-	}).send();
-	_pollVotesRequestIds.emplace(itemId, requestId);
+	constexpr auto kind = Bridge::Kind::Votes;
+	Bridge::Start(_requests.get(), kind, itemId, [&]()
+	-> std::optional<mtpRequestId> {
+		const auto item = _session->data().message(itemId);
+		if (!item) {
+			return std::nullopt;
+		}
+		return _api.request(MTPmessages_DeletePollAnswer(
+			item->history()->peer->input(),
+			MTP_int(item->id),
+			MTP_bytes(option)
+		)).done([=](const MTPUpdates &result) {
+			Bridge::Finish(_requests.get(), kind, itemId);
+			_session->updates().applyUpdates(result);
+		}).fail([=] {
+			Bridge::Finish(_requests.get(), kind, itemId);
+		}).send();
+	});
 }
 
 void Polls::close(not_null<HistoryItem*> item) {
 	const auto itemId = item->fullId();
-	if (_pollCloseRequestIds.contains(itemId)) {
-		return;
-	}
-	const auto media = item ? item->media() : nullptr;
-	const auto poll = media ? media->poll() : nullptr;
-	if (!poll) {
-		return;
-	}
-	const auto requestId = _api.request(MTPmessages_EditMessage(
-		MTP_flags(MTPmessages_EditMessage::Flag::f_media),
-		item->history()->peer->input(),
-		MTP_int(item->id),
-		MTPstring(),
-		PollDataToInputMedia(poll, true),
-		MTPReplyMarkup(),
-		MTPVector<MTPMessageEntity>(),
-		MTP_int(0), // schedule_date
-		MTP_int(0), // schedule_repeat_period
-		MTPint(), // quick_reply_shortcut_id
-		MTPInputRichMessage()
-	)).done([=](const MTPUpdates &result) {
-		_pollCloseRequestIds.erase(itemId);
-		_session->updates().applyUpdates(result);
-	}).fail([=] {
-		_pollCloseRequestIds.erase(itemId);
-	}).send();
-	_pollCloseRequestIds.emplace(itemId, requestId);
+	constexpr auto kind = Bridge::Kind::Close;
+	Bridge::Start(_requests.get(), kind, itemId, [&]()
+	-> std::optional<mtpRequestId> {
+		const auto media = item ? item->media() : nullptr;
+		const auto poll = media ? media->poll() : nullptr;
+		if (!poll) {
+			return std::nullopt;
+		}
+		return _api.request(MTPmessages_EditMessage(
+			MTP_flags(MTPmessages_EditMessage::Flag::f_media),
+			item->history()->peer->input(),
+			MTP_int(item->id),
+			MTPstring(),
+			PollDataToInputMedia(poll, true),
+			MTPReplyMarkup(),
+			MTPVector<MTPMessageEntity>(),
+			MTP_int(0), // schedule_date
+			MTP_int(0), // schedule_repeat_period
+			MTPint(), // quick_reply_shortcut_id
+			MTPInputRichMessage()
+		)).done([=](const MTPUpdates &result) {
+			Bridge::Finish(_requests.get(), kind, itemId);
+			_session->updates().applyUpdates(result);
+		}).fail([=] {
+			Bridge::Finish(_requests.get(), kind, itemId);
+		}).send();
+	});
 }
 
 void Polls::reloadResults(not_null<HistoryItem*> item) {
 	const auto itemId = item->fullId();
-	if (!item->isRegular() || _pollReloadRequestIds.contains(itemId)) {
+	if (!item->isRegular()) {
 		return;
 	}
-	const auto media = item->media();
-	const auto poll = media ? media->poll() : nullptr;
-	const auto pollHash = poll ? poll->hash : uint64(0);
-	const auto requestId = _api.request(MTPmessages_GetPollResults(
-		item->history()->peer->input(),
-		MTP_int(item->id),
-		MTP_long(pollHash)
-	)).done([=](const MTPUpdates &result) {
-		_pollReloadRequestIds.erase(itemId);
-		_session->updates().applyUpdates(result);
-	}).fail([=] {
-		_pollReloadRequestIds.erase(itemId);
-	}).send();
-	_pollReloadRequestIds.emplace(itemId, requestId);
+	constexpr auto kind = Bridge::Kind::Reload;
+	Bridge::Start(_requests.get(), kind, itemId, [&]()
+	-> std::optional<mtpRequestId> {
+		const auto media = item->media();
+		const auto poll = media ? media->poll() : nullptr;
+		const auto pollHash = poll ? poll->hash : uint64(0);
+		return _api.request(MTPmessages_GetPollResults(
+			item->history()->peer->input(),
+			MTP_int(item->id),
+			MTP_long(pollHash)
+		)).done([=](const MTPUpdates &result) {
+			Bridge::Finish(_requests.get(), kind, itemId);
+			_session->updates().applyUpdates(result);
+		}).fail([=] {
+			Bridge::Finish(_requests.get(), kind, itemId);
+		}).send();
+	});
 }
 
 void Polls::requestStats(
@@ -487,7 +469,9 @@ void Polls::requestStats(
 	const auto item = _session->data().message(itemId);
 	const auto media = item ? item->media() : nullptr;
 	const auto poll = media ? media->poll() : nullptr;
-	if (!item || !item->isRegular() || !poll) {
+	if (!Bridge::td_poll_request_stats_allowed(
+			item && item->isRegular(),
+			poll != nullptr)) {
 		if (fail) {
 			fail(QString());
 		}
@@ -527,7 +511,10 @@ void Polls::requestStats(
 		MTP_int(item->id)
 	)).done([=](const MTPstats_PollStats &result) {
 		auto graph = Api::StatisticalGraphFromTL(result.data().vvotes_graph());
-		if (graph.chart || !graph.error.isEmpty() || graph.zoomToken.isEmpty()) {
+		const auto resolved = graph.chart || !graph.error.isEmpty();
+		if (!Bridge::td_poll_request_stats_load_graph(
+				resolved,
+				!resolved && !graph.zoomToken.isEmpty())) {
 			if (done) {
 				done(std::move(graph));
 			}
