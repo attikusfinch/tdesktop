@@ -8,7 +8,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "window/themes/window_theme_editor.h"
 
 #include "base/call_delayed.h"
-#include "base/parse_helper.h"
 #include "base/zlib_help.h"
 #include "boxes/abstract_box.h"
 #include "core/application.h"
@@ -32,6 +31,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "window/themes/window_theme.h"
 #include "window/themes/window_theme_editor_block.h"
 #include "window/themes/window_theme_editor_box.h"
+#include "window/themes/window_theme_editor_bridge.h"
 #include "window/themes/window_themes_embedded.h"
 #include "window/window_controller.h"
 
@@ -60,140 +60,13 @@ struct ReadColorResult {
 	bool error = false;
 };
 
-ReadColorResult colorError(const QString &name) {
-	return { QColor(), true };
-}
-
-ReadColorResult readColor(const QString &name, const char *data, int size) {
-	if (size != 6 && size != 8) {
-		return colorError(name);
+ReadColorResult readColor(const char *data, int size) {
+	std::uint8_t rgba[4];
+	if (!PaletteEditorBridge::td_theme_palette_editor_read_color(
+			data, size, rgba)) {
+		return { QColor(), true };
 	}
-	auto readHex = [](char ch) {
-		if (ch >= '0' && ch <= '9') {
-			return (ch - '0');
-		} else if (ch >= 'a' && ch <= 'f') {
-			return (ch - 'a' + 10);
-		} else if (ch >= 'A' && ch <= 'F') {
-			return (ch - 'A' + 10);
-		}
-		return -1;
-	};
-	auto readValue = [readHex](const char *data) {
-		auto high = readHex(data[0]);
-		auto low = readHex(data[1]);
-		return (high >= 0 && low >= 0) ? (high * 0x10 + low) : -1;
-	};
-	auto r = readValue(data);
-	auto g = readValue(data + 2);
-	auto b = readValue(data + 4);
-	auto a = (size == 8) ? readValue(data + 6) : 255;
-	if (r < 0 || g < 0 || b < 0 || a < 0) {
-		return colorError(name);
-	}
-	return { QColor(r, g, b, a) };
-}
-
-bool skipComment(const char *&data, const char *end) {
-	if (data == end) return false;
-	if (*data == '/' && data + 1 != end) {
-		if (*(data + 1) == '/') {
-			data += 2;
-			while (data != end && *data != '\n') {
-				++data;
-			}
-			return true;
-		} else if (*(data + 1) == '*') {
-			data += 2;
-			while (true) {
-				while (data != end && *data != '*') {
-					++data;
-				}
-				if (data != end) {
-					++data;
-					if (data != end && *data == '/') {
-						++data;
-						break;
-					}
-				}
-				if (data == end) {
-					break;
-				}
-			}
-			return true;
-		}
-	}
-	return false;
-}
-
-void skipWhitespacesAndComments(const char *&data, const char *end) {
-	while (data != end) {
-		if (!base::parse::skipWhitespaces(data, end)) return;
-		if (!skipComment(data, end)) return;
-	}
-}
-
-QLatin1String readValue(const char *&data, const char *end) {
-	auto start = data;
-	if (data != end && *data == '#') {
-		++data;
-	}
-	base::parse::readName(data, end);
-	return QLatin1String(start, data - start);
-}
-
-bool isValidColorValue(QLatin1String value) {
-	auto isValidHexChar = [](char ch) {
-		return (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'F') || (ch >= 'a' && ch <= 'f');
-	};
-	auto data = value.data();
-	auto size = value.size();
-	if ((size != 7 && size != 9) || data[0] != '#') {
-		return false;
-	}
-	for (auto i = 1; i != size; ++i) {
-		if (!isValidHexChar(data[i])) {
-			return false;
-		}
-	}
-	return true;
-}
-
-[[nodiscard]] QByteArray ColorizeInContent(
-		QByteArray content,
-		const style::colorizer &colorizer) {
-	auto validNames = OrderedSet<QLatin1String>();
-	content.detach();
-	auto start = content.constBegin(), data = start, end = data + content.size();
-	while (data != end) {
-		skipWhitespacesAndComments(data, end);
-		if (data == end) break;
-
-		[[maybe_unused]] auto foundName = base::parse::readName(data, end);
-		skipWhitespacesAndComments(data, end);
-		if (data == end || *data != ':') {
-			return "error";
-		}
-		++data;
-		skipWhitespacesAndComments(data, end);
-		auto value = readValue(data, end);
-		if (value.size() == 0) {
-			return "error";
-		}
-		if (isValidColorValue(value)) {
-			const auto colorized = style::colorize(value, colorizer);
-			Assert(colorized.size() == value.size());
-			memcpy(
-				content.data() + (data - start) - value.size(),
-				colorized.data(),
-				value.size());
-		}
-		skipWhitespacesAndComments(data, end);
-		if (data == end || *data != ';') {
-			return "error";
-		}
-		++data;
-	}
-	return content;
+	return { QColor(rgba[0], rgba[1], rgba[2], rgba[3]) };
 }
 
 QString bytesToUtf8(QLatin1String bytes) {
@@ -270,78 +143,35 @@ private:
 };
 
 QByteArray ColorHexString(const QColor &color) {
-	auto result = QByteArray();
-	result.reserve(9);
-	result.append('#');
-	const auto addHex = [&](int code) {
-		if (code >= 0 && code < 10) {
-			result.append('0' + code);
-		} else if (code >= 10 && code < 16) {
-			result.append('a' + (code - 10));
-		}
+	const std::uint8_t rgba[] = {
+		std::uint8_t(color.red()),
+		std::uint8_t(color.green()),
+		std::uint8_t(color.blue()),
+		std::uint8_t(color.alpha()),
 	};
-	const auto addValue = [&](int code) {
-		addHex(code / 16);
-		addHex(code % 16);
-	};
-	addValue(color.red());
-	addValue(color.green());
-	addValue(color.blue());
-	if (color.alpha() != 255) {
-		addValue(color.alpha());
-	}
-	return result;
+	char output[9] = {};
+	const auto size = PaletteEditorBridge::td_theme_palette_editor_write_color(
+		rgba, output);
+	return QByteArray(output, size);
 }
 
 QByteArray ReplaceValueInPaletteContent(
 		const QByteArray &content,
 		const QByteArray &name,
 		const QByteArray &value) {
-	auto validNames = OrderedSet<QLatin1String>();
-	auto start = content.constBegin(), data = start, end = data + content.size();
-	auto lastValidValueStart = end, lastValidValueEnd = end;
-	while (data != end) {
-		skipWhitespacesAndComments(data, end);
-		if (data == end) break;
-
-		auto foundName = base::parse::readName(data, end);
-		skipWhitespacesAndComments(data, end);
-		if (data == end || *data != ':') {
-			return "error";
-		}
-		++data;
-		skipWhitespacesAndComments(data, end);
-		auto valueStart = data;
-		auto value = readValue(data, end);
-		auto valueEnd = data;
-		if (value.size() == 0) {
-			return "error";
-		}
-		auto validValue = validNames.contains(value) || isValidColorValue(value);
-		if (validValue) {
-			validNames.insert(foundName);
-			if (foundName == name) {
-				lastValidValueStart = valueStart;
-				lastValidValueEnd = valueEnd;
-			}
-		}
-		skipWhitespacesAndComments(data, end);
-		if (data == end || *data != ';') {
-			return "error";
-		}
-		++data;
-	}
-	if (lastValidValueStart != end) {
-		auto result = QByteArray();
-		result.reserve((lastValidValueStart - start) + value.size() + (end - lastValidValueEnd));
-		result.append(start, lastValidValueStart - start);
-		result.append(value);
-		if (end - lastValidValueEnd > 0) result.append(lastValidValueEnd, end - lastValidValueEnd);
-		return result;
-	}
-	auto newline = (content.indexOf("\r\n") >= 0 ? "\r\n" : "\n");
-	auto addedline = (content.endsWith('\n') ? "" : newline);
-	return content + addedline + name + ": " + value + ";" + newline;
+	auto result = QByteArray();
+	const auto done = PaletteEditorBridge::td_theme_palette_editor_replace(
+		content.constData(),
+		content.size(),
+		name.constData(),
+		name.size(),
+		value.constData(),
+		value.size(),
+		&result,
+		[](void *context, const char *data, std::size_t size) {
+			*static_cast<QByteArray*>(context) = QByteArray(data, size);
+		});
+	return done ? result : QByteArray("error");
 }
 
 [[nodiscard]] QByteArray WriteCloudToText(const Data::CloudTheme &cloud) {
@@ -576,7 +406,7 @@ bool Editor::Inner::readData() {
 		auto description = bytesToUtf8(row.description);
 		if (!_existingRows->feedDescription(name, description)) {
 			if (row.value.data()[0] == '#') {
-				auto result = readColor(name, row.value.data() + 1, row.value.size() - 1);
+				auto result = readColor(row.value.data() + 1, row.value.size() - 1);
 				Assert(!result.error);
 				_newRows->feed(name, result.color);
 				//if (!_newRows->feedFallbackName(name, row.fallback.utf16())) {
@@ -618,7 +448,7 @@ bool Editor::Inner::feedExistingRow(const QString &name, QLatin1String value) {
 	if (data[0] != '#') {
 		return _existingRows->feedCopy(name, QString(value));
 	}
-	auto result = readColor(name, data + 1, size - 1);
+	auto result = readColor(data + 1, size - 1);
 	if (result.error) {
 		LOG(("Theme Warning: Skipping value '%1: %2' (expected a color value in #rrggbb or #rrggbbaa or a previously defined key in the color scheme)").arg(name).arg(value));
 	} else {
@@ -834,7 +664,20 @@ void Editor::importTheme() {
 QByteArray Editor::ColorizeInContent(
 		QByteArray content,
 		const style::colorizer &colorizer) {
-	return Window::Theme::ColorizeInContent(content, colorizer);
+	content.detach();
+	const auto done = PaletteEditorBridge::td_theme_palette_editor_colorize(
+		content.data(),
+		content.size(),
+		&colorizer,
+		[](const void *context, const char *value, std::size_t size, char *output) {
+			const auto &colorizer = *static_cast<const style::colorizer*>(context);
+			const auto colorized = style::colorize(
+				QLatin1String(value, size),
+				colorizer);
+			Assert(colorized.size() == size);
+			memcpy(output, colorized.constData(), size);
+		});
+	return done ? content : QByteArray("error");
 }
 
 void Editor::save() {

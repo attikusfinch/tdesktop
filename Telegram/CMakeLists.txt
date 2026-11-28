@@ -2767,6 +2767,7 @@ PRIVATE
     window/themes/window_theme.h
     window/themes/window_theme_editor.cpp
     window/themes/window_theme_editor.h
+    window/themes/window_theme_editor_bridge.h
     window/themes/window_theme_editor_block.cpp
     window/themes/window_theme_editor_block.h
     window/themes/window_theme_editor_box.cpp
