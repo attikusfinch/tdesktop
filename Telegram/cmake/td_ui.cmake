@@ -529,6 +529,7 @@ PRIVATE
     ui/chat/chat_theme_background_bridge.h
     ui/chat/chat_theme_readability.cpp
     ui/chat/chat_theme_readability.h
+    ui/chat/chat_theme_readability_bridge.h
     ui/chat/chats_filter_tag.cpp
     ui/chat/chats_filter_tag.h
     ui/chat/forward_options_box.cpp

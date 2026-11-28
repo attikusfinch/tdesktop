@@ -636,6 +636,7 @@ PRIVATE
     chat_helpers/tabbed_section.h
     chat_helpers/tabbed_selector.cpp
     chat_helpers/tabbed_selector.h
+    chat_helpers/tabbed_selector_bridge.h
     chat_helpers/ttl_media_layer_widget.cpp
     chat_helpers/ttl_media_layer_widget.h
     core/application.cpp
@@ -1225,6 +1226,7 @@ PRIVATE
     history/view/reactions/history_view_reactions_list.h
     history/view/reactions/history_view_reactions_selector.cpp
     history/view/reactions/history_view_reactions_selector.h
+    history/view/reactions/reaction_selector_bridge.h
     history/view/reactions/history_view_reactions_strip.cpp
     history/view/reactions/history_view_reactions_strip.h
     history/view/reactions/reaction_strip_bridge.h
