@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "chat_helpers/field_autocomplete.h"
 
+#include "chat_helpers/field_autocomplete_bridge.h"
+
 #include "api/api_chat_participants.h"
 #include "api/api_common.h"
 #include "apiwrap.h"
@@ -81,15 +83,20 @@ constexpr auto kEphemeralHintHoverDelay = crl::time(500);
 		: Data::BotStatus::NoBots;
 }
 
-template <typename T, typename U>
-[[nodiscard]] int IndexOfInFirstN(const T &list, const U &user, int last) {
-	const auto count = std::min(int(list.size()), last);
-	for (auto i = 0; i != count; ++i) {
-		if (list[i].user == user) {
-			return i;
-		}
-	}
-	return -1;
+namespace Bridge = FieldAutocompleteBridge;
+
+[[nodiscard]] std::vector<std::size_t> MatchingRows(
+		const std::vector<Bridge::Match> &matches,
+		bool all,
+		bool excludeEqualLength = false) {
+	auto order = std::vector<std::size_t>(matches.size());
+	order.resize(Bridge::td_field_autocomplete_matches(
+		matches.data(),
+		matches.size(),
+		all,
+		excludeEqualLength,
+		order.data()));
+	return order;
 }
 
 } // namespace
@@ -473,17 +480,30 @@ FieldAutocomplete::StickerRows FieldAutocomplete::getStickerSuggestions() {
 			sticker->createMediaView()
 		};
 	}) | ranges::to_vector;
-	for (auto &suggestion : _srows) {
-		if (!suggestion.lottie && !suggestion.webm) {
-			continue;
-		}
-		const auto i = ranges::find(
-			result,
-			suggestion.document,
-			&StickerSuggestion::document);
-		if (i != end(result)) {
-			i->lottie = std::move(suggestion.lottie);
-			i->webm = std::move(suggestion.webm);
+	auto previous = std::vector<std::size_t>();
+	auto current = std::vector<std::size_t>();
+	previous.reserve(_srows.size());
+	current.reserve(result.size());
+	for (const auto &suggestion : _srows) {
+		previous.push_back((suggestion.lottie || suggestion.webm)
+			? reinterpret_cast<std::size_t>(suggestion.document.get())
+			: 0);
+	}
+	for (const auto &suggestion : result) {
+		current.push_back(reinterpret_cast<std::size_t>(
+			suggestion.document.get()));
+	}
+	auto destinations = std::vector<std::size_t>(previous.size());
+	Bridge::td_field_autocomplete_sticker_reuse(
+		previous.data(),
+		previous.size(),
+		current.data(),
+		current.size(),
+		destinations.data());
+	for (auto i = std::size_t(0); i != destinations.size(); ++i) {
+		if (const auto index = destinations[i]; index != result.size()) {
+			result[index].lottie = std::move(_srows[i].lottie);
+			result[index].webm = std::move(_srows[i].webm);
 		}
 	}
 	return result;
@@ -499,133 +519,89 @@ void FieldAutocomplete::updateFiltered(bool resetScroll) {
 		srows = getStickerSuggestions();
 	} else if (_type == Type::Mentions) {
 		using Source = MentionRow::Source;
-		const auto guestChatBots = _session->topGuestChatBots().list();
-		const auto chatMembers = !_chat
-			? 0
-			: _chat->participants.empty()
-			? int(_chat->lastAuthors.size())
-			: int(_chat->participants.size());
-		auto maxListSize = int(guestChatBots.size())
-			+ (_addInlineBots
-				? int(_session->recentInlineBots().list().size())
-				: 0);
-		if (_chat) {
-			maxListSize += chatMembers;
-		} else if (_channel && _channel->isMegagroup()) {
-			if (!_channel->canViewMembers()) {
-				maxListSize += _channel->mgInfo->admins.size();
-			} else if (!_channel->lastParticipantsRequestNeeded()) {
-				maxListSize += _channel->mgInfo->lastParticipants.size();
-			}
-		}
-		if (maxListSize) {
-			mrows.reserve(maxListSize);
-		}
-
-		const auto filterNotPassedByUsername = [&](UserData *user) {
-			const auto username = PrimaryUsername(user);
-			if (username.startsWith(_filter, Qt::CaseInsensitive)) {
-				const auto exactUsername
-					= (username.size() == _filter.size());
-				return exactUsername;
-			}
-			return true;
-		};
-		const auto filterNotPassedByName = [&](UserData *user) {
-			for (const auto &nameWord : user->nameWords()) {
-				if (nameWord.startsWith(_filter, Qt::CaseInsensitive)) {
-					const auto exactUsername = !PrimaryUsername(user).compare(
-						_filter,
-						Qt::CaseInsensitive);
-					return exactUsername;
-				}
-			}
-			return filterNotPassedByUsername(user);
-		};
-		const auto mentionUserIndex = [&](not_null<UserData*> user) {
-			return IndexOfInFirstN(mrows, user, int(mrows.size()));
-		};
-		const auto containsMentionUser = [&](not_null<UserData*> user) {
-			return mentionUserIndex(user) >= 0;
-		};
-		const auto pushMentionRow = [&](
-				not_null<UserData*> user,
-				MentionRow::Source source) {
-			if (containsMentionUser(user)) {
-				return;
-			}
-			mrows.push_back({
-				.user = user,
+		constexpr auto kSortedMember = std::uint8_t(3);
+		const auto listAll = _filter.isEmpty();
+		auto candidates = std::vector<Bridge::Mention>();
+		const auto add = [&](not_null<UserData*> user, std::uint8_t source) {
+			const auto accessible = !user->isInaccessible();
+			const auto match = accessible && !listAll;
+			const auto username = match ? PrimaryUsername(user) : QString();
+			const auto member = source >= std::uint8_t(Source::MentionCandidate);
+			candidates.push_back({
+				.user = reinterpret_cast<std::size_t>(user.get()),
+				.online = (accessible && source == kSortedMember)
+					? Data::SortByOnlineValue(user, now)
+					: 0,
 				.source = source,
-				.userpic = user->activeUserpicView(),
+				.accessible = accessible,
+				.usernamePrefix = match
+					&& username.startsWith(_filter, Qt::CaseInsensitive),
+				.usernameEqualLength = username.size() == _filter.size(),
+				.usernameExact = match
+					&& !username.compare(_filter, Qt::CaseInsensitive),
+				.namePrefix = match && member && ranges::any_of(
+					user->nameWords(),
+					[&](const auto &word) {
+						return word.startsWith(_filter, Qt::CaseInsensitive);
+					}),
 			});
 		};
-		const auto markMentionCandidateIfExists = [&](
-				not_null<UserData*> user) {
-			const auto index = mentionUserIndex(user);
-			if (index < 0) {
-				return false;
+		const auto materialize = [&](std::size_t seeded) {
+			auto order = std::vector<std::size_t>(candidates.size());
+			auto sources = std::vector<std::uint8_t>(candidates.size());
+			const auto count = Bridge::td_field_autocomplete_mentions(
+				candidates.data(),
+				seeded,
+				candidates.size(),
+				listAll,
+				order.data(),
+				sources.data());
+			for (auto i = std::size_t(0); i != seeded; ++i) {
+				mrows[i].source = Source(sources[i]);
 			}
-			mrows[index].source = Source::MentionCandidate;
-			return true;
+			mrows.reserve(count);
+			for (auto i = seeded; i != count; ++i) {
+				const auto user = not_null<UserData*>(
+					reinterpret_cast<UserData*>(candidates[order[i]].user));
+				mrows.push_back({
+					.user = user,
+					.source = Source(sources[i]),
+					.userpic = user->activeUserpicView(),
+				});
+			}
+			candidates.clear();
 		};
 
-		const auto listAllSuggestions = _filter.isEmpty();
+		const auto guestChatBots = _session->topGuestChatBots().list();
 		if (_addInlineBots) {
 			for (const auto &user : _session->recentInlineBots().list()) {
-				if (user->isInaccessible()
-					|| (!listAllSuggestions
-						&& filterNotPassedByUsername(user))) {
-					continue;
-				}
-				pushMentionRow(user, Source::InlineRecent);
+				add(user, std::uint8_t(Source::InlineRecent));
 			}
 		}
 		for (const auto &peer : guestChatBots) {
-			const auto user = peer->asUser();
-			if (!user
-				|| user->isInaccessible()
-				|| !user->isBot()
-				|| (!listAllSuggestions
-					&& filterNotPassedByUsername(user))
-				|| containsMentionUser(user)) {
-				continue;
+			if (const auto user = peer->asUser(); user && user->isBot()) {
+				add(user, std::uint8_t(Source::GuestChatTopPeer));
 			}
-			pushMentionRow(user, Source::GuestChatTopPeer);
 		}
-		const auto skipUser = [&](not_null<UserData*> user) {
-			return user->isInaccessible()
-				|| (!listAllSuggestions && filterNotPassedByName(user));
-		};
+		// Create bot rows before any participant requests.
+		materialize(0);
+		for (const auto &row : mrows) {
+			candidates.push_back({
+				.user = reinterpret_cast<std::size_t>(row.user.get()),
+				.source = std::uint8_t(row.source),
+			});
+		}
+		const auto member = std::uint8_t(Source::MentionCandidate);
 		if (_chat) {
-			auto sorted = base::flat_multi_map<TimeId, not_null<UserData*>>();
-			const auto byOnline = [&](not_null<UserData*> user) {
-				return Data::SortByOnlineValue(user, now);
-			};
-			mrows.reserve(mrows.size() + chatMembers);
 			if (_chat->noParticipantInfo()) {
 				_chat->session().api().requestFullPeer(_chat);
-			} else if (!_chat->participants.empty()) {
+			} else {
 				for (const auto &user : _chat->participants) {
-					if (skipUser(user)
-						|| markMentionCandidateIfExists(user)) {
-						continue;
-					}
-					sorted.emplace(byOnline(user), user);
+					add(user, kSortedMember);
 				}
 			}
 			for (const auto &user : _chat->lastAuthors) {
-				if (skipUser(user)) {
-					continue;
-				} else if (markMentionCandidateIfExists(user)) {
-					sorted.remove(byOnline(user), user);
-					continue;
-				}
-				pushMentionRow(user, Source::MentionCandidate);
-				sorted.remove(byOnline(user), user);
-			}
-			for (const auto &[time, user] : ranges::views::reverse(sorted)) {
-				pushMentionRow(user, Source::MentionCandidate);
+				add(user, member);
 			}
 		} else if (_channel && _channel->isMegagroup()) {
 			const auto info = _channel->mgInfo.get();
@@ -635,44 +611,39 @@ void FieldAutocomplete::updateFiltered(bool resetScroll) {
 				if (!info->adminsLoaded) {
 					participants.requestAdmins(_channel);
 				} else {
-					mrows.reserve(mrows.size() + info->admins.size());
 					for (const auto &userId : info->admins) {
-						const auto user = owner->userLoaded(userId);
-						if (!user
-							|| skipUser(user)
-							|| markMentionCandidateIfExists(user)) {
-							continue;
+						if (const auto user = owner->userLoaded(userId)) {
+							add(user, member);
 						}
-						pushMentionRow(user, Source::MentionCandidate);
 					}
 				}
 			} else if (_channel->lastParticipantsRequestNeeded()) {
 				participants.requestLast(_channel);
 			} else {
-				mrows.reserve(mrows.size() + info->lastParticipants.size());
 				for (const auto &user : info->lastParticipants) {
-					if (skipUser(user)
-						|| markMentionCandidateIfExists(user)) {
-						continue;
-					}
-					pushMentionRow(user, Source::MentionCandidate);
+					add(user, member);
 				}
 			}
 		}
+		materialize(mrows.size());
 	} else if (_type == Type::Hashtags) {
-		const auto listAllSuggestions = _filter.isEmpty();
+		const auto listAll = _filter.isEmpty();
 		const auto &recent = cRecentWriteHashtags();
-		hrows.reserve(recent.size());
+		auto matches = std::vector<Bridge::Match>();
+		matches.reserve(recent.size());
 		for (const auto &item : recent) {
 			const auto &tag = item.first;
-			if (!listAllSuggestions
-				&& (tag.size() == _filter.size()
-					|| !TextUtilities::RemoveAccents(tag).startsWith(
+			const auto equalLength = tag.size() == _filter.size();
+			matches.push_back({
+				.prefix = !listAll && !equalLength
+					&& TextUtilities::RemoveAccents(tag).startsWith(
 						_filter,
-						Qt::CaseInsensitive))) {
-				continue;
-			}
-			hrows.push_back(tag);
+						Qt::CaseInsensitive),
+				.equalLength = equalLength,
+			});
+		}
+		for (const auto index : MatchingRows(matches, listAll, true)) {
+			hrows.push_back(recent[qsizetype(index)].first);
 		}
 	} else if (_type == Type::BotCommands) {
 		const auto listAllSuggestions = _filter.isEmpty();
@@ -736,42 +707,48 @@ void FieldAutocomplete::updateFiltered(bool resetScroll) {
 			};
 			brows.reserve(count);
 			const auto botStatus = BotStatusFor(_chat, _channel);
-			const auto withUsername = hasUsername
-				|| (botStatus != Data::BotStatus::NoBots);
-			const auto passes = [&](
-					not_null<UserData*> user,
-					const Data::BotCommand &command) {
-				if (listAllSuggestions) {
-					return true;
-				}
-				const auto toFilter = withUsername
-					? command.command + '@' + PrimaryUsername(user)
-					: command.command;
-				return toFilter.startsWith(_filter, Qt::CaseInsensitive);
-			};
+			const auto withUsername = Bridge::td_field_autocomplete_with_username(
+				hasUsername,
+				botStatus != Data::BotStatus::NoBots);
+			auto authors = std::vector<std::size_t>();
 			if (_chat) {
 				for (const auto &user : _chat->lastAuthors) {
-					if (!user->isBot()) {
-						continue;
-					}
-					const auto i = bots.find(user);
-					if (i == end(bots)) {
-						continue;
-					}
-					for (const auto &command : *i->second) {
-						if (passes(user, command)) {
-							brows.push_back(make(user, command));
+					if (user->isBot()) {
+						const auto i = bots.find(user);
+						if (i != end(bots)) {
+							authors.push_back(i - begin(bots));
 						}
 					}
-					bots.erase(i);
 				}
 			}
-			for (const auto &[user, commands] : bots) {
+			auto order = std::vector<std::size_t>(bots.size());
+			Bridge::td_field_autocomplete_command_order(
+				bots.size(),
+				authors.data(),
+				authors.size(),
+				order.data());
+			auto candidates = std::vector<
+				std::pair<not_null<UserData*>, const Data::BotCommand*>>();
+			auto matches = std::vector<Bridge::Match>();
+			candidates.reserve(count);
+			matches.reserve(count);
+			for (const auto index : order) {
+				const auto &[user, commands] = *(begin(bots) + index);
 				for (const auto &command : *commands) {
-					if (passes(user, command)) {
-						brows.push_back(make(user, command));
-					}
+					candidates.emplace_back(user, &command);
+					const auto toFilter = listAllSuggestions
+						? QString()
+						: withUsername
+						? command.command + '@' + PrimaryUsername(user)
+						: command.command;
+					matches.push_back({
+						.prefix = toFilter.startsWith(_filter, Qt::CaseInsensitive),
+					});
 				}
+			}
+			for (const auto index : MatchingRows(matches, listAllSuggestions)) {
+				const auto &[user, command] = candidates[index];
+				brows.push_back(make(user, *command));
 			}
 		}
 		const auto shortcuts = (_user && !_user->isBot())
@@ -779,13 +756,21 @@ void FieldAutocomplete::updateFiltered(bool resetScroll) {
 			: base::flat_map<BusinessShortcutId, Data::Shortcut>();
 		if (!hasUsername && brows.empty() && !shortcuts.empty()) {
 			const auto self = _user->session().user();
+			auto candidates = std::vector<const Data::Shortcut*>();
+			auto matches = std::vector<Bridge::Match>();
 			for (const auto &[id, shortcut] : shortcuts) {
-				const auto &name = shortcut.name;
-				if (shortcut.count < 1
-					|| (!listAllSuggestions
-						&& !name.startsWith(_filter, Qt::CaseInsensitive))) {
-					continue;
+				if (shortcut.count >= 1) {
+					candidates.push_back(&shortcut);
+					matches.push_back({
+						.prefix = shortcut.name.startsWith(
+							_filter,
+							Qt::CaseInsensitive),
+					});
 				}
+			}
+			for (const auto index : MatchingRows(matches, listAllSuggestions)) {
+				const auto &shortcut = *candidates[index];
+				const auto &name = shortcut.name;
 				brows.push_back({
 					.user = self,
 					.command = name,
@@ -1523,13 +1508,13 @@ void FieldAutocomplete::Inner::clearSel(bool hidden) {
 	_overDelete = false;
 	_mouseSelection = false;
 	_lastMousePosition = std::nullopt;
-	setSel((_mrows->empty() && _brows->empty() && _hrows->empty())
-		? -1
-		: (_brows->size() > 1
+	setSel(Bridge::td_field_autocomplete_initial(
+		_mrows->size(),
+		_hrows->size(),
+		_brows->size(),
+		_brows->size() > 1
 			&& _brows->front().user->isSelf()
-			&& _brows->front().command.isEmpty())
-		? 1
-		: 0);
+			&& _brows->front().command.isEmpty()));
 	if (hidden) {
 		_down = -1;
 		_previewShown = false;
@@ -1540,34 +1525,20 @@ bool FieldAutocomplete::Inner::moveSel(int key) {
 	_mouseSelection = false;
 	_lastMousePosition = std::nullopt;
 
-	const auto maxSel = rowsCount();
-	auto direction = (key == Qt::Key_Up)
+	const auto horizontal = (key == Qt::Key_Left || key == Qt::Key_Right);
+	const auto direction = (key == Qt::Key_Up || key == Qt::Key_Left)
 		? -1
-		: (key == Qt::Key_Down)
+		: (key == Qt::Key_Down || key == Qt::Key_Right)
 		? 1
 		: 0;
-	if (!_srows->empty()) {
-		if (key == Qt::Key_Left) {
-			direction = -1;
-		} else if (key == Qt::Key_Right) {
-			direction = 1;
-		} else {
-			direction *= _stickersPerRow;
-		}
-	}
-	if (_sel >= maxSel || _sel < 0) {
-		if (direction < -1) {
-			setSel(((maxSel - 1) / _stickersPerRow) * _stickersPerRow, true);
-		} else if (direction < 0) {
-			setSel(maxSel - 1, true);
-		} else {
-			setSel(0, true);
-		}
-		return (_sel >= 0 && _sel < maxSel);
-	}
-	const auto next = _sel + direction;
-	setSel((next >= maxSel || next < 0) ? -1 : next, true);
-	return true;
+	const auto next = Bridge::td_field_autocomplete_move(
+		_sel,
+		rowsCount(),
+		_srows->empty() ? 0 : _stickersPerRow,
+		direction,
+		horizontal);
+	setSel(next.index, true);
+	return next.handled;
 }
 
 bool FieldAutocomplete::Inner::chooseSelected(
@@ -1579,54 +1550,56 @@ bool FieldAutocomplete::Inner::chooseAtIndex(
 		FieldAutocomplete::ChooseMethod method,
 		int index,
 		Api::SendOptions options) const {
-	if (index < 0 || (method == ChooseMethod::ByEnter && _mouseSelection)) {
-		return false;
-	}
-	if (!_srows->empty()) {
-		if (index < _srows->size()) {
-			const auto document = (*_srows)[index].document;
+	switch (Bridge::td_field_autocomplete_action(
+			index,
+			method == ChooseMethod::ByEnter,
+			_mouseSelection,
+			_srows->size(),
+			_mrows->size(),
+			_hrows->size(),
+			_brows->size())) {
+	case Bridge::Action::Sticker: {
+		const auto document = (*_srows)[index].document;
 
-			const auto from = [&]() -> Ui::MessageSendingAnimationFrom {
-				if (options.scheduled) {
-					return {};
-				}
-				const auto bounding = selectedRect(index);
-				auto contentRect = Rect(
-					ComputeStickerSize(document, stickerBoundingBox()));
-				contentRect.moveCenter(rect::center(bounding));
-				return {
-					.type = Ui::MessageSendingAnimationFrom::Type::Sticker,
-					.localId = _show->session().data().nextLocalMessageId(),
-					.globalStartGeometry = mapToGlobal(contentRect),
-				};
+		const auto from = [&]() -> Ui::MessageSendingAnimationFrom {
+			if (options.scheduled) {
+				return {};
+			}
+			const auto bounding = selectedRect(index);
+			auto contentRect = Rect(
+				ComputeStickerSize(document, stickerBoundingBox()));
+			contentRect.moveCenter(rect::center(bounding));
+			return {
+				.type = Ui::MessageSendingAnimationFrom::Type::Sticker,
+				.localId = _show->session().data().nextLocalMessageId(),
+				.globalStartGeometry = mapToGlobal(contentRect),
 			};
+		};
 
-			_stickerChosen.fire({ document, options, from() });
-			return true;
-		}
-	} else if (!_mrows->empty()) {
-		if (index < _mrows->size()) {
-			const auto user = _mrows->at(index).user;
-			_mentionChosen.fire({ user, PrimaryUsername(user), method });
-			return true;
-		}
-	} else if (!_hrows->empty()) {
-		if (index < _hrows->size()) {
-			_hashtagChosen.fire({ '#' + _hrows->at(index), method });
-			return true;
-		}
-	} else if (!_brows->empty()) {
-		if (index < _brows->size()) {
-			const auto user = _brows->at(index).user;
-			const auto &command = _brows->at(index).command;
-			const auto commandString = u"/%1%2"_q.arg(
-				command,
-				commandsWithUsername()
-					? ('@' + PrimaryUsername(user))
-					: QString());
-			_botCommandChosen.fire({ user, commandString, method });
-			return true;
-		}
+		_stickerChosen.fire({ document, options, from() });
+		return true;
+	}
+	case Bridge::Action::Mention: {
+		const auto user = _mrows->at(index).user;
+		_mentionChosen.fire({ user, PrimaryUsername(user), method });
+		return true;
+	}
+	case Bridge::Action::Hashtag: {
+		_hashtagChosen.fire({ '#' + _hrows->at(index), method });
+		return true;
+	}
+	case Bridge::Action::Command: {
+		const auto user = _brows->at(index).user;
+		const auto &command = _brows->at(index).command;
+		const auto commandString = u"/%1%2"_q.arg(
+			command,
+			commandsWithUsername()
+				? ('@' + PrimaryUsername(user))
+				: QString());
+		_botCommandChosen.fire({ user, commandString, method });
+		return true;
+	}
+	case Bridge::Action::None: break;
 	}
 	return false;
 }
@@ -1791,8 +1764,9 @@ int FieldAutocomplete::Inner::rowsCount() const {
 
 bool FieldAutocomplete::Inner::commandsWithUsername() const {
 	const auto botStatus = BotStatusFor(_parent->chat(), _parent->channel());
-	return (botStatus != Data::BotStatus::NoBots)
-		|| (_parent->filter().indexOf('@') > 0);
+	return Bridge::td_field_autocomplete_with_username(
+		_parent->filter().indexOf('@') > 0,
+		botStatus != Data::BotStatus::NoBots);
 }
 
 void FieldAutocomplete::Inner::updateSelectedRow() {
@@ -1808,19 +1782,14 @@ void FieldAutocomplete::Inner::setSel(int sel, bool scroll) {
 	updateSelectedRow();
 
 	if (scroll && _sel >= 0) {
-		if (_srows->empty()) {
-			_scrollToRequested.fire({
-				_sel * st::mentionHeight,
-				(_sel + 1) * st::mentionHeight });
-		} else {
-			const auto row = _sel / _stickersPerRow;
-			const auto padding = st::stickerPanPadding;
-			_scrollToRequested.fire({
-				(row ? padding : 0) + row * st::stickerPanSize.height(),
-				(padding
-					+ (row + 1) * st::stickerPanSize.height()
-					+ _st.autocompleteBottomSkip) });
-		}
+		const auto stickers = !_srows->empty();
+		const auto range = Bridge::td_field_autocomplete_scroll(
+			_sel,
+			stickers ? _stickersPerRow : 0,
+			stickers ? st::stickerPanSize.height() : st::mentionHeight,
+			st::stickerPanPadding,
+			_st.autocompleteBottomSkip);
+		_scrollToRequested.fire({ range.top, range.bottom });
 	}
 }
 
@@ -1931,31 +1900,20 @@ void FieldAutocomplete::Inner::selectByMouse(QPoint globalPosition) {
 		return;
 	}
 
-	auto sel = -1;
-	auto maxSel = 0;
-	if (!_srows->empty()) {
-		const auto padding = st::stickerPanPadding;
-		const auto row = (mouse.y() >= padding)
-			? (mouse.y() - padding) / st::stickerPanSize.height()
-			: -1;
-		const auto column = (mouse.x() >= padding)
-			? (mouse.x() - padding) / st::stickerPanSize.width()
-			: -1;
-		if (row >= 0 && column >= 0) {
-			sel = row * _stickersPerRow + column;
-		}
-		maxSel = _srows->size();
-		_overDelete = false;
-	} else {
-		sel = mouse.y() / st::mentionHeight;
-		maxSel = rowsCount();
-		_overDelete = (!_hrows->empty() || isRemovableMentionRow(sel))
-			? (mouse.x() >= width() - st::mentionHeight)
-			: false;
-	}
-	if (sel < 0 || sel >= maxSel) {
-		sel = -1;
-	}
+	const auto stickers = !_srows->empty();
+	const auto hit = Bridge::td_field_autocomplete_hit(
+		mouse.x(),
+		mouse.y(),
+		width(),
+		stickers ? int(_srows->size()) : rowsCount(),
+		st::mentionHeight,
+		stickers ? _stickersPerRow : 0,
+		st::stickerPanPadding,
+		st::stickerPanSize.width(),
+		st::stickerPanSize.height());
+	const auto sel = hit.index;
+	_overDelete = hit.overDelete
+		&& (!_hrows->empty() || isRemovableMentionRow(sel));
 	if (sel != _sel) {
 		setSel(sel);
 		if (_down >= 0 && _sel >= 0 && _down != _sel) {
