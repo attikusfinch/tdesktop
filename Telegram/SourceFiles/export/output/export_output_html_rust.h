@@ -880,6 +880,15 @@ struct ReplyActionInput {
 	bool isScore;
 };
 
+enum class AdminAction : std::uint8_t {
+	DisableSharing,
+	EnableSharing,
+	RequestSharing,
+	NewCreatorPending,
+	ChangeCreator,
+	ManagedBotCreated,
+};
+
 using Write = void (*)(void *, const char *, std::size_t);
 
 // All buffers are borrowed for the duration of the call. The sink consumes
@@ -1333,6 +1342,13 @@ Bytes tg_export_html_open_prose_block(
 
 void tg_export_html_reply_action(
 	const ReplyActionInput &input,
+	void *context,
+	Write write);
+
+void tg_export_html_admin_action(
+	AdminAction action,
+	Bytes from,
+	Bytes peer,
 	void *context,
 	Write write);
 

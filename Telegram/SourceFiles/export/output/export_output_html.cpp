@@ -3490,6 +3490,15 @@ auto HtmlWriter::Wrap::pushMessage(
 	const auto isChannel = (dialog.type == DialogType::PrivateChannel)
 		|| (dialog.type == DialogType::PublicChannel);
 	const auto serviceFrom = peers.wrapPeerName(message.fromId);
+	using AdminAction = HtmlRust::AdminAction;
+	const auto formatAdminAction = [&](
+			AdminAction action,
+			HtmlRust::Bytes peer = {}) {
+		auto result = QByteArray();
+		HtmlRust::tg_export_html_admin_action(
+			action, serviceFrom, peer, &result, WriteHtmlBytes);
+		return result;
+	};
 	using GiftAction = HtmlRust::GiftAction;
 	const auto formatGiftAction = [](const HtmlRust::GiftActionInput &input) {
 		auto result = QByteArray();
@@ -3907,27 +3916,23 @@ auto HtmlWriter::Wrap::pushMessage(
 				? (' ' + QByteArray::number(data.birthday.year()))
 				: QByteArray());
 	}, [&](const ActionNoForwardsToggle &data) {
-		return serviceFrom
-			+ (data.newValue
-				? " disabled sharing in this chat"
-				: " enabled sharing in this chat");
-	}, [&](const ActionNoForwardsRequest &data) {
-		return serviceFrom
-			+ " requested to enable sharing in this chat";
+		return formatAdminAction(data.newValue
+			? AdminAction::DisableSharing
+			: AdminAction::EnableSharing);
+	}, [&](const ActionNoForwardsRequest &) {
+		return formatAdminAction(AdminAction::RequestSharing);
 	}, [&](const ActionNewCreatorPending &data) {
-		return peers.wrapUserName(data.newCreatorId)
-			+ " will become the new main admin in 7 days if "
-			+ serviceFrom
-			+ " does not return";
+		return formatAdminAction(
+			AdminAction::NewCreatorPending,
+			peers.wrapUserName(data.newCreatorId));
 	}, [&](const ActionChangeCreator &data) {
-		return serviceFrom
-			+ " made "
-			+ peers.wrapUserName(data.newCreatorId)
-			+ " the new main admin of the group";
+		return formatAdminAction(
+			AdminAction::ChangeCreator,
+			peers.wrapUserName(data.newCreatorId));
 	}, [&](const ActionManagedBotCreated &data) {
-		return serviceFrom
-			+ " created a bot "
-			+ peers.wrapUserName(data.botId);
+		return formatAdminAction(
+			AdminAction::ManagedBotCreated,
+			peers.wrapUserName(data.botId));
 	}, [&](const ActionGramTransfer &data) {
 		const auto amount = FormatGramsAmount(data.amount);
 		// td_export can't see PeerData::isNotificationsUser(), same ids.
