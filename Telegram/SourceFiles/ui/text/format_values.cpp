@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "ui/text/format_values.h"
 
+#include "ui/text/format_values_rust.h"
+
 #include "base/unixtime.h"
 #include "countries/countries_instance.h"
 #include "lang/lang_keys.h"
@@ -19,6 +21,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace Ui {
 namespace {
 
+using namespace FormatValuesRust;
+
 constexpr auto kSecondsInYear = 365 * 24 * 60 * 60; // 31536000
 
 [[nodiscard]] QString FormatTenths(qint64 tenths) {
@@ -27,42 +31,39 @@ constexpr auto kSecondsInYear = 365 * 24 * 60 * 60; // 31536000
 		+ QString::number(tenths % 10);
 }
 
+[[nodiscard]] QString SizeUnitText(SizeUnit unit) {
+	switch (unit) {
+	case SizeUnit::Bytes: return tr::lng_size_bytes(tr::now);
+	case SizeUnit::Kilobytes: return tr::lng_size_kilobytes(tr::now);
+	case SizeUnit::Megabytes: return tr::lng_size_megabytes(tr::now);
+	}
+	return {};
+}
+
 [[nodiscard]] QString FormatTextWithReadyAndTotal(
 		tr::phrase<lngtag_ready, lngtag_total, lngtag_mb> phrase,
 		qint64 ready,
 		qint64 total) {
-	QString readyStr, totalStr, mb;
-	if (total >= 1024 * 1024) { // more than 1 mb
-		readyStr = FormatTenths(ready * 10 / (1024 * 1024));
-		totalStr = FormatTenths(total * 10 / (1024 * 1024));
-		mb = tr::lng_size_megabytes(tr::now);
-	} else if (total >= 1024) {
-		qint64 readyKb = (ready / 1024), totalKb = (total / 1024);
-		readyStr = QString::number(readyKb);
-		totalStr = QString::number(totalKb);
-		mb = tr::lng_size_kilobytes(tr::now);
-	} else {
-		readyStr = QString::number(ready);
-		totalStr = QString::number(total);
-		mb = tr::lng_size_bytes(tr::now);
-	}
-	return phrase(tr::now, lt_ready, readyStr, lt_total, totalStr, lt_mb, mb);
+	const auto values = tdesktop_format_size(ready, total, true);
+	const auto format = [unit = values.unit](qint64 value) {
+		return (unit == SizeUnit::Megabytes)
+			? FormatTenths(value)
+			: QString::number(value);
+	};
+	const auto readyStr = format(values.ready);
+	const auto totalStr = format(values.total);
+	const auto unit = SizeUnitText(values.unit);
+	return phrase(tr::now, lt_ready, readyStr, lt_total, totalStr, lt_mb, unit);
 }
 
 } // namespace
 
 QString FormatSizeText(qint64 size) {
-	if (size >= 1024 * 1024) { // more than 1 mb
-		return FormatTenths(size * 10 / (1024 * 1024))
-			+ ' '
-			+ tr::lng_size_megabytes(tr::now);
-	}
-	if (size >= 1024) {
-		return FormatTenths(size * 10 / 1024)
-			+ ' '
-			+ tr::lng_size_kilobytes(tr::now);
-	}
-	return QString::number(size) + ' ' + tr::lng_size_bytes(tr::now);
+	const auto values = tdesktop_format_size(0, size, false);
+	const auto number = (values.unit == SizeUnit::Bytes)
+		? QString::number(values.total)
+		: FormatTenths(values.total);
+	return number + ' ' + SizeUnitText(values.unit);
 }
 
 QString FormatDownloadText(qint64 ready, qint64 total) {
@@ -133,30 +134,40 @@ QString FormatDateTimeSavedFrom(QDateTime dateTime) {
 }
 
 QString FormatDurationText(qint64 duration) {
-	qint64 hours = (duration / 3600), minutes = (duration % 3600) / 60, seconds = duration % 60;
-	return (hours ? QString::number(hours) + ':' : QString()) + (minutes >= 10 ? QString() : QString('0')) + QString::number(minutes) + ':' + (seconds >= 10 ? QString() : QString('0')) + QString::number(seconds);
+	const auto parts = tdesktop_format_duration(duration, true);
+	const auto padded = [](qint64 value) {
+		return (value >= 10 ? QString() : QString('0'))
+			+ QString::number(value);
+	};
+	return (parts.hours ? QString::number(qint64(parts.hours)) + ':' : QString())
+		+ padded(parts.minutes) + ':' + padded(parts.seconds);
 }
 
-QString FormatDurationWords(qint64 duration) {
-	if (duration > 59) {
-		auto minutes = (duration / 60);
-		auto minutesCount = tr::lng_duration_minsec_minutes(tr::now, lt_count, minutes);
-		auto seconds = (duration % 60);
-		auto secondsCount = tr::lng_duration_minsec_seconds(tr::now, lt_count, seconds);
-		return tr::lng_duration_minutes_seconds(tr::now, lt_minutes_count, minutesCount, lt_seconds_count, secondsCount);
+namespace {
+
+[[nodiscard]] QString FormatDurationWordsWithSeconds(
+		qint64 duration,
+		const auto &secondsPhrase) {
+	const auto parts = tdesktop_format_duration(duration, false);
+	if (parts.minutes > 0) {
+		const auto minutesCount = tr::lng_duration_minsec_minutes(
+			tr::now, lt_count, parts.minutes);
+		const auto secondsCount = tr::lng_duration_minsec_seconds(
+			tr::now, lt_count, parts.seconds);
+		return tr::lng_duration_minutes_seconds(
+			tr::now, lt_minutes_count, minutesCount, lt_seconds_count, secondsCount);
 	}
-	return tr::lng_seconds(tr::now, lt_count, duration);
+	return secondsPhrase(tr::now, lt_count, parts.seconds);
+}
+
+} // namespace
+
+QString FormatDurationWords(qint64 duration) {
+	return FormatDurationWordsWithSeconds(duration, tr::lng_seconds);
 }
 
 QString FormatDurationWordsSlowmode(qint64 duration) {
-	if (duration > 59) {
-		auto minutes = (duration / 60);
-		auto minutesCount = tr::lng_duration_minsec_minutes(tr::now, lt_count, minutes);
-		auto seconds = (duration % 60);
-		auto secondsCount = tr::lng_duration_minsec_seconds(tr::now, lt_count, seconds);
-		return tr::lng_duration_minutes_seconds(tr::now, lt_minutes_count, minutesCount, lt_seconds_count, secondsCount);
-	}
-	return tr::lng_slowmode_seconds(tr::now, lt_count, duration);
+	return FormatDurationWordsWithSeconds(duration, tr::lng_slowmode_seconds);
 }
 
 QString FormatDurationAndSizeText(qint64 duration, qint64 size) {
@@ -615,106 +626,108 @@ QString FormatPhone(QString phone) {
 	}).formatted;
 }
 
-QString FormatTTL(float64 ttl) {
-	if (ttl < 86400) {
-		return tr::lng_hours(tr::now, lt_count, int(ttl / 3600));
-	} else if (ttl < 86400 * 7) {
-		return tr::lng_days(tr::now, lt_count, int(ttl / (86400)));
-	} else if (ttl < 86400 * 31) {
-		const auto days = int(ttl / 86400);
-		if ((int(ttl) % 7) == 0) {
-			return tr::lng_weeks(tr::now, lt_count, int(days / 7));
-		} else {
-			return tr::lng_weeks(tr::now, lt_count, int(days / 7))
+namespace {
+
+[[nodiscard]] QString FormatFullTtl(Ttl parts) {
+	switch (parts.unit) {
+	case TtlUnit::Hours:
+		return tr::lng_hours(tr::now, lt_count, parts.count);
+	case TtlUnit::Days:
+		return tr::lng_days(tr::now, lt_count, parts.count);
+	case TtlUnit::Weeks:
+		if (parts.extraDays >= 0) {
+			return tr::lng_weeks(tr::now, lt_count, parts.count)
 				+ ' '
-				+ tr::lng_days(tr::now, lt_count, int(days % 7));
+				+ tr::lng_days(tr::now, lt_count, parts.extraDays);
 		}
-	} else if (ttl <= (86400 * 31) * 11) {
-		return tr::lng_months(tr::now, lt_count, int(ttl / (86400 * 31)));
-	} else {
-		return tr::lng_years({}, lt_count, std::round(ttl / (86400 * 365)));
+		return tr::lng_weeks(tr::now, lt_count, parts.count);
+	case TtlUnit::Months:
+		return tr::lng_months(tr::now, lt_count, parts.count);
+	case TtlUnit::Years:
+		return tr::lng_years({}, lt_count, parts.count);
+	default: return {};
 	}
 }
 
-QString FormatTTLAfter(float64 ttl) {
-	return (ttl <= 3600 * 23)
-		? tr::lng_settings_ttl_after_hours(tr::now, lt_count, int(ttl / 3600))
-		: (ttl <= (86400) * 6)
-		? tr::lng_settings_ttl_after_days(
-			tr::now,
-			lt_count,
-			int(ttl / (86400)))
-		: (ttl <= (86400 * 7) * 3)
-		? tr::lng_settings_ttl_after_weeks(
-			tr::now,
-			lt_count,
-			int(ttl / (86400 * 7)))
-		: (ttl <= (86400 * 31) * 11)
-		? tr::lng_settings_ttl_after_months(
-			tr::now,
-			lt_count,
-			int(ttl / (86400 * 31)))
-		: tr::lng_settings_ttl_after_years(
-			tr::now,
-			lt_count,
-			std::round(ttl / (86400 * 365)));
+} // namespace
+
+QString FormatTTL(float64 seconds) {
+	return FormatFullTtl(tdesktop_format_ttl(seconds, TtlStyle::Full));
 }
 
-QString FormatTTLTiny(float64 ttl) {
-	return (ttl <= 3600 * 9)
-		? tr::lng_hours_tiny(tr::now, lt_count, int(ttl / 3600))
-		: (ttl <= (86400) * 6)
-		? tr::lng_days_tiny(tr::now, lt_count, int(ttl / (86400)))
-		: (ttl <= (86400 * 7) * 3)
-		? tr::lng_weeks_tiny(tr::now, lt_count, int(ttl / (86400 * 7)))
-		: (ttl <= (86400 * 31) * 11)
-		? tr::lng_months_tiny({}, lt_count, int(ttl / (86400 * 31)))
-		: (ttl <= 86400 * 366)
-		? tr::lng_years_tiny({}, lt_count, std::round(ttl / (86400 * 365)))
-		: QString();
+QString FormatTTLAfter(float64 seconds) {
+	const auto parts = tdesktop_format_ttl(seconds, TtlStyle::After);
+	switch (parts.unit) {
+	case TtlUnit::Hours:
+		return tr::lng_settings_ttl_after_hours(tr::now, lt_count, parts.count);
+	case TtlUnit::Days:
+		return tr::lng_settings_ttl_after_days(tr::now, lt_count, parts.count);
+	case TtlUnit::Weeks:
+		return tr::lng_settings_ttl_after_weeks(tr::now, lt_count, parts.count);
+	case TtlUnit::Months:
+		return tr::lng_settings_ttl_after_months(tr::now, lt_count, parts.count);
+	case TtlUnit::Years:
+		return tr::lng_settings_ttl_after_years(tr::now, lt_count, parts.count);
+	default: return {};
+	}
 }
 
-QString FormatTTLBadge(float64 ttl) {
-	return (ttl <= 3600 * 9)
-		? tr::lng_hours_badge(tr::now, lt_count, int(ttl / 3600))
-		: (ttl <= (86400) * 6)
-		? tr::lng_days_badge(tr::now, lt_count, int(ttl / (86400)))
-		: (ttl <= (86400 * 7) * 3)
-		? tr::lng_weeks_badge(tr::now, lt_count, int(ttl / (86400 * 7)))
-		: (ttl <= (86400 * 31) * 11)
-		? tr::lng_months_badge(tr::now, lt_count, int(ttl / (86400 * 31)))
-		: (ttl <= 86400 * 366)
-		? tr::lng_years_badge(
-			tr::now,
-			lt_count,
-			std::round(ttl / (86400 * 365)))
-		: QString();
+namespace {
+
+[[nodiscard]] QString FormatTinyTtl(Ttl parts) {
+	switch (parts.unit) {
+	case TtlUnit::Minutes:
+		return tr::lng_minutes_tiny(tr::now, lt_count, parts.count);
+	case TtlUnit::Hours:
+		return tr::lng_hours_tiny(tr::now, lt_count, parts.count);
+	case TtlUnit::Days:
+		return tr::lng_days_tiny(tr::now, lt_count, parts.count);
+	case TtlUnit::Weeks:
+		return tr::lng_weeks_tiny(tr::now, lt_count, parts.count);
+	case TtlUnit::Months:
+		return tr::lng_months_tiny({}, lt_count, parts.count);
+	case TtlUnit::Years:
+		return tr::lng_years_tiny({}, lt_count, parts.count);
+	default: return {};
+	}
 }
 
-QString FormatMuteFor(float64 sec) {
-	return (sec <= 60)
-		? tr::lng_seconds(tr::now, lt_count, sec)
-		: (sec <= 60 * 59)
-		? tr::lng_minutes(tr::now, lt_count, int(sec / 60))
-		: FormatTTL(sec);
+} // namespace
+
+QString FormatTTLTiny(float64 seconds) {
+	return FormatTinyTtl(tdesktop_format_ttl(seconds, TtlStyle::Tiny));
 }
 
-QString FormatMuteForTiny(float64 sec) {
-	return (sec <= 60)
-		? QString()
-		: (sec <= 60 * 59)
-		? tr::lng_minutes_tiny(tr::now, lt_count, std::round(sec / 60))
-		: (sec <= 3600 * 23)
-		? tr::lng_hours_tiny(tr::now, lt_count, std::round(sec / 3600))
-		: (sec <= 86400 * 6)
-		? tr::lng_days_tiny(tr::now, lt_count, std::round(sec / 86400))
-		: (sec <= (86400 * 7) * 3)
-		? tr::lng_weeks_tiny(tr::now, lt_count, std::round(sec / (86400 * 7)))
-		: (sec <= (86400 * 31) * 11)
-		? tr::lng_months_tiny({}, lt_count, std::round(sec / (86400 * 31)))
-		: (sec <= 86400 * 366)
-		? tr::lng_years_tiny({}, lt_count, std::round(sec / (86400 * 365)))
-		: QString();
+QString FormatTTLBadge(float64 seconds) {
+	const auto parts = tdesktop_format_ttl(seconds, TtlStyle::Tiny);
+	switch (parts.unit) {
+	case TtlUnit::Hours:
+		return tr::lng_hours_badge(tr::now, lt_count, parts.count);
+	case TtlUnit::Days:
+		return tr::lng_days_badge(tr::now, lt_count, parts.count);
+	case TtlUnit::Weeks:
+		return tr::lng_weeks_badge(tr::now, lt_count, parts.count);
+	case TtlUnit::Months:
+		return tr::lng_months_badge(tr::now, lt_count, parts.count);
+	case TtlUnit::Years:
+		return tr::lng_years_badge(tr::now, lt_count, parts.count);
+	default: return {};
+	}
+}
+
+QString FormatMuteFor(float64 seconds) {
+	const auto parts = tdesktop_format_ttl(seconds, TtlStyle::Mute);
+	switch (parts.unit) {
+	case TtlUnit::Seconds:
+		return tr::lng_seconds(tr::now, lt_count, parts.count);
+	case TtlUnit::Minutes:
+		return tr::lng_minutes(tr::now, lt_count, parts.count);
+	default: return FormatFullTtl(parts);
+	}
+}
+
+QString FormatMuteForTiny(float64 seconds) {
+	return FormatTinyTtl(tdesktop_format_ttl(seconds, TtlStyle::MuteTiny));
 }
 
 QString FormatResetCloudPasswordIn(float64 sec) {

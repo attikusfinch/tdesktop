@@ -7,21 +7,14 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "iv/editor/iv_editor_prepared_selection.h"
 
-#include "iv/editor/iv_editor_state.h"
+#include "iv/editor/iv_editor_selection_ffi.h"
 
-#include <algorithm>
+#include <utility>
 
 namespace Iv::Editor {
 namespace {
 
-using StateBlockContainerKind = State::BlockContainerKind;
-using StateBlockContainerPath = State::BlockContainerPath;
-using StateBlockPath = State::BlockPath;
-using StateLeafKind = State::LeafKind;
-using StateLeafPath = State::LeafPath;
-using PreparedBlockContainerKind = Markdown::PreparedEditBlockContainerKind;
 using PreparedBlockContainerPath = Markdown::PreparedEditBlockContainerPath;
-using PreparedBlockContainerStep = Markdown::PreparedEditBlockContainerStep;
 using PreparedBlockPath = Markdown::PreparedEditBlockPath;
 using PreparedBlockRange = Markdown::PreparedEditBlockRange;
 using PreparedListItemRange = Markdown::PreparedEditListItemRange;
@@ -29,18 +22,12 @@ using PreparedSelection = Markdown::PreparedEditSelection;
 using PreparedSelectionKind = Markdown::PreparedEditSelectionKind;
 using PreparedEditBlockContainerPath
 	= Markdown::PreparedEditBlockContainerPath;
-using PreparedEditBlockContainerStep
-	= Markdown::PreparedEditBlockContainerStep;
-using PreparedEditBlockContainerKind
-	= Markdown::PreparedEditBlockContainerKind;
 using PreparedEditBlockPath = Markdown::PreparedEditBlockPath;
-using PreparedEditBlockRange = Markdown::PreparedEditBlockRange;
 using PreparedEditBlockSource = Markdown::PreparedEditBlockSource;
 using PreparedEditHit = Markdown::PreparedEditHit;
 using PreparedEditHitKind = Markdown::PreparedEditHitKind;
 using PreparedEditLeafKind = Markdown::PreparedEditLeafKind;
 using PreparedEditLeafSource = Markdown::PreparedEditLeafSource;
-using PreparedEditListItemRange = Markdown::PreparedEditListItemRange;
 using PreparedEditListItemSource = Markdown::PreparedEditListItemSource;
 using PreparedEditSelection = Markdown::PreparedEditSelection;
 using PreparedEditSelectionKind = Markdown::PreparedEditSelectionKind;
@@ -48,51 +35,58 @@ using PreparedEditTableCellRange = Markdown::PreparedEditTableCellRange;
 using PreparedEditTableCellSource = Markdown::PreparedEditTableCellSource;
 using PreparedEditTableRowSource = Markdown::PreparedEditTableRowSource;
 
-[[nodiscard]] bool PreparedContainerHasPrefix(
-		const PreparedBlockContainerPath &path,
-		const PreparedBlockContainerPath &prefix) {
-	if (path.steps.size() < prefix.steps.size()) {
-		return false;
+// Numeric values are part of the private Rust ABI.
+static_assert(static_cast<int>(Markdown::PreparedEditBlockContainerKind::ListItemChildren) == 2);
+static_assert(static_cast<int>(StructuralOwnerKind::Block) == 1);
+static_assert(static_cast<int>(StructuralOwnerKind::ListItem) == 2);
+static_assert(static_cast<int>(StructuralOwnerKind::TableRow) == 3);
+static_assert(static_cast<int>(StructuralOwnerKind::TableCell) == 4);
+
+// Own the POD representation for the lifetime of a synchronous Rust call.
+class RustPath {
+public:
+	RustPath() = default;
+
+	explicit RustPath(const PreparedEditBlockContainerPath &container) {
+		_steps.reserve(container.steps.size());
+		for (const auto &step : container.steps) {
+			_steps.push_back({
+				static_cast<int32_t>(step.kind),
+				step.blockIndex,
+				step.listItemIndex,
+			});
+		}
 	}
-	return std::equal(
-		prefix.steps.begin(),
-		prefix.steps.end(),
-		path.steps.begin());
-}
 
-[[nodiscard]] int CompareIntegers(int a, int b) {
-	return (a < b) ? -1 : (a > b) ? 1 : 0;
-}
-
-[[nodiscard]] int ComparePreparedEditBlockContainerSteps(
-		const PreparedEditBlockContainerStep &a,
-		const PreparedEditBlockContainerStep &b) {
-	if (const auto result = CompareIntegers(
-			static_cast<int>(a.kind),
-			static_cast<int>(b.kind))) {
-		return result;
-	} else if (const auto result = CompareIntegers(
-			a.blockIndex,
-			b.blockIndex)) {
-		return result;
+	[[nodiscard]] IvSelectionPath view(int index = -1) const {
+		return { _steps.data(), _steps.size(), index };
 	}
-	return CompareIntegers(a.listItemIndex, b.listItemIndex);
+
+private:
+	std::vector<IvSelectionStep> _steps;
+};
+
+[[nodiscard]] IvSelectionRect ToRustRect(
+		const PreparedEditTableCellRange &range) {
+	return {
+		{ range.rowFrom, range.rowTill },
+		{ range.columnFrom, range.columnTill },
+	};
 }
 
-[[nodiscard]] int ComparePreparedEditBlockPaths(
-		const PreparedEditBlockPath &a,
-		const PreparedEditBlockPath &b) {
-	if (const auto result = ComparePreparedEditBlockContainerPaths(
-			a.container,
-			b.container)) {
-		return result;
+[[nodiscard]] PreparedEditTableCellRange FromRustRect(
+		const PreparedEditBlockPath &block,
+		IvSelectionRect rect) {
+	if (rect.rows.from < 0) {
+		return {};
 	}
-	return CompareIntegers(a.index, b.index);
-}
-
-[[nodiscard]] bool ValidPreparedEditBlockPath(
-		const PreparedEditBlockPath &path) {
-	return (path.index >= 0);
+	return {
+		.block = block,
+		.rowFrom = rect.rows.from,
+		.rowTill = rect.rows.till,
+		.columnFrom = rect.columns.from,
+		.columnTill = rect.columns.till,
+	};
 }
 
 [[nodiscard]] PreparedEditBlockSource PreparedEditBlockSourceFromPath(
@@ -102,7 +96,8 @@ using PreparedEditTableRowSource = Markdown::PreparedEditTableRowSource;
 
 [[nodiscard]] StructuralOwner StructuralOwnerFromBlock(
 		const PreparedEditBlockSource &source) {
-	if (!ValidPreparedEditBlockPath(source.path)) {
+	if (!iv_selection_owner(
+			static_cast<int>(StructuralOwnerKind::Block), source.path.index, -1, -1, -1, -1, 0, 0)) {
 		return {};
 	}
 	return {
@@ -113,8 +108,9 @@ using PreparedEditTableRowSource = Markdown::PreparedEditTableRowSource;
 
 [[nodiscard]] StructuralOwner StructuralOwnerFromListItem(
 		const PreparedEditListItemSource &source) {
-	if (!ValidPreparedEditBlockPath(source.block)
-		|| source.listItemIndex < 0) {
+	if (!iv_selection_owner(
+			static_cast<int>(StructuralOwnerKind::ListItem), source.block.index, source.listItemIndex,
+			-1, -1, -1, 0, 0)) {
 		return {};
 	}
 	return {
@@ -126,8 +122,9 @@ using PreparedEditTableRowSource = Markdown::PreparedEditTableRowSource;
 
 [[nodiscard]] StructuralOwner StructuralOwnerFromTableRow(
 		const PreparedEditTableRowSource &source) {
-	if (!ValidPreparedEditBlockPath(source.block)
-		|| source.tableRowIndex < 0) {
+	if (!iv_selection_owner(
+			static_cast<int>(StructuralOwnerKind::TableRow), source.block.index, -1, source.tableRowIndex,
+			-1, -1, 0, 0)) {
 		return {};
 	}
 	return {
@@ -147,12 +144,9 @@ using PreparedEditTableRowSource = Markdown::PreparedEditTableRowSource;
 
 [[nodiscard]] StructuralOwner StructuralOwnerFromTableCell(
 		const PreparedEditTableCellSource &source) {
-	if (!ValidPreparedEditBlockPath(source.block)
-		|| source.tableRowIndex < 0
-		|| source.tableCellIndex < 0
-		|| source.column < 0
-		|| source.colspan <= 0
-		|| source.rowspan <= 0) {
+	if (!iv_selection_owner(
+			static_cast<int>(StructuralOwnerKind::TableCell), source.block.index, -1, source.tableRowIndex,
+			source.tableCellIndex, source.column, source.rowspan, source.colspan)) {
 		return {};
 	}
 	return {
@@ -165,9 +159,6 @@ using PreparedEditTableRowSource = Markdown::PreparedEditTableRowSource;
 
 [[nodiscard]] StructuralOwner StructuralOwnerFromLeaf(
 		const PreparedEditLeafSource &source) {
-	if (!ValidPreparedEditBlockPath(source.block)) {
-		return {};
-	}
 	switch (source.kind) {
 	case PreparedEditLeafKind::ListItemText:
 		return StructuralOwnerFromListItem({
@@ -185,101 +176,14 @@ using PreparedEditTableRowSource = Markdown::PreparedEditTableRowSource;
 	return {};
 }
 
-[[nodiscard]] bool SameTableRangeBlock(
-		const PreparedEditTableCellRange &a,
-		const PreparedEditTableCellRange &b) {
-	return !a.empty()
-		&& !b.empty()
-		&& SamePreparedEditBlockPath(a.block, b.block);
-}
-
-struct LiftedPreparedEditBlocks {
-	PreparedEditBlockContainerPath container;
-	int first = -1;
-	int second = -1;
-};
-
 [[nodiscard]] PreparedEditBlockContainerPath PreparedEditBlockContainerPrefix(
 		const PreparedEditBlockContainerPath &path,
-		int count) {
+		size_t count) {
 	auto result = PreparedEditBlockContainerPath();
-	const auto till = std::clamp(count, 0, int(path.steps.size()));
 	result.steps.insert(
 		result.steps.end(),
 		path.steps.begin(),
-		path.steps.begin() + till);
-	return result;
-}
-
-[[nodiscard]] int CommonPreparedEditBlockContainerSize(
-		const PreparedEditBlockContainerPath &a,
-		const PreparedEditBlockContainerPath &b) {
-	const auto common = std::min(a.steps.size(), b.steps.size());
-	for (auto i = size_t(); i != common; ++i) {
-		if (ComparePreparedEditBlockContainerSteps(
-				a.steps[i],
-				b.steps[i]) != 0) {
-			return int(i);
-		}
-	}
-	return int(common);
-}
-
-[[nodiscard]] int LiftedPreparedEditBlockIndex(
-		const PreparedEditBlockPath &path,
-		int commonContainerSize) {
-	if (commonContainerSize == int(path.container.steps.size())) {
-		return path.index;
-	} else if (commonContainerSize >= 0
-		&& commonContainerSize < int(path.container.steps.size())) {
-		return path.container.steps[commonContainerSize].blockIndex;
-	}
-	return -1;
-}
-
-[[nodiscard]] std::optional<LiftedPreparedEditBlocks>
-LiftPreparedEditBlocksToCommonContainer(
-		const PreparedEditBlockPath &a,
-		const PreparedEditBlockPath &b) {
-	if (!ValidPreparedEditBlockPath(a) || !ValidPreparedEditBlockPath(b)) {
-		return std::nullopt;
-	}
-	const auto common = CommonPreparedEditBlockContainerSize(
-		a.container,
-		b.container);
-	auto result = LiftedPreparedEditBlocks{
-		.container = PreparedEditBlockContainerPrefix(a.container, common),
-		.first = LiftedPreparedEditBlockIndex(a, common),
-		.second = LiftedPreparedEditBlockIndex(b, common),
-	};
-	if (result.first < 0 || result.second < 0) {
-		return std::nullopt;
-	}
-	return result;
-}
-
-[[nodiscard]] auto ListItemSourcesFromBlockPath(
-		const PreparedEditBlockPath &path)
--> std::vector<PreparedEditListItemSource> {
-	auto result = std::vector<PreparedEditListItemSource>();
-	for (auto i = int(path.container.steps.size()); i != 0; --i) {
-		const auto stepIndex = i - 1;
-		const auto &step = path.container.steps[stepIndex];
-		if (step.kind != PreparedEditBlockContainerKind::ListItemChildren
-			|| step.blockIndex < 0
-			|| step.listItemIndex < 0) {
-			continue;
-		}
-		result.push_back({
-			.block = {
-				.container = PreparedEditBlockContainerPrefix(
-					path.container,
-					stepIndex),
-				.index = step.blockIndex,
-			},
-			.listItemIndex = step.listItemIndex,
-		});
-	}
+		path.steps.begin() + count);
 	return result;
 }
 
@@ -292,51 +196,46 @@ LiftPreparedEditBlocksToCommonContainer(
 [[nodiscard]] bool PreparedPathInBlockRange(
 		const PreparedBlockPath &path,
 		const PreparedBlockRange &range) {
-	if (path.container == range.container) {
-		return IndexInRange(path.index, range.from, range.till);
-	}
-	if (!PreparedContainerHasPrefix(path.container, range.container)
-		|| (path.container.steps.size() <= range.container.steps.size())) {
-		return false;
-	}
-	const auto &step = path.container.steps[range.container.steps.size()];
-	return IndexInRange(step.blockIndex, range.from, range.till);
+	return iv_selection_in_range(
+		RustPath(path.container).view(path.index),
+		RustPath(range.container).view(),
+		{ range.from, range.till },
+		false,
+		false);
 }
 
 [[nodiscard]] bool PreparedPathInListItemRange(
 		const PreparedBlockPath &path,
 		const PreparedListItemRange &range) {
-	if (!PreparedContainerHasPrefix(path.container, range.block.container)
-		|| (path.container.steps.size() <= range.block.container.steps.size())) {
-		return false;
-	}
-	const auto &step = path.container.steps[range.block.container.steps.size()];
-	return (step.kind == PreparedBlockContainerKind::ListItemChildren)
-		&& (step.blockIndex == range.block.index)
-		&& IndexInRange(step.listItemIndex, range.from, range.till);
+	return iv_selection_in_range(
+		RustPath(path.container).view(path.index),
+		RustPath(range.block.container).view(range.block.index),
+		{ range.from, range.till },
+		true,
+		false);
 }
 
 [[nodiscard]] bool PreparedContainerNestedInSelection(
 		const PreparedBlockContainerPath &container,
 		const PreparedSelection &selection) {
-	const auto marker = PreparedBlockPath{
-		.container = container,
-		.index = 0,
-	};
 	switch (selection.kind) {
 	case PreparedSelectionKind::Blocks:
-		return (container.steps.size() > selection.blocks.container.steps.size())
-			&& PreparedPathInBlockRange(marker, selection.blocks);
+		return iv_selection_in_range(
+			RustPath(container).view(),
+			RustPath(selection.blocks.container).view(),
+			{ selection.blocks.from, selection.blocks.till },
+			false,
+			true);
 	case PreparedSelectionKind::ListItems:
-		return (container.steps.size()
-			> selection.listItems.block.container.steps.size())
-			&& PreparedPathInListItemRange(marker, selection.listItems);
-	case PreparedSelectionKind::TableRows:
-	case PreparedSelectionKind::TableCells:
-	case PreparedSelectionKind::None:
-		return false;
+		return iv_selection_in_range(
+			RustPath(container).view(),
+			RustPath(selection.listItems.block.container).view(
+				selection.listItems.block.index),
+			{ selection.listItems.from, selection.listItems.till },
+			true,
+			true);
+	default: return false;
 	}
-	return false;
 }
 
 [[nodiscard]] bool PreparedBlockPathInSelection(
@@ -356,13 +255,8 @@ LiftPreparedEditBlocksToCommonContainer(
 }
 
 [[nodiscard]] NormalizedIntegerRange NormalizeIntegerRange(int a, int b) {
-	if (a < 0 || b < 0) {
-		return {};
-	}
-	return {
-		.from = std::min(a, b),
-		.till = std::max(a, b) + 1,
-	};
+	const auto range = iv_selection_normalize(a, b);
+	return { range.from, range.till };
 }
 
 [[nodiscard]] PreparedEditSelection BlockSelectionFromIndexes(
@@ -386,21 +280,15 @@ LiftPreparedEditBlocksToCommonContainer(
 [[nodiscard]] int ComparePreparedEditBlockContainerPaths(
 		const PreparedEditBlockContainerPath &a,
 		const PreparedEditBlockContainerPath &b) {
-	const auto common = std::min(a.steps.size(), b.steps.size());
-	for (auto i = size_t(); i != common; ++i) {
-		if (const auto result = ComparePreparedEditBlockContainerSteps(
-				a.steps[i],
-				b.steps[i])) {
-			return result;
-		}
-	}
-	return CompareIntegers(int(a.steps.size()), int(b.steps.size()));
+	return iv_selection_compare(RustPath(a).view(), RustPath(b).view());
 }
 
 [[nodiscard]] bool SamePreparedEditBlockPath(
 		const PreparedEditBlockPath &a,
 		const PreparedEditBlockPath &b) {
-	return (ComparePreparedEditBlockPaths(a, b) == 0);
+	return iv_selection_compare(
+		RustPath(a.container).view(a.index),
+		RustPath(b.container).view(b.index)) == 0;
 }
 
 [[nodiscard]] StructuralOwner StructuralOwnerFromHit(
@@ -447,45 +335,29 @@ LiftPreparedEditBlocksToCommonContainer(
 
 [[nodiscard]] PreparedEditTableCellRange TableRangeFromCell(
 		const PreparedEditTableCellSource &source) {
-	if (source.tableRowIndex < 0
-		|| source.column < 0
-		|| source.rowspan <= 0
-		|| source.colspan <= 0) {
-		return {};
-	}
-	return {
-		.block = source.block,
-		.rowFrom = source.tableRowIndex,
-		.rowTill = source.tableRowIndex + source.rowspan,
-		.columnFrom = source.column,
-		.columnTill = source.column + source.colspan,
-	};
+	return FromRustRect(source.block, iv_selection_cell_rect(
+		source.tableRowIndex, source.column, source.rowspan, source.colspan));
 }
 
 [[nodiscard]] bool TableRangeContainsCell(
 		const PreparedEditTableCellRange &range,
 		const PreparedEditTableCellSource &source) {
-	const auto cell = TableRangeFromCell(source);
-	return SameTableRangeBlock(range, cell)
-		&& (range.rowFrom <= cell.rowFrom)
-		&& (range.rowTill >= cell.rowTill)
-		&& (range.columnFrom <= cell.columnFrom)
-		&& (range.columnTill >= cell.columnTill);
+	return iv_selection_rect_contains(
+		RustPath(range.block.container).view(range.block.index),
+		ToRustRect(range),
+		RustPath(source.block.container).view(source.block.index),
+		iv_selection_cell_rect(
+			source.tableRowIndex, source.column, source.rowspan, source.colspan));
 }
 
 [[nodiscard]] PreparedEditTableCellRange TableRangesUnion(
 		const PreparedEditTableCellRange &a,
 		const PreparedEditTableCellRange &b) {
-	if (!SameTableRangeBlock(a, b)) {
-		return {};
-	}
-	return {
-		.block = a.block,
-		.rowFrom = std::min(a.rowFrom, b.rowFrom),
-		.rowTill = std::max(a.rowTill, b.rowTill),
-		.columnFrom = std::min(a.columnFrom, b.columnFrom),
-		.columnTill = std::max(a.columnTill, b.columnTill),
-	};
+	return FromRustRect(a.block, iv_selection_rect_union(
+		RustPath(a.block.container).view(a.block.index),
+		ToRustRect(a),
+		RustPath(b.block.container).view(b.block.index),
+		ToRustRect(b)));
 }
 
 [[nodiscard]] std::optional<PreparedEditTableRowSource> TableRowFromOwner(
@@ -501,8 +373,9 @@ LiftPreparedEditBlocksToCommonContainer(
 [[nodiscard]] std::optional<PreparedEditListItemSource> ListItemSourceFromLeaf(
 		const PreparedEditLeafSource &source) {
 	if (source.kind != PreparedEditLeafKind::ListItemText
-		|| !ValidPreparedEditBlockPath(source.block)
-		|| source.listItemIndex < 0) {
+		|| !iv_selection_owner(
+			static_cast<int>(StructuralOwnerKind::ListItem), source.block.index, source.listItemIndex,
+			-1, -1, -1, 0, 0)) {
 		return std::nullopt;
 	}
 	return PreparedEditListItemSource{
@@ -513,14 +386,11 @@ LiftPreparedEditBlocksToCommonContainer(
 
 [[nodiscard]] PreparedListItemRange ListRangeFromItem(
 		const PreparedEditListItemSource &source) {
-	if (!ValidPreparedEditBlockPath(source.block) || source.listItemIndex < 0) {
-		return {};
-	}
-	return {
-		.block = source.block,
-		.from = source.listItemIndex,
-		.till = source.listItemIndex + 1,
-	};
+	const auto range = NormalizeIntegerRange(
+		source.listItemIndex, source.listItemIndex);
+	return (source.block.index < 0 || range.empty())
+		? PreparedListItemRange()
+		: PreparedListItemRange{ source.block, range.from, range.till };
 }
 
 [[nodiscard]] bool IsBlockOwner(const StructuralOwner &owner) {
@@ -547,33 +417,28 @@ LiftPreparedEditBlocksToCommonContainer(
 [[nodiscard]] PreparedEditSelection LiftedBlockSelection(
 		const PreparedEditBlockPath &anchor,
 		const PreparedEditBlockPath &focus) {
-	const auto lifted = LiftPreparedEditBlocksToCommonContainer(anchor, focus);
-	if (!lifted) {
+	const auto lifted = iv_selection_lift(
+		RustPath(anchor.container).view(anchor.index),
+		RustPath(focus.container).view(focus.index));
+	if (lifted.range.from < 0) {
 		return {};
 	}
-	return BlockSelectionFromIndexes(
-		lifted->container,
-		lifted->first,
-		lifted->second);
+	return {
+		.kind = PreparedEditSelectionKind::Blocks,
+		.blocks = {
+			.container = PreparedEditBlockContainerPrefix(
+				anchor.container, lifted.depth),
+			.from = lifted.range.from,
+			.till = lifted.range.till,
+		},
+	};
 }
 
 [[nodiscard]] auto ListItemSourcesFromOwner(
 		const StructuralOwner &owner,
 		const std::optional<PreparedEditBlockPath> &block)
 -> std::vector<PreparedEditListItemSource> {
-	auto result = std::vector<PreparedEditListItemSource>();
-	if (const auto listItem = ListItemFromOwner(owner)) {
-		result.push_back(*listItem);
-	}
-	if (!block) {
-		return result;
-	}
-	for (const auto &source : ListItemSourcesFromBlockPath(*block)) {
-		if (std::find(result.begin(), result.end(), source) == result.end()) {
-			result.push_back(source);
-		}
-	}
-	return result;
+	return ListContextSources(owner.listItem, block);
 }
 
 [[nodiscard]] auto ListContextSources(
@@ -587,10 +452,32 @@ LiftPreparedEditBlocksToCommonContainer(
 	if (!block) {
 		return result;
 	}
-	for (const auto &candidate : ListItemSourcesFromBlockPath(*block)) {
-		if (std::find(result.begin(), result.end(), candidate) == result.end()) {
-			result.push_back(candidate);
+	const auto path = RustPath(block->container);
+	const auto explicitPath = source
+		? RustPath(source->block.container)
+		: RustPath();
+	const auto explicitSource = source
+		? IvSelectionListSource{
+			explicitPath.view(source->block.index),
+			source->listItemIndex,
 		}
+		: IvSelectionListSource();
+	auto depths = std::vector<size_t>(block->container.steps.size());
+	depths.resize(iv_selection_list_context(
+		path.view(block->index),
+		source ? &explicitSource : nullptr,
+		depths.data()));
+	result.reserve(result.size() + depths.size());
+	for (const auto depth : depths) {
+		const auto &step = block->container.steps[depth];
+		result.push_back({
+			.block = {
+				.container = PreparedEditBlockContainerPrefix(
+					block->container, depth),
+				.index = step.blockIndex,
+			},
+			.listItemIndex = step.listItemIndex,
+		});
 	}
 	return result;
 }
@@ -598,38 +485,42 @@ LiftPreparedEditBlocksToCommonContainer(
 [[nodiscard]] PreparedEditSelection ListItemSelectionFromSources(
 		const std::vector<PreparedEditListItemSource> &anchorSources,
 		const std::vector<PreparedEditListItemSource> &focusSources) {
-	for (const auto &anchorListItem : anchorSources) {
-		for (const auto &focusListItem : focusSources) {
-			if (!SamePreparedEditBlockPath(
-					anchorListItem.block,
-					focusListItem.block)) {
-				continue;
-			}
-			const auto range = NormalizeIntegerRange(
-				anchorListItem.listItemIndex,
-				focusListItem.listItemIndex);
-			if (!range.empty()) {
-				return {
-					.kind = PreparedEditSelectionKind::ListItems,
-					.listItems = {
-						.block = anchorListItem.block,
-						.from = range.from,
-						.till = range.till,
-					},
-				};
-			}
+	auto paths = std::vector<RustPath>();
+	paths.reserve(anchorSources.size() + focusSources.size());
+	const auto pack = [&](const auto &sources) {
+		auto packed = std::vector<IvSelectionListSource>();
+		packed.reserve(sources.size());
+		for (const auto &source : sources) {
+			const auto &path = paths.emplace_back(source.block.container);
+			packed.push_back({
+				path.view(source.block.index),
+				source.listItemIndex,
+			});
 		}
+		return packed;
+	};
+	const auto anchor = pack(anchorSources);
+	const auto focus = pack(focusSources);
+	const auto match = iv_selection_list_match(
+		anchor.data(), anchor.size(), focus.data(), focus.size());
+	if (match.range.from < 0) {
+		return {};
 	}
-	return {};
+	return {
+		.kind = PreparedEditSelectionKind::ListItems,
+		.listItems = {
+			.block = anchorSources[match.anchor].block,
+			.from = match.range.from,
+			.till = match.range.till,
+		},
+	};
 }
 
 [[nodiscard]] PreparedEditHit PreparedEditHitFromBlockSelection(
 		const PreparedBlockRange &range,
 		bool forward) {
-	if (range.empty()) {
-		return {};
-	}
-	const auto index = forward ? (range.till - 1) : range.from;
+	const auto index = iv_selection_edge(
+		{ range.from, range.till }, forward).from;
 	if (index < 0) {
 		return {};
 	}
@@ -647,10 +538,8 @@ LiftPreparedEditBlocksToCommonContainer(
 [[nodiscard]] PreparedEditHit PreparedEditHitFromListItemSelection(
 		const PreparedListItemRange &range,
 		bool forward) {
-	if (range.empty()) {
-		return {};
-	}
-	const auto index = forward ? (range.till - 1) : range.from;
+	const auto index = iv_selection_edge(
+		{ range.from, range.till }, forward).from;
 	if (index < 0) {
 		return {};
 	}
@@ -711,81 +600,40 @@ LiftPreparedEditBlocksToCommonContainer(
 [[nodiscard]] PreparedEditSelection EdgeSelection(
 		const PreparedEditSelection &selection,
 		bool forward) {
+	auto result = PreparedEditSelection();
+	result.kind = selection.kind;
+	const auto edge = [forward](const auto &range, auto &out) {
+		const auto bounds = iv_selection_edge({ range.from, range.till }, forward);
+		if (bounds.from >= 0) {
+			out = range;
+			out.from = bounds.from;
+			out.till = bounds.till;
+		}
+	};
 	switch (selection.kind) {
 	case PreparedEditSelectionKind::Blocks:
-		if (selection.blocks.empty()) {
-			return {};
-		}
-		return {
-			.kind = PreparedEditSelectionKind::Blocks,
-			.blocks = {
-				.container = selection.blocks.container,
-				.from = forward
-					? (selection.blocks.till - 1)
-					: selection.blocks.from,
-				.till = forward
-					? selection.blocks.till
-					: (selection.blocks.from + 1),
-			},
-		};
+		edge(selection.blocks, result.blocks);
+		break;
 	case PreparedEditSelectionKind::ListItems:
-		if (selection.listItems.empty()) {
-			return {};
-		}
-		return {
-			.kind = PreparedEditSelectionKind::ListItems,
-			.listItems = {
-				.block = selection.listItems.block,
-				.from = forward
-					? (selection.listItems.till - 1)
-					: selection.listItems.from,
-				.till = forward
-					? selection.listItems.till
-					: (selection.listItems.from + 1),
-			},
-		};
+		edge(selection.listItems, result.listItems);
+		break;
 	case PreparedEditSelectionKind::TableRows:
-		if (selection.tableRows.empty()) {
-			return {};
-		}
-		return {
-			.kind = PreparedEditSelectionKind::TableRows,
-			.tableRows = {
-				.block = selection.tableRows.block,
-				.from = forward
-					? (selection.tableRows.till - 1)
-					: selection.tableRows.from,
-				.till = forward
-					? selection.tableRows.till
-					: (selection.tableRows.from + 1),
-			},
-		};
-	case PreparedEditSelectionKind::TableCells:
-		if (selection.tableCells.empty()) {
-			return {};
-		}
-		return {
-			.kind = PreparedEditSelectionKind::TableCells,
-			.tableCells = {
-				.block = selection.tableCells.block,
-				.rowFrom = forward
-					? (selection.tableCells.rowTill - 1)
-					: selection.tableCells.rowFrom,
-				.rowTill = forward
-					? selection.tableCells.rowTill
-					: (selection.tableCells.rowFrom + 1),
-				.columnFrom = forward
-					? (selection.tableCells.columnTill - 1)
-					: selection.tableCells.columnFrom,
-				.columnTill = forward
-					? selection.tableCells.columnTill
-					: (selection.tableCells.columnFrom + 1),
-			},
-		};
+		edge(selection.tableRows, result.tableRows);
+		break;
+	case PreparedEditSelectionKind::TableCells: {
+		const auto rect = ToRustRect(selection.tableCells);
+		result.tableCells = FromRustRect(selection.tableCells.block, {
+			iv_selection_edge(rect.rows, forward),
+			iv_selection_edge(rect.columns, forward),
+		});
+	} break;
 	case PreparedEditSelectionKind::None:
 		break;
 	}
-	return {};
+	if (result.empty()) {
+		return {};
+	}
+	return result;
 }
 
 [[nodiscard]] bool IsMultiListItemSelection(

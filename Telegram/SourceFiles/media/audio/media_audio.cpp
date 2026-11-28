@@ -19,13 +19,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "media/audio/media_child_ffmpeg_loader.h"
 #include "media/streaming/media_streaming_utility.h"
 #include "media/media_common.h"
+#include "media/media_voice_codec_ffi.h"
 #include "ui/chat/attach/attach_prepare.h"
 #include "webrtc/webrtc_environment.h"
 
 #include <al.h>
 #include <alc.h>
-
-#include <numeric>
 
 Q_DECLARE_METATYPE(AudioMsgId);
 Q_DECLARE_METATYPE(VoiceWaveform);
@@ -34,7 +33,6 @@ namespace {
 
 constexpr auto kSuppressRatioAll = 0.2;
 constexpr auto kSuppressRatioSong = 0.05;
-constexpr auto kWaveformCounterBufferSize = 256 * 1024;
 
 QMutex AudioMutex;
 auto AudioDevice = (ALCdevice*)nullptr;
@@ -1560,31 +1558,32 @@ public:
 			return false;
 		}
 
-		QByteArray buffer;
-		buffer.reserve(kWaveformCounterBufferSize);
 		const auto samplesCount = samplesFrequency() * duration() / 1000;
-		int64 countbytes = sampleSize() * samplesCount;
-		int64 processed = 0;
-		int64 sumbytes = 0;
 		if (samplesCount < Media::Player::kWaveformSamplesCount) {
 			return false;
 		}
 
-		QVector<uint16> peaks;
-		peaks.reserve(Media::Player::kWaveformSamplesCount);
+		using namespace Audio::VoiceCodecFfi;
+		const auto countBytes = sampleSize() * samplesCount;
+		if (countBytes <= 0) {
+			return false;
+		}
+		const auto state = std::unique_ptr<
+			DurationWaveform,
+			decltype(&tg_voice_counter_free)>(
+				tg_voice_counter_new(
+					countBytes,
+					Media::Player::kWaveformSamplesCount),
+				&tg_voice_counter_free);
 
-		auto fmt = format();
-		auto peak = uint16(0);
-		auto callback = [&](uint16 sample) {
-			accumulate_max(peak, sample);
-			sumbytes += Media::Player::kWaveformSamplesCount;
-			if (sumbytes >= countbytes) {
-				sumbytes -= countbytes;
-				peaks.push_back(peak);
-				peak = 0;
-			}
-		};
-		while (processed < countbytes) {
+		const auto fmt = format();
+		const auto sampleBytes = (fmt == AL_FORMAT_MONO8
+			|| fmt == AL_FORMAT_STEREO8)
+			? 1
+			: (fmt == AL_FORMAT_MONO16 || fmt == AL_FORMAT_STEREO16)
+			? 2
+			: 0;
+		while (true) {
 			const auto result = readMore();
 			Assert(result != ReadError::Wait); // Not a child loader.
 			if (result == ReadError::Retry) {
@@ -1594,32 +1593,24 @@ public:
 				break;
 			}
 			Assert(v::is<bytes::const_span>(result));
-			const auto sampleBytes = v::get<bytes::const_span>(result);
-			Assert(!sampleBytes.empty());
-			if (fmt == AL_FORMAT_MONO8 || fmt == AL_FORMAT_STEREO8) {
-				Media::Audio::IterateSamples<uchar>(sampleBytes, callback);
-			} else if (fmt == AL_FORMAT_MONO16 || fmt == AL_FORMAT_STEREO16) {
-				Media::Audio::IterateSamples<int16>(sampleBytes, callback);
+			const auto pcm = v::get<bytes::const_span>(result);
+			Assert(!pcm.empty());
+			if (!tg_voice_counter_push(
+					state.get(),
+					reinterpret_cast<const std::uint8_t*>(pcm.data()),
+					pcm.size(),
+					sampleBytes)) {
+				break;
 			}
-			processed += sampleBytes.size();
-		}
-		if (sumbytes > 0 && peaks.size() < Media::Player::kWaveformSamplesCount) {
-			peaks.push_back(peak);
 		}
 
-		if (peaks.isEmpty()) {
+		const auto count = tg_voice_counter_finish(state.get());
+		if (!count) {
 			return false;
 		}
 
-		auto sum = std::accumulate(peaks.cbegin(), peaks.cend(), 0LL);
-		peak = std::max(int32(sum * 1.8 / peaks.size()), 2500);
-
-		result.resize(peaks.size());
-		for (int32 i = 0, l = peaks.size(); i != l; ++i) {
-			result[i] = char(std::min(
-				31U,
-				uint32(std::min(peaks.at(i), peak)) * 31 / peak));
-		}
+		result.resize(count);
+		tg_voice_counter_write(state.get(), result.data());
 
 		return true;
 	}

@@ -27,6 +27,7 @@ pub struct Grid {
     pub column_count: i32,
 }
 #[derive(Clone, Copy, Debug)]
+#[repr(C)]
 pub struct Limits {
     pub max_rows: i32,
     pub max_columns: i32,
@@ -114,7 +115,7 @@ fn build_grid_unlimited(rows: &[impl AsRef<[CellSpan]>]) -> Grid {
 pub fn build_table_grid_with_limits(rows: &[Vec<CellSpan>], limits: Limits) -> Grid {
     build_grid(rows, limits)
 }
-fn build_grid(rows: &[impl AsRef<[CellSpan]>], limits: Limits) -> Grid {
+pub fn build_grid(rows: &[impl AsRef<[CellSpan]>], limits: Limits) -> Grid {
     let count = rows.len().min(limits.max_rows.max(0) as usize);
     let mut grid = Grid {
         row_count: count as i32,

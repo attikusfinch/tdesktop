@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "ui/text/format_song_name.h"
 
+#include "ui/text/format_values_rust.h"
+
 namespace Ui::Text {
 
 namespace {
@@ -15,25 +17,22 @@ FormatSongName::ComposedName ComputeComposedName(
 		const QString &filename,
 		const QString &songTitle,
 		const QString &songPerformer) {
-	const auto unknown = u"Unknown Track"_q;
-	if (songTitle.isEmpty() && songPerformer.isEmpty()) {
+	using namespace FormatValuesRust;
+	const auto title = tdesktop_format_song_title(
+		!filename.isEmpty(),
+		!songTitle.isEmpty(),
+		!songPerformer.isEmpty());
+	switch (title) {
+	case SongTitle::Filename: return { filename, QString() };
+	case SongTitle::Metadata:
+		return { songTitle, songPerformer.isEmpty() ? QString() : songPerformer };
+	case SongTitle::Unknown:
 		return {
-			.title = filename.isEmpty() ? unknown : filename,
-			.performer = QString(),
+			u"Unknown Track"_q,
+			songPerformer.isEmpty() ? QString() : songPerformer,
 		};
 	}
-
-	if (songPerformer.isEmpty()) {
-		return {
-			.title = songTitle,
-			.performer = QString(),
-		};
-	}
-
-	return {
-		.title = (songTitle.isEmpty() ? unknown : songTitle),
-		.performer = songPerformer,
-	};
+	return {};
 }
 
 } // namespace
