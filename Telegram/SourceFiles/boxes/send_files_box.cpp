@@ -9,9 +9,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "base/call_delayed.h"
 #include "base/event_filter.h"
+#include "boxes/edit_caption_bridge.h"
 #include "boxes/premium_limits_box.h"
 #include "boxes/premium_preview_box.h"
 #include "boxes/send_credits_box.h"
+#include "boxes/send_files_box_bridge.h"
 #include "boxes/send_files_box_reply_header.h"
 #include "boxes/send_gif_with_caption_box.h"
 #include "chat_helpers/emoji_suggestions_widget.h"
@@ -34,8 +36,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_peer_values.h" // Data::AmPremiumValue.
 #include "data/data_premium_limits.h"
 #include "data/data_user.h"
-#include "editor/video/video_editor_layer.h"
 #include "editor/photo_editor_layer_widget.h"
+#include "editor/scene/scene.h"
+#include "editor/video/video_editor_layer.h"
 #include "history/view/controls/history_view_characters_limit.h"
 #include "history/view/controls/history_view_compose_ai_button.h"
 #include "history/view/history_view_schedule_box.h"
@@ -93,6 +96,7 @@ constexpr auto kStashFilesLimit = 100;
 constexpr auto kStashFilesMemoryLimit = int64(256) * 1024 * 1024;
 
 using Ui::SendFilesWay;
+using namespace SendFilesBoxBridge;
 
 [[nodiscard]] inline bool CanAddUrls(const QList<QUrl> &urls) {
 	return !urls.isEmpty() && ranges::all_of(urls, &QUrl::isLocalFile);
@@ -374,9 +378,66 @@ void EditPriceBox(
 		const Ui::PreparedFile &file,
 		const Ui::SendFilesWay &way) {
 	return way.sendImagesAsPhotos()
-		? (file.type == Ui::PreparedFile::Type::Photo
-			|| file.type == Ui::PreparedFile::Type::Video)
-		: file.isSticker();
+		? tdesktop_send_files_skip_caption(true, file.type, false)
+		: tdesktop_send_files_skip_caption(false, FileType::None, file.isSticker());
+}
+
+[[nodiscard]] std::vector<Ui::PreparedGroup> DivideForSend(
+		Ui::PreparedList &&list,
+		SendFilesWay way,
+		bool slowmode) {
+	const auto photos = way.sendImagesAsPhotos();
+	const auto group = way.groupFiles() || slowmode;
+	struct Range {
+		int from;
+		int till;
+		AlbumType type;
+	};
+	auto ranges = std::vector<Range>();
+	auto from = 0;
+	auto current = AlbumType::None;
+	const auto finish = [&](int till) {
+		ranges.push_back({
+			from,
+			till,
+			tdesktop_send_files_album(current, till - from),
+		});
+		from = till;
+	};
+	const auto till = int(list.files.size());
+	for (auto i = 0; i != till; ++i) {
+		const auto &file = list.files[i];
+		const auto job = file.animationJob.get();
+		const auto still = job
+			? std::get_if<Media::Encode::StillSource>(&job->source)
+			: nullptr;
+		const auto separate = (job && (!still || still->music.empty()))
+			|| file.sendsVideoAsGif();
+		const auto next = tdesktop_send_files_group_type(
+			separate ? FileType::None : file.type,
+			separate,
+			group,
+			photos);
+		if (tdesktop_send_files_split(
+				current, next, i - from, Ui::MaxAlbumItems())) {
+			finish(i);
+		}
+		current = next;
+	}
+	if (till != 0) {
+		finish(till);
+	}
+	auto result = std::vector<Ui::PreparedGroup>();
+	result.reserve(ranges.size());
+	for (const auto &range : ranges) {
+		auto grouped = Ui::PreparedList();
+		grouped.files.reserve(range.till - range.from);
+		for (auto i = range.from; i != range.till; ++i) {
+			grouped.files.push_back(std::move(list.files[i]));
+		}
+		result.push_back({ .list = std::move(grouped), .type = range.type });
+	}
+	return result;
 }
 
 } // namespace
@@ -1319,7 +1380,7 @@ bool SendFilesBox::canMoveCaptionInCurrentSendWay() const {
 		return false;
 	}
 	const auto count = int(_list.files.size());
-	if (count < 1 || count > Ui::MaxAlbumItems()) {
+	if (!tdesktop_send_files_caption_count(count, Ui::MaxAlbumItems())) {
 		return false;
 	}
 	const auto isPhotoOrVideo = [](const Ui::PreparedFile &file) {
@@ -1527,19 +1588,28 @@ void SendFilesBox::initSendWay() {
 			&& (_list.files.size() > 1)) {
 			result.setGroupFiles(true);
 		}
-		if (_list.overrideSendImagesAsPhotos == false) {
-			if (!(_limits & SendFilesAllow::OnlyOne)
-				|| !_list.hasSticker()) {
+		const auto overridePhotos = (_list.overrideSendImagesAsPhotos == false)
+			? 0
+			: (_list.overrideSendImagesAsPhotos == true) ? 1 : -1;
+		const auto initial = tdesktop_send_files_initial_way(
+			overridePhotos,
+			(overridePhotos == 0) && (_limits & SendFilesAllow::OnlyOne));
+		switch (initial) {
+		case InitialWay::Keep: return result;
+		case InitialWay::Documents:
+			if (!_list.hasSticker()) {
 				result.setSendImagesAsPhotos(false);
 			}
 			return result;
-		} else if (_list.overrideSendImagesAsPhotos == true) {
+		case InitialWay::CheckPhotos: {
 			result.setSendImagesAsPhotos(true);
 			const auto silent = true;
 			if (!checkWithWay(result, silent)) {
 				result.setSendImagesAsPhotos(false);
 			}
 			return result;
+		}
+		case InitialWay::CheckCurrent: break;
 		}
 		const auto silent = true;
 		if (!checkWithWay(result, silent)) {
@@ -1588,8 +1658,6 @@ void SendFilesBox::preparePreview() {
 void SendFilesBox::generatePreviewFrom(int fromBlock) {
 	Expects(fromBlock <= _blocks.size());
 
-	using Type = Ui::PreparedFile::Type;
-
 	_blocks.erase(_blocks.begin() + fromBlock, _blocks.end());
 
 	const auto fromItem = _blocks.empty() ? 0 : _blocks.back().tillIndex();
@@ -1600,22 +1668,20 @@ void SendFilesBox::generatePreviewFrom(int fromBlock) {
 		const auto type = _list.files[i].type;
 		// A video turned into a GIF leaves the album when it is sent.
 		const auto separate = _list.files[i].sendsVideoAsGif();
+		const auto inAlbum = tdesktop_send_files_preview_album(type, separate);
 		if (albumStart >= 0) {
 			const auto albumCount = (i - albumStart);
-			if ((type == Type::File)
-				|| (type == Type::None)
-				|| (type == Type::Music)
-				|| separate
-				|| (albumCount == Ui::MaxAlbumItems())) {
+			if (tdesktop_send_files_split(
+					AlbumType::PhotoVideo,
+					inAlbum ? AlbumType::PhotoVideo : AlbumType::None,
+					albumCount,
+					Ui::MaxAlbumItems())) {
 				pushBlock(std::exchange(albumStart, -1), i);
 			} else {
 				continue;
 			}
 		}
-		if (type != Type::File
-			&& type != Type::Music
-			&& type != Type::None
-			&& !separate) {
+		if (inAlbum) {
 			if (albumStart < 0) {
 				albumStart = i;
 			}
@@ -2848,7 +2914,8 @@ void SendFilesBox::saveSendWaySettings(bool rememberAll) {
 bool SendFilesBox::validateLength(const QString &text) const {
 	const auto session = &_show->session();
 	const auto limit = Data::PremiumLimits(session).captionLengthCurrent();
-	const auto remove = int(text.size()) - limit;
+	const auto remove = EditCaptionBridge::tdesktop_edit_caption_excess(
+		int(text.size()), limit);
 	if (remove <= 0) {
 		return true;
 	}
@@ -2860,14 +2927,32 @@ bool SendFilesBox::validateLength(const QString &text) const {
 void SendFilesBox::send(
 		Api::SendOptions options,
 		bool ctrlShiftEnter) {
-	if (options.scheduled
-		&& ranges::any_of(_list.files, &Ui::PreparedFile::ttlSeconds)) {
+	struct Confirmation {
+		const SendFilesBox *box;
+		const Api::SendOptions &options;
+	};
+	const auto context = Confirmation{ this, options };
+	const auto action = tdesktop_send_files_confirm(
+		&context,
+		+[](const void *context, ConfirmFact fact) {
+			const auto &confirmation = *static_cast<const Confirmation*>(context);
+			const auto box = confirmation.box;
+			switch (fact) {
+			case ConfirmFact::Scheduled: return bool(confirmation.options.scheduled);
+			case ConfirmFact::HasTtl:
+				return ranges::any_of(box->_list.files, &Ui::PreparedFile::ttlSeconds);
+			case ConfirmFact::ScheduledOnly:
+				return (box->_sendType == Api::SendType::Scheduled)
+					|| (box->_sendType == Api::SendType::ScheduledToUser);
+			case ConfirmFact::Preparing: return bool(box->_preparing);
+			}
+			Unexpected("SendFilesBox confirmation fact.");
+		});
+	switch (action) {
+	case ConfirmAction::RejectScheduledTtl:
 		showToast(tr::lng_ttl_no_schedule(tr::now));
 		return;
-	}
-	if ((_sendType == Api::SendType::Scheduled
-		|| _sendType == Api::SendType::ScheduledToUser)
-		&& !options.scheduled) {
+	case ConfirmAction::PickSchedule: {
 		auto child = _sendMenuDetails();
 		child.spoiler = SendMenu::SpoilerState::None;
 		child.caption = SendMenu::CaptionState::None;
@@ -2877,11 +2962,12 @@ void SendFilesBox::send(
 			{ .type = SendMenu::ActionType::Schedule },
 			child);
 	}
-	if (_preparing) {
+	case ConfirmAction::Defer:
 		_whenReadySend = [=] {
 			send(options, ctrlShiftEnter);
 		};
 		return;
+	case ConfirmAction::Send: break;
 	}
 
 	const auto way = _sendWay.current();
@@ -2943,7 +3029,7 @@ void SendFilesBox::send(
 		if (ranges::any_of(_list.files, &Ui::PreparedFile::ttlSeconds)) {
 			groupsWay.setGroupFiles(false);
 		}
-		auto groups = DivideByGroups(
+		auto groups = DivideForSend(
 			std::move(_list),
 			groupsWay,
 			(_limits & SendFilesAllow::OnlyOne));
@@ -2956,10 +3042,12 @@ void SendFilesBox::send(
 			auto &group = bundle->groups.back();
 			auto &files = group.list.files;
 			if (!files.empty()) {
-				auto &captioned = (group.type == Ui::AlbumType::PhotoVideo)
+				auto &captioned = tdesktop_send_files_caption_first(group.type)
 					? files.front()
 					: files.back();
-				if (!captioned.isSticker() || way.sendImagesAsPhotos()) {
+				const auto sticker = captioned.isSticker();
+				if (tdesktop_send_files_caption_target(
+						sticker, sticker && way.sendImagesAsPhotos())) {
 					captioned.caption = std::move(caption);
 				}
 			}

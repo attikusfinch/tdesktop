@@ -448,6 +448,7 @@ PRIVATE
     boxes/send_gif_with_caption_box.h
     boxes/send_files_box.cpp
     boxes/send_files_box.h
+    boxes/send_files_box_bridge.h
     boxes/send_files_box_reply_header.cpp
     boxes/send_files_box_reply_header.h
     boxes/send_story_box.cpp
@@ -557,6 +558,7 @@ PRIVATE
     calls/group/calls_group_viewport_tile.h
     calls/group/calls_volume_item.cpp
     calls/group/calls_volume_item.h
+    calls/group/volume_item_bridge.h
     calls/calls_box_controller.cpp
     calls/calls_box_controller.h
     calls/calls_call.cpp

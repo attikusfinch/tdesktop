@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "calls/group/calls_volume_item.h"
 
 #include "calls/group/calls_group_common.h"
+#include "calls/group/volume_item_bridge.h"
 #include "ui/effects/animation_value.h"
 #include "ui/effects/cross_line.h"
 #include "ui/paint/arcs.h"
@@ -20,23 +21,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace Calls {
 namespace {
 
-constexpr auto kMaxVolumePercent = 200;
+using namespace VolumeItemBridge;
 
-const auto kSpeakerThreshold = std::vector<float>{
-	10.0f / kMaxVolumePercent,
-	50.0f / kMaxVolumePercent,
-	150.0f / kMaxVolumePercent };
-
-constexpr auto kVolumeStickedValues
-	= std::array<std::pair<float64, float64>, 7>{{
-		{ 25. / kMaxVolumePercent, 2. / kMaxVolumePercent },
-		{ 50. / kMaxVolumePercent, 2. / kMaxVolumePercent },
-		{ 75. / kMaxVolumePercent, 2. / kMaxVolumePercent },
-		{ 100. / kMaxVolumePercent, 10. / kMaxVolumePercent },
-		{ 125. / kMaxVolumePercent, 2. / kMaxVolumePercent },
-		{ 150. / kMaxVolumePercent, 2. / kMaxVolumePercent },
-		{ 175. / kMaxVolumePercent, 2. / kMaxVolumePercent },
-	}};
+std::vector<float> SpeakerThresholds() {
+	const auto thresholds = tdesktop_call_volume_thresholds();
+	return { thresholds.quiet, thresholds.medium, thresholds.loud };
+}
 
 } // namespace
 
@@ -61,8 +51,8 @@ MenuVolumeItem::MenuVolumeItem(
 , _crossLineMute(std::make_unique<Ui::CrossLineAnimation>(_stCross, true))
 , _arcs(std::make_unique<Ui::Paint::ArcsAnimation>(
 	st::groupCallSpeakerArcsAnimation,
-	kSpeakerThreshold,
-	_localMuted ? 0. : (startVolume / float(maxVolume)),
+	SpeakerThresholds(),
+	_localMuted ? 0. : tdesktop_call_volume_initial_arc(startVolume, maxVolume),
 	Ui::Paint::ArcsAnimation::Direction::Right)) {
 
 	fitToMenuWidth();
@@ -95,7 +85,7 @@ MenuVolumeItem::MenuVolumeItem(
 
 		const auto volume = _localMuted
 			? 0
-			: base::SafeRound(_slider->value() * kMaxVolumePercent);
+			: base::SafeRound(tdesktop_call_volume_percent(_slider->value()));
 		const auto muteProgress
 			= _crossLineAnimation.value((!volume) ? 1. : 0.);
 
@@ -120,7 +110,8 @@ MenuVolumeItem::MenuVolumeItem(
 	}, lifetime());
 
 	_slider->setChangeProgressCallback([=](float64 value) {
-		const auto newMuted = (value == 0);
+		const auto progress = tdesktop_call_volume_progress(value);
+		const auto newMuted = progress.muted;
 		if (_localMuted != newMuted) {
 			_localMuted = newMuted;
 			_toggleMuteLocallyRequests.fire_copy(newMuted);
@@ -131,8 +122,9 @@ MenuVolumeItem::MenuVolumeItem(
 				_localMuted ? 1. : 0.,
 				st::callPanelDuration);
 		}
-		if (value > 0) {
-			_changeVolumeLocallyRequests.fire(value * _maxVolume);
+		if (progress.changeVolume) {
+			_changeVolumeLocallyRequests.fire(
+				tdesktop_call_volume_scaled(value, _maxVolume));
 		}
 		_arcs->setValue(value);
 		updateSliderColor(value);
@@ -143,23 +135,30 @@ MenuVolumeItem::MenuVolumeItem(
 	};
 
 	_slider->setChangeFinishedCallback([=](float64 value) {
-		const auto newVolume = base::SafeRound(value * _maxVolume);
-		const auto muted = (value == 0);
+		const auto newVolume = base::SafeRound(
+			tdesktop_call_volume_scaled(value, _maxVolume));
+		const auto muted = tdesktop_call_volume_progress(value).muted;
 
-		if (!_cloudMuted && muted) {
+		// Publishing a request can synchronously update _cloudMuted.
+
+		if (tdesktop_call_volume_finish(_cloudMuted, muted)
+				== Finish::Mute) {
 			returnVolume();
 			_localMuted = true;
 			_toggleMuteRequests.fire(true);
 		}
-		if (_cloudMuted && muted) {
+		if (tdesktop_call_volume_finish(_cloudMuted, muted)
+				== Finish::Restore) {
 			returnVolume();
 		}
-		if (_cloudMuted && !muted) {
+		if (tdesktop_call_volume_finish(_cloudMuted, muted)
+				== Finish::Unmute) {
 			_waitingForUpdateVolume = true;
 			_localMuted = false;
 			_toggleMuteRequests.fire(false);
 		}
-		if (!_cloudMuted && !muted) {
+		if (tdesktop_call_volume_finish(_cloudMuted, muted)
+				== Finish::ChangeVolume) {
 			_changeVolumeRequests.fire_copy(newVolume);
 		}
 		updateSliderColor(value);
@@ -173,14 +172,19 @@ MenuVolumeItem::MenuVolumeItem(
 
 		_cloudMuted = _localMuted = newMuted;
 
-		if (!newVolume) {
+		const auto action = tdesktop_call_volume_participant(
+			newVolume,
+			&_waitingForUpdateVolume);
+		if (action == ParticipantUpdate::MuteOnly) {
 			return;
 		}
-		if (_waitingForUpdateVolume) {
-			const auto localVolume
-				= base::SafeRound(_slider->value() * _maxVolume);
-			if ((localVolume != newVolume)
-				&& (_cloudVolume == newVolume)) {
+		if (action == ParticipantUpdate::Reconcile) {
+			const auto localVolume = base::SafeRound(
+				tdesktop_call_volume_scaled(_slider->value(), _maxVolume));
+			if (tdesktop_call_volume_reconcile(
+					localVolume,
+					newVolume,
+					&_cloudVolume)) {
 				_changeVolumeRequests.fire(int(localVolume));
 			}
 		} else {
@@ -190,13 +194,7 @@ MenuVolumeItem::MenuVolumeItem(
 	}, lifetime());
 
 	_slider->setAdjustCallback([=](float64 value) {
-		for (const auto &snap : kVolumeStickedValues) {
-			if (value > (snap.first - snap.second)
-				&& value < (snap.first + snap.second)) {
-				return snap.first;
-			}
-		}
-		return _canMute ? value : std::max(value, 1. / kMaxVolumePercent);
+		return tdesktop_call_volume_adjust(value, &_canMute);
 	});
 
 	initArcsAnimation();
@@ -242,35 +240,28 @@ QColor MenuVolumeItem::muteColor() const {
 }
 
 void MenuVolumeItem::setCloudVolume(int volume) {
-	if (_cloudVolume == volume) {
+	if (!tdesktop_call_volume_cloud_changed(_cloudVolume, volume)) {
 		return;
 	}
 	_cloudVolume = volume;
 	if (!_slider->isChanging()) {
-		setSliderVolume(_cloudMuted ? 0. : volume);
+		setSliderVolume(tdesktop_call_volume_displayed(volume, _cloudMuted));
 	}
 }
 
 void MenuVolumeItem::setSliderVolume(int volume) {
-	const auto value = float64(volume) / _maxVolume;
+	const auto value = tdesktop_call_volume_ratio(volume, _maxVolume);
 	_slider->setValue(value);
 	updateSliderColor(value);
 }
 
 void MenuVolumeItem::updateSliderColor(float64 value) {
-	value = std::clamp(value, 0., 1.);
-	const auto colors = std::array<QColor, 4>{ {
-		Ui::ColorFromSerialized(0xF66464),
-		Ui::ColorFromSerialized(0xD0B738),
-		Ui::ColorFromSerialized(0x24CD80),
-		Ui::ColorFromSerialized(0x3BBCEC),
-	} };
+	const auto color = tdesktop_call_volume_color(value);
 	_slider->setColorOverrides({
-		.activeFg = (value < 0.25)
-			? anim::color(colors[0], colors[1], value / 0.25)
-			: (value < 0.5)
-			? anim::color(colors[1], colors[2], (value - 0.25) / 0.25)
-			: anim::color(colors[2], colors[3], (value - 0.5) / 0.5),
+		.activeFg = anim::color(
+			Ui::ColorFromSerialized(color.from),
+			Ui::ColorFromSerialized(color.to),
+			color.progress),
 	});
 }
 
