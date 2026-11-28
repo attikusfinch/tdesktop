@@ -490,6 +490,7 @@ PRIVATE
     boxes/sticker_creator_box.h
     boxes/sticker_set_box.cpp
     boxes/sticker_set_box.h
+    boxes/sticker_set_box_bridge.h
     boxes/stickers_box.cpp
     boxes/stickers_box.h
     boxes/transfer_gift_box.cpp

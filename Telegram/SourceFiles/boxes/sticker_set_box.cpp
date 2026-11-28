@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "boxes/sticker_set_box.h"
 
+#include "boxes/sticker_set_box_bridge.h"
+
 #include "api/api_common.h"
 #include "api/api_stickers_creator.h"
 #include "api/api_toggling_media.h"
@@ -852,6 +854,7 @@ void StickerSetBox::updateTitleAndButtons() {
 }
 
 void StickerSetBox::updateButtons() {
+	using namespace StickerSetBoxBridge;
 	clearButtons();
 	addTopButton(st::boxTitleClose, [=] { closeBox(); });
 	if (_inner->reorderState()) {
@@ -1001,10 +1004,17 @@ void StickerSetBox::updateButtons() {
 				menu->addAction(std::move(item));
 			});
 		}();
-		if (_inner->notInstalled()) {
-			if (!_session->premium()
-				&& _session->premiumPossible()
-				&& _inner->premiumEmojiSet()) {
+		const auto notInstalled = _inner->notInstalled();
+		const auto locked = notInstalled
+			&& !_session->premium()
+			&& _session->premiumPossible()
+			&& _inner->premiumEmojiSet();
+		const auto creator = !notInstalled && _inner->amSetCreator();
+		const auto official = !notInstalled && !creator && _inner->official();
+		const auto primary = tdesktop_sticker_set_box_primary(
+			notInstalled, locked, creator, official);
+		if (primary == Primary::Unlock || primary == Primary::Add) {
+			if (primary == Primary::Unlock) {
 				const auto &st = st::premiumPreviewDoubledLimitsBox;
 				setStyle(st);
 				auto button = CreateUnlockButton(
@@ -1037,7 +1047,7 @@ void StickerSetBox::updateButtons() {
 					st::activeButtonBg,
 					st::activeButtonFg);
 			}
-		} else if (_inner->amSetCreator()) {
+		} else if (primary == Primary::Edit) {
 			auto editText = ((type == Data::StickersType::Emoji)
 				? tr::lng_custom_emoji_edit_pack_button
 				: (type == Data::StickersType::Masks)
@@ -1047,7 +1057,7 @@ void StickerSetBox::updateButtons() {
 				_inner->setReorderState(true);
 				updateButtons();
 			})->setFullRadius(true);
-		} else if (_inner->official()) {
+		} else if (primary == Primary::Done) {
 			addButton(
 				tr::lng_about_done(),
 				[=] { closeBox(); })->setFullRadius(true);
@@ -1429,7 +1439,12 @@ void StickerSetBox::Inner::installDone(
 }
 
 void StickerSetBox::Inner::mousePressEvent(QMouseEvent *e) {
-	if (_previewLocked) {
+	using namespace StickerSetBoxBridge;
+	const auto previewLocked = _previewLocked;
+	const auto leftButton = !previewLocked && e->button() == Qt::LeftButton;
+	const auto action = tdesktop_sticker_set_box_press(
+		previewLocked, leftButton);
+	if (action == Press::DismissPreview) {
 		_previewLocked = false;
 		_previewShown = -1;
 		if (const auto window = _show->resolveWindow()) {
@@ -1437,7 +1452,7 @@ void StickerSetBox::Inner::mousePressEvent(QMouseEvent *e) {
 		}
 		return;
 	}
-	if (e->button() != Qt::LeftButton) {
+	if (action == Press::Ignore) {
 		return;
 	}
 	if (addCellFromGlobalPos(e->globalPos())) {
@@ -1476,25 +1491,10 @@ void StickerSetBox::Inner::mouseMoveEvent(QMouseEvent *e) {
 			}
 			auto &entry = _shiftAnimations[i];
 			const auto wasShift = entry.shift;
-			if ((i >= _dragging.index) && (i <= _dragging.lastSelected)) {
-				if (entry.shift == 0) {
-					entry.shift = -1;
-				} else if (entry.shift == 1) {
-					entry.shift = 0;
-				}
-			} else if ((i < _dragging.index)
-				&& (i >= _dragging.lastSelected)) {
-				if (entry.shift == 0) {
-					entry.shift = 1;
-				} else if (entry.shift == -1) {
-					entry.shift = 0;
-				}
-			}
-			if ((i < std::min(_dragging.index, _dragging.lastSelected))
-				|| (i > std::max(_dragging.index, _dragging.lastSelected))) {
-				entry.shift = 0;
-			}
-			if (wasShift != entry.shift) {
+			const auto shift = StickerSetBoxBridge::tdesktop_sticker_set_box_shift(
+				i, _dragging.index, _dragging.lastSelected, wasShift);
+			if (wasShift != shift) {
+				entry.shift = shift;
 				const auto fromPoint = posFromIndex(i + wasShift);
 				const auto toPoint = posFromIndex(i + entry.shift);
 				const auto toX = float64(toPoint.x());
@@ -1550,7 +1550,8 @@ void StickerSetBox::Inner::mouseMoveEvent(QMouseEvent *e) {
 void StickerSetBox::Inner::showPreviewAt(QPoint globalPos) {
 	const auto index = stickerFromGlobalPos(globalPos);
 	const auto document = elementDocument(index);
-	if (document && index != _previewShown) {
+	if (StickerSetBoxBridge::tdesktop_sticker_set_box_preview(
+			document != nullptr, index, _previewShown)) {
 		_previewShown = index;
 		_show->showMediaPreview(
 			Data::FileOriginStickerSet(_setId, _setAccessHash),
@@ -1568,7 +1569,8 @@ void StickerSetBox::Inner::showPreviewForDocument(DocumentId documentId) {
 	});
 	if (it != end(_elements)) {
 		const auto index = int(it - begin(_elements));
-		if (index != _previewShown) {
+		if (StickerSetBoxBridge::tdesktop_sticker_set_box_preview(
+				true, index, _previewShown)) {
 			_previewShown = index;
 			_previewLocked = true;
 			_show->showMediaPreview(
@@ -1684,7 +1686,14 @@ void StickerSetBox::Inner::mouseReleaseEvent(QMouseEvent *e) {
 			toPos.y(),
 			kStickerMoveDuration);
 	}
-	if (_previewShown >= 0) {
+	using namespace StickerSetBoxBridge;
+	const auto previewShown = _previewShown >= 0;
+	const auto addCellPressed = !previewShown && _addCellPressed;
+	const auto timerActive = !previewShown && !addCellPressed
+		&& _previewTimer.isActive();
+	const auto release = tdesktop_sticker_set_box_release(
+		previewShown, addCellPressed, timerActive);
+	if (release == Release::DismissPreview) {
 		if (_previewLocked) {
 			_previewLocked = false;
 			if (const auto window = _show->resolveWindow()) {
@@ -1694,14 +1703,14 @@ void StickerSetBox::Inner::mouseReleaseEvent(QMouseEvent *e) {
 		_previewShown = -1;
 		return;
 	}
-	if (_addCellPressed) {
+	if (release == Release::AddCell) {
 		_addCellPressed = false;
 		if (addCellFromGlobalPos(e->globalPos())) {
 			showAddMenu(e->globalPos());
 		}
 		return;
 	}
-	if (!_previewTimer.isActive()) {
+	if (release != Release::Choose) {
 		return;
 	}
 	_previewTimer.cancel();
@@ -1990,7 +1999,8 @@ void StickerSetBox::Inner::updateSelected() {
 	const auto selected = onAddCell
 		? -1
 		: stickerFromGlobalPos(cursor);
-	setSelected(setType() == Data::StickersType::Masks ? -1 : selected);
+	setSelected(StickerSetBoxBridge::tdesktop_sticker_set_box_selection(
+		selected, setType() == Data::StickersType::Masks));
 	setAddCellHovered(onAddCell);
 }
 
@@ -2077,14 +2087,10 @@ int StickerSetBox::Inner::stickerFromGlobalPos(const QPoint &p) const {
 	const auto column = (local.x() >= _padding.left())
 		? (local.x() - _padding.left()) / _singleSize.width()
 		: -1;
-	if (row < 0 || column < 0 || column >= _perRow) {
-		return -1;
-	}
-	const auto result = row * _perRow + column;
-	// _elements, not _pack: premium stickers are skipped from _elements
-	// when the account cannot buy premium, so _pack is the longer list
-	// and only _elements is painted and indexed.
-	return (result < _elements.size()) ? result : -1;
+	const auto result = StickerSetBoxBridge::tdesktop_sticker_set_box_hit(
+		row, column, _perRow);
+	// Only visible elements occupy sticker cells.
+	return (result >= 0 && result < _elements.size()) ? result : -1;
 }
 
 void StickerSetBox::Inner::paintEvent(QPaintEvent *e) {
@@ -2564,12 +2570,13 @@ bool StickerSetBox::Inner::hasAddCell() const {
 		return false;
 	}
 	const auto type = setType();
-	if (type == Data::StickersType::Emoji) {
-		return (_pack.size() < Api::kEmojiInOwnedSetMax);
-	} else if (type == Data::StickersType::Stickers) {
-		return (_pack.size() < Api::kStickersInOwnedSetMax);
-	}
-	return false;
+	const auto limit = (type == Data::StickersType::Emoji)
+		? Api::kEmojiInOwnedSetMax
+		: (type == Data::StickersType::Stickers)
+		? Api::kStickersInOwnedSetMax
+		: 0;
+	return limit && StickerSetBoxBridge::tdesktop_sticker_set_box_has_room(
+		_pack.size(), limit);
 }
 
 int StickerSetBox::Inner::totalCellsCount() const {
