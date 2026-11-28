@@ -5,7 +5,7 @@ const clock = t => new Date(t).toLocaleTimeString("ru-RU", {hour:"2-digit", minu
 const activeStates = new Set(["running","in_progress","working","started"]);
 const doneStates = new Set(["completed","succeeded"]);
 const names = {running:"Работает",working:"Работает",started:"Работает",in_progress:"Работает",queued:"В очереди",pending:"В очереди",waiting:"Ожидание",waiting_for_input:"Ждёт ответа",completed:"Завершён",succeeded:"Завершён",cancelled:"Отменён",interrupted:"Прерван",failed:"Ошибка"};
-let data, mode = "all", timerEntries = [], pending = false;
+let data, mode = "active", timerEntries = [], pending = false;
 
 function el(tag, cls, text) {
   const node = document.createElement(tag);
@@ -76,23 +76,6 @@ function renderAgents() {
   updateClock();
 }
 function renderBuild() {
-  const byKey = Object.fromEntries(data.build.map(s=>[s.key,s]));
-  const passed = key=>byKey[key]?.status==="completed";
-  const steps = [
-    ["Эталон C++",true],["Перенос алгоритма",true],["Проверка адаптера",true],["Интеграция CMake",true],
-    ["Штатный тест",passed("grid-test")],["Линковка Telegram.exe",passed("app-build")]
-  ];
-  const count = steps.filter(s=>s[1]).length;
-  $("stageCount").textContent = count+" из "+steps.length+" этапов";
-  const next = steps.find(s=>!s[1]);
-  $("segments").replaceChildren(...steps.map(s=>{const i=el("i",s[1]?"done":s===next?"inprogress":"");i.title=s[0];return i;}));
-  $("next").textContent = next?"Следующий результат · "+next[0]:"Все этапы пилота прошли";
-  const current = [...data.build].sort((a,b)=>b.updated-a.updated)[0];
-  const estimate = [byKey["app-build"],byKey["grid-build"]].find(s=>s?.eta!=null);
-  const complete = passed("grid-test")&&passed("app-build");
-  const fresh = !stale() && !data.errors.includes("build");
-  $("eta").textContent = complete?"Завершена":estimate&&fresh?"≈ "+Math.max(1,Math.ceil(estimate.eta/60))+" мин":"Пока без оценки";
-  $("etaNote").textContent = complete?"Штатный тест и сборка клиента прошли.":estimate&&fresh?estimate.label+" · по темпу последних шагов Ninja.":current?.status==="failed"?"Последняя попытка завершилась ошибкой. Прогноз появится после возобновления сборки.":"Для прогноза нужны несколько замеров скорости активной сборки Ninja.";
   const rows = data.build.map(s=>{
     const row=el("div","buildrow"), title=el("span",null,s.label);
     if(s.total) title.append(el("small",null," · "+nf.format(s.done)+" / "+nf.format(s.total)));
@@ -103,11 +86,29 @@ function renderBuild() {
   });
   $("build").replaceChildren(...(rows.length?rows:[el("p","empty","Журналы сборки пока не появились.")]));
 }
+function renderProject(project) {
+  const batches = project.batches;
+  $("batchCount").textContent = Array.isArray(batches)
+    ? nf.format(batches.filter(batch=>batch.integrated).length)+" подключено в исходниках · "+
+      nf.format(batches.filter(batch=>batch.active).length)+" в работе по отчёту"
+    : "Данные о партии недоступны";
+  $("batches").replaceChildren(...(batches ?? []).map(batch=>{
+    const row = el("li","batch");
+    row.append(el("strong",null,batch.name), el("span","batchScope",batch.scope),
+      el("span","status "+(batch.integrated?"completed":batch.active?"running":""),batch.status));
+    return row;
+  }));
+  $("target").hidden = !project.target;
+  $("target").textContent = project.target ? project.target+". Цель партии." : "";
+  $("pilotEvidence").textContent = project.pilotVerified && project.pilot
+    ? project.pilot+" · штатный тест пройден, клиент слинкован."
+    : project.pilot || "Сведения о пилоте недоступны.";
+}
 window.acceptMigrationSnapshot = state=>{
   data=state;
   $("scope").textContent=data.project.scope==null?"—":nf.format(data.project.scope);
   $("verified").textContent=data.project.verified==null?"—":nf.format(data.project.verified);
-  $("pilotName").textContent=data.project.pilot||"Сетка таблиц Instant View";
+  renderProject(data.project);
   $("sample").textContent="Снимок "+new Date(data.time*1000).toLocaleTimeString("ru-RU");
   renderAgents();renderBuild();
 };

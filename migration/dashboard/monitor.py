@@ -106,15 +106,37 @@ class BuildProgress:
 
 def progress():
     report = (ROOT / "MIGRATION_PROGRESS.md").read_text(encoding="utf-8-sig")
-    fields = {r[1].strip(): r[2].strip() for line in report.splitlines()
+    sections = dict(re.findall(r"^##[ 	]+([^\n]+)\n(.*?)(?=^#{1,2}[ 	]|\Z)",
+                               report, re.MULTILINE | re.DOTALL))
+    current = sections.get("Текущая партия", "")
+    batches = []
+    for line in current.splitlines():
+        cells = re.split(r"(?<!\\)\|", line.strip())
+        if len(cells) != 5 or cells[0] or cells[-1]:
+            continue
+        name, scope, status = (cell.strip().replace(r"\|", "|") for cell in cells[1:-1])
+        if name == "Направление" or re.fullmatch(r":?-+:?", name):
+            continue
+        state = status.casefold()
+        batches.append({"name": name, "scope": scope, "status": status,
+                        "integrated": state.startswith("подключено в исходниках"),
+                        "active": state.startswith(("в работе", "в процессе"))})
+    target = re.search(r"^Ориентир[^.\n]*\b12 часов[^.\n]*", current, re.MULTILINE)
+    pilot = sections.get("Проверенный пилот", report)
+    fields = {r[1].strip(): r[2].strip() for line in pilot.splitlines()
               if len(r := line.split("|")) == 4}
+
     def count(key):
         value = fields.get(key, "")
         match = re.match(r"[\d\s\u202f\xa0]+", value)
         return int("".join(match[0].split())) if match and match[0].strip() else None
     return {"scope": count("Исходная база"),
             "verified": count("Полностью заменены и проверены в штатной сборке"),
-            "pilot": fields.get("Пилот", "Instant View")}
+            "pilot": fields.get("Пилот"),
+            "pilotVerified": bool(sections.get("Проверенный пилот") and
+                                  fields.get("Штатный тест") and fields.get("Штатная Windows-сборка")),
+            "batches": batches if "Текущая партия" in sections else None,
+            "target": target[0] if target else None}
 
 
 def export(build, cache):
