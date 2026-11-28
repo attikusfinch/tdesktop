@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "ui/chat/group_call_userpics.h"
 
+#include "ui/chat/group_call_userpics_bridge.h"
+
 #include "base/random.h"
 #include "ui/paint/blobs.h"
 #include "ui/painter.h"
@@ -18,15 +20,14 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace Ui {
 namespace {
 
+using namespace GroupCallUserpicsBridge;
+
 constexpr auto kDuration = 160;
-constexpr auto kMaxUserpics = 4;
 constexpr auto kWideScale = 5;
 
-constexpr auto kBlobsEnterDuration = crl::time(250);
 constexpr auto kLevelDuration = 100. + 500. * 0.23;
 constexpr auto kBlobScale = 0.605;
 constexpr auto kMinorBlobFactor = 0.9f;
-constexpr auto kUserpicMinScale = 0.8;
 constexpr auto kMaxLevel = 1.;
 constexpr auto kSendRandomLevelInterval = crl::time(100);
 
@@ -89,11 +90,7 @@ GroupCallUserpics::GroupCallUserpics(
 : _st(st)
 , _randomSpeakingTimer([=] { sendRandomLevels(); })
 , _repaint(std::move(repaint)) {
-	const auto limit = kMaxUserpics;
-	const auto single = _st.size;
-	const auto shift = _st.shift;
-	// + 1 * single for the blobs.
-	_maxWidth = 2 * single + (limit - 1) * (single - shift);
+	_maxWidth = tdesktop_group_call_userpics_max_width(_st.size, _st.shift);
 
 	style::PaletteChanged(
 	) | rpl::on_next([=] {
@@ -103,8 +100,8 @@ GroupCallUserpics::GroupCallUserpics(
 	}, lifetime());
 
 	_speakingAnimation.init([=](crl::time now) {
-		if (const auto &last = _speakingAnimationHideLastTime; (last > 0)
-			&& (now - last >= kBlobsEnterDuration)) {
+		if (tdesktop_group_call_userpics_stop_speaking(
+				_speakingAnimationHideLastTime, now)) {
 			_speakingAnimation.stop();
 		}
 		for (auto &userpic : _list) {
@@ -124,16 +121,20 @@ GroupCallUserpics::GroupCallUserpics(
 	) | rpl::on_next([=](bool disabled, bool deactivated) {
 		const auto hide = disabled || deactivated;
 
-		if (!(hide && _speakingAnimationHideLastTime)) {
-			_speakingAnimationHideLastTime = hide ? crl::now() : 0;
-		}
+		const auto last = _speakingAnimationHideLastTime;
+		const auto decision = tdesktop_group_call_userpics_speaking(
+			hide,
+			_speakingAnimation.animating(),
+			last,
+			(hide && !last) ? crl::now() : 0);
+		_speakingAnimationHideLastTime = decision.hideSince;
 		_skipLevelUpdate = hide;
 		for (auto &userpic : _list) {
 			if (const auto blobs = userpic.blobsAnimation.get()) {
 				blobs->blobs.setLevel(0.);
 			}
 		}
-		if (!hide && !_speakingAnimation.animating()) {
+		if (decision.start) {
 			_speakingAnimation.start();
 		}
 		_skipLevelUpdate = hide;
@@ -144,7 +145,6 @@ GroupCallUserpics::~GroupCallUserpics() = default;
 
 void GroupCallUserpics::paint(QPainter &p, int x, int y, int size) {
 	const auto factor = style::DevicePixelRatio();
-	const auto &minScale = kUserpicMinScale;
 	for (auto &userpic : ranges::views::reverse(_list)) {
 		const auto shown = userpic.shownAnimation.value(
 			userpic.hiding ? 0. : 1.);
@@ -155,13 +155,11 @@ void GroupCallUserpics::paint(QPainter &p, int x, int y, int size) {
 		p.setOpacity(shown);
 		const auto left = x + userpic.leftAnimation.value(userpic.left);
 		const auto blobs = userpic.blobsAnimation.get();
-		const auto shownScale = 0.5 + shown / 2.;
-		const auto scale = shownScale * (!blobs
-			? 1.
-			: (minScale
-				+ (1. - minScale) * (_speakingAnimationHideLastTime
-					? (1. - blobs->blobs.currentLevel())
-					: blobs->blobs.currentLevel())));
+		const auto scale = tdesktop_group_call_userpics_scale(
+			shown,
+			blobs != nullptr,
+			blobs ? blobs->blobs.currentLevel() : 0.,
+			_speakingAnimationHideLastTime != 0);
 		if (blobs) {
 			auto hq = PainterHighQualityEnabler(p);
 
@@ -196,7 +194,8 @@ void GroupCallUserpics::paint(QPainter &p, int x, int y, int size) {
 	p.setOpacity(1.);
 
 	const auto hidden = [](const Userpic &userpic) {
-		return userpic.hiding && !userpic.shownAnimation.animating();
+		return tdesktop_group_call_userpics_remove(
+			userpic.hiding, userpic.shownAnimation.animating());
 	};
 	_list.erase(ranges::remove_if(_list, hidden), end(_list));
 }
@@ -210,18 +209,13 @@ rpl::producer<int> GroupCallUserpics::widthValue() const {
 }
 
 bool GroupCallUserpics::needCacheRefresh(Userpic &userpic) {
-	if (userpic.cache.isNull()) {
-		return true;
-	} else if (userpic.hiding) {
-		return false;
-	} else if (userpic.cacheKey != userpic.data.userpicKey) {
-		return true;
-	}
-	const auto shouldBeMasked = !userpic.topMost;
-	if (userpic.cacheMasked == shouldBeMasked || !shouldBeMasked) {
-		return true;
-	}
-	return !userpic.leftAnimation.animating();
+	return tdesktop_group_call_userpics_refresh(
+		userpic.cache.isNull(),
+		userpic.hiding,
+		userpic.cacheKey != userpic.data.userpicKey,
+		userpic.cacheMasked,
+		userpic.topMost,
+		userpic.leftAnimation.animating());
 }
 
 void GroupCallUserpics::ensureBlobsAnimation(Userpic &userpic) {
@@ -236,13 +230,13 @@ void GroupCallUserpics::ensureBlobsAnimation(Userpic &userpic) {
 }
 
 void GroupCallUserpics::sendRandomLevels() {
-	if (_skipLevelUpdate) {
-		return;
-	}
 	for (auto &userpic : _list) {
-		if (const auto blobs = userpic.blobsAnimation.get()) {
-			const auto value = 30 + base::RandomIndex(70);
-			blobs->blobs.setLevel(float64(value) / 100.);
+		const auto blobs = userpic.blobsAnimation.get();
+		if (const auto range = tdesktop_group_call_userpics_random_range(
+				_skipLevelUpdate, blobs != nullptr)) {
+			const auto index = base::RandomIndex(range);
+			blobs->blobs.setLevel(tdesktop_group_call_userpics_random_level(
+				index));
 		}
 	}
 }
@@ -282,71 +276,75 @@ void GroupCallUserpics::validateCache(Userpic &userpic) {
 void GroupCallUserpics::update(
 		const std::vector<GroupCallUser> &users,
 		bool visible) {
-	const auto idFromUserpic = [](const Userpic &userpic) {
-		return userpic.data.id;
-	};
-
-	// Use "topMost" as "willBeHidden" flag.
-	for (auto &userpic : _list) {
-		userpic.topMost = true;
+	auto current = std::vector<Participant>();
+	current.reserve(_list.size());
+	for (const auto &userpic : _list) {
+		current.push_back({
+			userpic.data.id, userpic.data.speaking, userpic.hiding });
 	}
+	auto incoming = std::vector<Participant>();
+	incoming.reserve(users.size());
 	for (const auto &user : users) {
-		const auto i = ranges::find(_list, user.id, idFromUserpic);
-		if (i == end(_list)) {
+		incoming.push_back({ user.id, user.speaking, false });
+	}
+	auto updates = std::vector<Update>(users.size());
+	auto states = std::vector<State>(_list.size() + users.size());
+	const auto plan = tdesktop_group_call_userpics_update(
+		current.data(), current.size(),
+		incoming.data(), incoming.size(),
+		updates.data(), states.data());
+
+	for (auto index = std::size_t(0); index != users.size(); ++index) {
+		const auto &step = updates[index];
+		const auto &user = users[index];
+		if (step.from == _list.size()) {
 			_list.push_back(Userpic{ user });
 			toggle(_list.back(), true);
 			continue;
 		}
-		i->topMost = false;
-
-		if (i->hiding) {
-			toggle(*i, true);
+		auto &userpic = _list[step.from];
+		if (step.show) {
+			toggle(userpic, true);
 		}
-		i->data = user;
-
-		// Put this one after the last we are not hiding.
-		for (auto j = end(_list) - 1; j != i; --j) {
-			if (!j->topMost) {
-				ranges::rotate(i, i + 1, j + 1);
-				break;
-			}
+		userpic.data = user;
+		if (step.from != step.to) {
+			const auto begin = _list.begin();
+			ranges::rotate(begin + step.from, begin + step.from + 1,
+				begin + step.to + 1);
 		}
 	}
 
-	// Hide the ones that "willBeHidden" (currently having "topMost" flag).
-	// Set correct real values of "topMost" flag.
-	const auto userpicsBegin = begin(_list);
-	const auto userpicsEnd = end(_list);
-	auto markedTopMost = userpicsEnd;
-	auto hasBlobs = false;
-	for (auto i = userpicsBegin; i != userpicsEnd; ++i) {
-		auto &userpic = *i;
-		if (userpic.data.speaking) {
+	for (auto index = std::size_t(0); index != plan.count; ++index) {
+		auto &userpic = _list[index];
+		const auto &state = states[index];
+		if (state.speaking) {
 			ensureBlobsAnimation(userpic);
-			hasBlobs = true;
 		} else {
 			userpic.blobsAnimation = nullptr;
 		}
-		if (userpic.topMost) {
+		if (state.hide) {
 			toggle(userpic, false);
-			userpic.topMost = false;
-		} else if (markedTopMost == userpicsEnd) {
-			userpic.topMost = true;
-			markedTopMost = i;
 		}
+		userpic.topMost = state.topMost;
 	}
-	if (markedTopMost != userpicsEnd && markedTopMost != userpicsBegin) {
-		// Bring the topMost userpic to the very beginning, above all hiding.
-		std::rotate(userpicsBegin, markedTopMost, markedTopMost + 1);
+	if (plan.topMost != plan.count && plan.topMost != 0) {
+		const auto begin = _list.begin();
+		std::rotate(begin, begin + plan.topMost, begin + plan.topMost + 1);
 	}
 	updatePositions();
 
-	if (!hasBlobs) {
+	switch (tdesktop_group_call_userpics_timer(
+			plan.hasBlobs, _randomSpeakingTimer.isActive())) {
+	case TimerAction::Stop:
 		_randomSpeakingTimer.cancel();
 		_speakingAnimation.stop();
-	} else if (!_randomSpeakingTimer.isActive()) {
+		break;
+	case TimerAction::Start:
 		_randomSpeakingTimer.callEach(kSendRandomLevelInterval);
 		_speakingAnimation.start();
+		break;
+	case TimerAction::Keep:
+		break;
 	}
 
 	if (visible) {
@@ -365,14 +363,16 @@ void GroupCallUserpics::finishAnimating() {
 }
 
 void GroupCallUserpics::toggle(Userpic &userpic, bool shown) {
-	if (userpic.hiding == !shown && !userpic.shownAnimation.animating()) {
+	const auto decision = tdesktop_group_call_userpics_visibility(
+		userpic.hiding, userpic.shownAnimation.animating(), shown);
+	if (!decision.start) {
 		return;
 	}
 	userpic.hiding = !shown;
 	userpic.shownAnimation.start(
 		[=] { recountAndRepaint(); },
-		shown ? 0. : 1.,
-		shown ? 1. : 0.,
+		decision.from,
+		decision.to,
 		kDuration);
 }
 
@@ -383,29 +383,28 @@ void GroupCallUserpics::updatePositions() {
 	}
 	const auto single = _st.size;
 	const auto shift = _st.shift;
-	// + 1 * single for the blobs.
-	const auto fullWidth = single + (shownCount - 1) * (single - shift);
-	auto left = (_st.align & Qt::AlignLeft)
-		? 0
-		: (_st.align & Qt::AlignHCenter)
-		? (-fullWidth / 2)
-		: -fullWidth;
+	const auto left = tdesktop_group_call_userpics_first_left(
+		single,
+		shift,
+		shownCount,
+		bool(_st.align & Qt::AlignLeft),
+		bool(_st.align & Qt::AlignHCenter));
+	auto index = 0;
 	for (auto &userpic : _list) {
 		if (userpic.hiding) {
 			continue;
 		}
-		if (!userpic.positionInited) {
-			userpic.positionInited = true;
-			userpic.left = left;
-		} else if (userpic.left != left) {
+		const auto position = tdesktop_group_call_userpics_position(
+			left, single - shift, index++, userpic.positionInited, userpic.left);
+		if (position.animate) {
 			userpic.leftAnimation.start(
 				_repaint,
 				userpic.left,
-				left,
+				position.left,
 				kDuration);
-			userpic.left = left;
 		}
-		left += (single - shift);
+		userpic.positionInited = true;
+		userpic.left = position.left;
 	}
 }
 

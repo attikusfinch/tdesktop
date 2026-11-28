@@ -540,6 +540,7 @@ PRIVATE
     ui/chat/group_call_bar_bridge.h
     ui/chat/group_call_userpics.cpp
     ui/chat/group_call_userpics.h
+    ui/chat/group_call_userpics_bridge.h
     ui/chat/message_bar.cpp
     ui/chat/message_bar.h
     ui/chat/message_bar_bridge.h
