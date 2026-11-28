@@ -1,3 +1,7 @@
+mod buttons;
+mod lists;
+mod tables;
+
 use std::{borrow::Cow, ffi::c_void, slice};
 
 #[repr(C)]
