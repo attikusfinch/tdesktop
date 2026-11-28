@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "data/data_poll.h"
 
+#include "data/data_poll_rust.h"
+
 #include "api/api_text_entities.h"
 #include "base/call_delayed.h"
 #include "countries/countries_instance.h"
@@ -21,8 +23,37 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 namespace {
 
-constexpr auto kShortPollTimeout = 30 * crl::time(1000);
-constexpr auto kReloadAfterAutoCloseDelay = crl::time(1000);
+namespace PollRust = Data::PollRust;
+
+PollRust::Option BorrowOption(const QByteArray &option) {
+	return { option.constData(), std::size_t(option.size()) };
+}
+
+struct PollVotes {
+	explicit PollVotes(const std::vector<PollAnswer> &answers) {
+		options.reserve(answers.size());
+		votes.reserve(answers.size());
+		for (const auto &answer : answers) {
+			options.push_back(BorrowOption(answer.option));
+			votes.push_back({
+				answer.votes,
+				std::uint8_t(answer.chosen),
+				std::uint8_t(answer.correct),
+			});
+		}
+	}
+
+	void store(std::vector<PollAnswer> &answers) const {
+		for (auto i = std::size_t(0); i != answers.size(); ++i) {
+			answers[i].votes = votes[i].count;
+			answers[i].chosen = (votes[i].chosen != 0);
+			answers[i].correct = (votes[i].correct != 0);
+		}
+	}
+
+	std::vector<PollRust::Option> options;
+	std::vector<PollRust::Vote> votes;
+};
 
 void ProcessPollMedia(
 		not_null<Data::Session*> owner,
@@ -79,12 +110,13 @@ Main::Session &PollData::session() const {
 }
 
 bool PollData::closeByTimer() {
-	if (closed()) {
+	const auto reloadDelay = PollRust::td_poll_auto_close_reload_delay(closed());
+	if (!reloadDelay) {
 		return false;
 	}
 	_flags |= Flag::Closed;
 	++version;
-	base::call_delayed(kReloadAfterAutoCloseDelay, &_owner->session(), [=] {
+	base::call_delayed(reloadDelay, &_owner->session(), [=] {
 		_lastResultsUpdate = -1; // Force reload results.
 		++version;
 		_owner->notifyPollUpdateDelayed(this);
@@ -171,13 +203,16 @@ bool PollData::applyChanges(const MTPDpoll &poll) {
 	}
 	if (changed2) {
 		std::swap(answers, newAnswers);
-		for (const auto &old : newAnswers) {
-			if (const auto current = answerByOption(old.option)) {
-				current->votes = old.votes;
-				current->chosen = old.chosen;
-				current->correct = old.correct;
-			}
-		}
+		const auto old = PollVotes(newAnswers);
+		auto current = PollVotes(answers);
+		PollRust::td_poll_preserve_votes(
+			old.options.data(),
+			old.votes.data(),
+			old.options.size(),
+			current.options.data(),
+			current.votes.data(),
+			current.options.size());
+		current.store(answers);
 	}
 	hash = poll.vhash().v;
 	++version;
@@ -188,60 +223,87 @@ bool PollData::applyResults(const MTPPollResults &results) {
 	return results.match([&](const MTPDpollResults &results) {
 		_lastResultsUpdate = crl::now();
 
-		const auto newTotalVoters
-			= results.vtotal_voters().value_or(totalVoters);
-		auto changed = (newTotalVoters != totalVoters);
-		const auto setCanViewStats = [&](bool value) {
-			const auto previous = (_flags & Flag::CanViewStats);
-			if (bool(previous) == value) {
-				return;
+		const auto list = results.vresults();
+		auto rows = std::vector<PollRust::Result>();
+		if (list) {
+			rows.reserve(list->v.size());
+			for (const auto &result : list->v) {
+				result.match([&](const MTPDpollAnswerVoters &voters) {
+					const auto count = voters.vvoters();
+					rows.push_back({
+						BorrowOption(voters.voption().v),
+						{
+							count ? count->v : 0,
+							std::uint8_t(voters.is_chosen()),
+							std::uint8_t(voters.is_correct()),
+						},
+						std::uint8_t(bool(count)),
+					});
+				});
 			}
-			if (value) {
+		}
+		auto current = PollVotes(answers);
+		auto matches = std::vector<std::size_t>(rows.size());
+		auto updatedTotal = totalVoters;
+		auto stats = std::uint8_t(canViewStats());
+		auto changed = (PollRust::td_poll_apply_results(
+			current.options.data(),
+			current.votes.data(),
+			current.options.size(),
+			rows.data(),
+			rows.size(),
+			matches.data(),
+			bool(list),
+			results.is_min(),
+			&updatedTotal,
+			results.vtotal_voters().value_or(totalVoters),
+			&stats,
+			results.is_can_view_stats()) != 0);
+		if (changed) {
+			current.store(answers);
+			if (stats) {
 				_flags |= Flag::CanViewStats;
 			} else {
 				_flags &= ~Flag::CanViewStats;
 			}
-			changed = true;
-		};
-		if (!results.is_min() || results.is_can_view_stats()) {
-			setCanViewStats(results.is_can_view_stats());
 		}
-		if (const auto list = results.vresults()) {
-			for (const auto &result : list->v) {
-				if (applyResultToAnswers(result, results.is_min())) {
-					changed = true;
+
+		const auto updateRecent = [&](
+				std::vector<not_null<PeerData*>> &stored,
+				const auto &incoming) {
+			if (ranges::equal(
+					stored,
+					incoming,
+					ranges::equal_to(),
+					&PeerData::id,
+					peerFromMTP)) {
+				return;
+			}
+			changed = true;
+			auto loaded = std::vector<not_null<PeerData*>>();
+			for (const auto &peerId : incoming) {
+				const auto peer = _owner->peer(peerFromMTP(peerId));
+				if (peer->isMinimalLoaded()) {
+					loaded.push_back(peer);
 				}
 			}
-		} else if (!results.is_min()
-			&& newTotalVoters == 0
-			&& voted()) {
-			for (auto &answer : answers) {
-				if (answer.chosen) {
-					answer.chosen = false;
-					changed = true;
+			stored = std::move(loaded);
+		};
+		if (list) {
+			auto match = matches.begin();
+			for (const auto &result : list->v) {
+				const auto index = *match++;
+				if (index != answers.size()) {
+					result.match([&](const MTPDpollAnswerVoters &voters) {
+						if (const auto recent = voters.vrecent_voters()) {
+							updateRecent(answers[index].recentVoters, recent->v);
+						}
+					});
 				}
 			}
 		}
 		if (const auto recent = results.vrecent_voters()) {
-			const auto recentChanged = !ranges::equal(
-				recentVoters,
-				recent->v,
-				ranges::equal_to(),
-				&PeerData::id,
-				peerFromMTP);
-			if (recentChanged) {
-				changed = true;
-				recentVoters = ranges::views::all(
-					recent->v
-				) | ranges::views::transform([&](MTPPeer peerId) {
-					const auto peer = _owner->peer(peerFromMTP(peerId));
-					return peer->isMinimalLoaded() ? peer.get() : nullptr;
-				}) | ranges::views::filter([](PeerData *peer) {
-					return peer != nullptr;
-				}) | ranges::views::transform([](PeerData *peer) {
-					return not_null(peer);
-				}) | ranges::to_vector;
-			}
+			updateRecent(recentVoters, recent->v);
 		}
 		if (results.vsolution()) {
 			auto newSolution = TextWithEntities{
@@ -266,17 +328,14 @@ bool PollData::applyResults(const MTPPollResults &results) {
 		if (!changed) {
 			return false;
 		}
-		totalVoters = newTotalVoters;
+		totalVoters = updatedTotal;
 		++version;
 		return changed;
 	});
 }
 
 bool PollData::checkResultsReload(crl::time now) {
-	if (_lastResultsUpdate > 0
-		&& _lastResultsUpdate + kShortPollTimeout > now) {
-		return false;
-	} else if (closed() && _lastResultsUpdate >= 0) {
+	if (!PollRust::td_poll_reload_eligible(closed(), _lastResultsUpdate, now)) {
 		return false;
 	}
 	_lastResultsUpdate = now;
@@ -289,60 +348,6 @@ PollAnswer *PollData::answerByOption(const QByteArray &option) {
 
 const PollAnswer *PollData::answerByOption(const QByteArray &option) const {
 	return AnswerByOption(answers, option);
-}
-
-bool PollData::applyResultToAnswers(
-		const MTPPollAnswerVoters &result,
-		bool isMinResults) {
-	return result.match([&](const MTPDpollAnswerVoters &voters) {
-		const auto &option = voters.voption().v;
-		const auto answer = answerByOption(option);
-		if (!answer) {
-			return false;
-		}
-		auto changed = false;
-		if (const auto count = voters.vvoters()) {
-			if (answer->votes != count->v) {
-				answer->votes = count->v;
-				changed = true;
-			}
-		}
-		if (!isMinResults) {
-			if (answer->chosen != voters.is_chosen()) {
-				answer->chosen = voters.is_chosen();
-				changed = true;
-			}
-		}
-		if (voters.is_correct() && !answer->correct) {
-			answer->correct = voters.is_correct();
-			changed = true;
-		}
-		if (const auto recent = voters.vrecent_voters()) {
-			const auto recentChanged = !ranges::equal(
-				answer->recentVoters,
-				recent->v,
-				ranges::equal_to(),
-				&PeerData::id,
-				peerFromMTP);
-			if (recentChanged) {
-				changed = true;
-				answer->recentVoters = ranges::views::all(
-					recent->v
-				) | ranges::views::transform([&](MTPPeer peerId) {
-					const auto peer = _owner->peer(
-						peerFromMTP(peerId));
-					return peer->isMinimalLoaded()
-						? peer.get()
-						: nullptr;
-				}) | ranges::views::filter([](PeerData *peer) {
-					return peer != nullptr;
-				}) | ranges::views::transform([](PeerData *peer) {
-					return not_null(peer);
-				}) | ranges::to_vector;
-			}
-		}
-		return changed;
-	});
 }
 
 void PollData::setFlags(Flags flags) {

@@ -850,6 +850,7 @@ PRIVATE
     data/data_photo_media.h
     data/data_poll.cpp
     data/data_poll.h
+    data/data_poll_rust.h
     data/data_poll_messages.cpp
     data/data_poll_messages.h
     data/data_premium_limits.cpp

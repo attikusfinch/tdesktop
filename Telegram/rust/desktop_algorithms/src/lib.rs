@@ -14,6 +14,7 @@ mod iv_table_remove;
 mod message_reactions;
 mod message_slices;
 mod notify_settings;
+mod poll_results;
 mod premium_limits;
 mod pts_waiter;
 mod shared_media;
