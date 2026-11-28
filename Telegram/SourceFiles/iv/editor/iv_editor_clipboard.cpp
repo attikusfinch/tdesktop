@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "iv/editor/iv_editor_clipboard.h"
 
+#include "iv/editor/iv_editor_clipboard_rust.h"
+
 #include "base/random.h"
 #include "base/weak_ptr.h"
 #include "main/main_session.h"
@@ -52,9 +54,17 @@ struct ClipboardStorage {
 }
 
 [[nodiscard]] QByteArray MarkerPayload(const ClipboardOrigin &origin) {
-	return QByteArray::number(qulonglong(origin.sessionId))
-		+ ':'
-		+ QByteArray::number(qulonglong(origin.serial));
+	auto result = QByteArray();
+	tdesktop_iv_clipboard_marker(
+		origin.sessionId,
+		origin.serial,
+		&result,
+		[](void *context, const uint8_t *bytes, size_t size) {
+			*static_cast<QByteArray*>(context) = QByteArray(
+				reinterpret_cast<const char*>(bytes),
+				qsizetype(size));
+		});
+	return result;
 }
 
 [[nodiscard]] bool OriginMatches(
