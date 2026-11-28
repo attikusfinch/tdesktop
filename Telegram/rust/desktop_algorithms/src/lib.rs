@@ -2,6 +2,7 @@ pub use iv_table_grid;
 
 mod album_layout;
 mod audio_waveform;
+mod business_hours;
 mod chat_filters;
 mod dialogs_main;
 mod dialogs_pinned;
