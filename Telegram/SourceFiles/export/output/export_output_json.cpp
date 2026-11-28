@@ -1453,28 +1453,28 @@ QByteArray SerializeMessage(
 	};
 
 	using SkipReason = Data::File::SkipReason;
-	const auto pushPath = [&](
+	const auto formatPath = [](
 			const Data::File &file,
-			const QByteArray &label,
-			const QByteArray &name = QByteArray()) {
+			const QByteArray &name = QByteArray()) -> QByteArray {
 		Expects(!file.relativePath.isEmpty()
 			|| file.skipReason != SkipReason::None);
 
-		push(label, [&]() -> QByteArray {
-			const auto pre = name.isEmpty() ? QByteArray() : name + ' ';
-			switch (file.skipReason) {
-			case SkipReason::Unavailable:
-				return pre + "(File unavailable, please try again later)";
-			case SkipReason::FileSize:
-				return pre + "(File exceeds maximum size. "
-					"Change data exporting settings to download.)";
-			case SkipReason::FileType:
-				return pre + "(File not included. "
-					"Change data exporting settings to download.)";
-			case SkipReason::None: return FormatFilePath(file);
-			}
-			Unexpected("Skip reason while writing file path.");
-		}());
+		const auto pre = name.isEmpty() ? QByteArray() : name + ' ';
+		switch (file.skipReason) {
+		case SkipReason::Unavailable:
+			return pre + "(File unavailable, please try again later)";
+		case SkipReason::FileSize:
+			return pre + "(File exceeds maximum size. "
+				"Change data exporting settings to download.)";
+		case SkipReason::FileType:
+			return pre + "(File not included. "
+				"Change data exporting settings to download.)";
+		case SkipReason::None: return FormatFilePath(file);
+		}
+		Unexpected("Skip reason while writing file path.");
+	};
+	const auto pushPath = [&](const Data::File &file, const QByteArray &label) {
+		push(label, formatPath(file));
 	};
 	const auto pushPhoto = [&](const Image &image) {
 		pushPath(image.file, "photo");
@@ -1935,42 +1935,56 @@ QByteArray SerializeMessage(
 		pushSpoiler(photo);
 		pushTTL();
 	}, [&](const Document &data) {
-		pushPath(data.file, "file");
-		push("file_name", data.name);
-		push("file_size", data.file.size);
-		if (data.thumb.width > 0) {
-			pushPath(data.thumb.file, "thumbnail");
-			push("thumbnail_file_size", data.thumb.file.size);
-		}
-		const auto pushType = [&](const QByteArray &value) {
-			push("media_type", value);
+		const auto filePath = formatPath(data.file);
+		const auto thumbnailPath = (data.thumb.width > 0)
+			? formatPath(data.thumb.file)
+			: QByteArray();
+		const auto fileSize = NumberToString(data.file.size);
+		const auto thumbnailSize = (data.thumb.width > 0)
+			? NumberToString(data.thumb.file.size)
+			: QByteArray();
+		const auto duration = data.duration ? NumberToString(data.duration) : QByteArray();
+		const auto dimensions = (data.width && data.height);
+		const auto width = dimensions ? NumberToString(data.width) : QByteArray();
+		const auto height = dimensions ? NumberToString(data.height) : QByteArray();
+		const auto ttl = message.media.ttl ? NumberToString(message.media.ttl) : QByteArray();
+		const auto input = details::JsonDocumentMetadata{
+			BorrowJsonBytes(filePath),
+			BorrowJsonBytes(data.name),
+			BorrowJsonBytes(fileSize),
+			BorrowJsonBytes(thumbnailPath),
+			BorrowJsonBytes(thumbnailSize),
+			BorrowJsonBytes(data.stickerEmoji),
+			BorrowJsonBytes(data.songPerformer),
+			BorrowJsonBytes(data.songTitle),
+			BorrowJsonBytes(data.mime),
+			BorrowJsonBytes(duration),
+			BorrowJsonBytes(width),
+			BorrowJsonBytes(height),
+			BorrowJsonBytes(ttl),
+			std::uint8_t(data.isSticker),
+			std::uint8_t(data.isVideoMessage),
+			std::uint8_t(data.isVoiceMessage),
+			std::uint8_t(data.isAnimated),
+			std::uint8_t(data.isVideoFile),
+			std::uint8_t(data.isAudioFile),
+			std::uint8_t(data.spoilered),
 		};
-		if (data.isSticker) {
-			pushType("sticker");
-			push("sticker_emoji", data.stickerEmoji);
-		} else if (data.isVideoMessage) {
-			pushType("video_message");
-		} else if (data.isVoiceMessage) {
-			pushType("voice_message");
-		} else if (data.isAnimated) {
-			pushType("animation");
-		} else if (data.isVideoFile) {
-			pushType("video_file");
-		} else if (data.isAudioFile) {
-			pushType("audio_file");
-			push("performer", data.songPerformer);
-			push("title", data.songTitle);
-		}
-		push("mime_type", data.mime);
-		if (data.duration) {
-			push("duration_seconds", data.duration);
-		}
-		if (data.width && data.height) {
-			push("width", data.width);
-			push("height", data.height);
-		}
-		pushSpoiler(data);
-		pushTTL();
+		using Fields = decltype(values);
+		details::desktop_export_json_document_metadata(
+			&input,
+			[](void *context,
+					const details::JsonField *fields,
+					std::size_t count) noexcept {
+				auto &result = *static_cast<Fields*>(context);
+				for (auto i = std::size_t(); i != count; ++i) {
+					const auto &[key, value] = fields[i];
+					result.emplace_back(
+						QByteArray(key.data, qsizetype(key.size)),
+						QByteArray(value.data, qsizetype(value.size)));
+				}
+			},
+			&values);
 	}, [&](const SharedContact &data) {
 		pushBare("contact_information", SerializeObject(context, {
 			{ "first_name", SerializeString(data.info.firstName) },

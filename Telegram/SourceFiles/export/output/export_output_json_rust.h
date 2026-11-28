@@ -281,6 +281,34 @@ struct JsonGiveawayResults {
 	std::uint8_t onlyNewSubscribers;
 };
 
+struct JsonDocumentMetadata {
+	JsonBytes filePath;
+	JsonBytes name;
+	JsonBytes fileSize;
+	JsonBytes thumbnailPath;
+	JsonBytes thumbnailSize;
+	JsonBytes stickerEmoji;
+	JsonBytes performer;
+	JsonBytes title;
+	JsonBytes mime;
+	JsonBytes duration;
+	JsonBytes width;
+	JsonBytes height;
+	JsonBytes ttl;
+	std::uint8_t sticker;
+	std::uint8_t videoMessage;
+	std::uint8_t voiceMessage;
+	std::uint8_t animated;
+	std::uint8_t videoFile;
+	std::uint8_t audioFile;
+	std::uint8_t spoilered;
+};
+
+using JsonWriteDocumentFields = void (*)(
+	void *,
+	const JsonField *,
+	std::size_t) noexcept;
+
 struct JsonRichNode {
 	JsonBytes text;
 	JsonBytes additional;
@@ -478,6 +506,10 @@ void desktop_export_json_giveaway_results(
 	std::size_t depth,
 	JsonWrite write,
 	void *context);
+void desktop_export_json_document_metadata(
+	const JsonDocumentMetadata *input,
+	JsonWriteDocumentFields write,
+	void *context) noexcept;
 void desktop_export_json_item_start(
 	const JsonBytes *key,
 	std::size_t depth,
