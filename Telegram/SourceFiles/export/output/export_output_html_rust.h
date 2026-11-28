@@ -278,6 +278,66 @@ struct CallMediaPlan {
 	bool showDuration;
 };
 
+struct ChannelReferenceInput {
+	Bytes title;
+	Bytes username;
+	Bytes id;
+	Bytes accessHash;
+	std::uint8_t source;
+	bool broadcast;
+	bool megagroup;
+	bool monoforum;
+};
+
+struct MapReferenceInput {
+	Bytes latitudeText;
+	Bytes longitudeText;
+	Bytes zoom;
+	Bytes width;
+	Bytes height;
+	Bytes accessHash;
+	Bytes accuracyRadius;
+	double latitude;
+	double longitude;
+	std::uint8_t source;
+};
+
+struct ReferencePlan {
+	Attribute attributes[6];
+	Bytes title;
+	Bytes classes;
+};
+
+struct SavedContactInput {
+	Bytes firstName;
+	Bytes lastName;
+	Bytes phone;
+	Bytes date;
+	std::uint64_t userId;
+};
+
+struct FrequentContactInput {
+	Bytes firstName;
+	Bytes lastName;
+	Bytes rating;
+	bool isSelf;
+};
+
+enum class ContactCategory : std::uint8_t {
+	People = 0,
+	InlineBots = 1,
+	Calls = 2,
+};
+
+struct ContactEntry {
+	Bytes firstName;
+	Bytes lastName;
+	Bytes fallbackName;
+	Bytes details;
+	Bytes info;
+	Bytes tooltip;
+};
+
 using Write = void (*)(void *, const char *, std::size_t);
 
 // All buffers are borrowed for the duration of the call. The sink consumes
@@ -358,6 +418,33 @@ DocumentMediaPlan tg_export_html_plan_document_media(
 	DocumentMediaInput input);
 
 CallMediaPlan tg_export_html_plan_call_media(CallMediaInput input);
+
+void tg_export_html_plan_channel_reference(
+	const ChannelReferenceInput &input,
+	ReferencePlan &plan,
+	void *statusContext,
+	void (*write)(void *, const char *, std::size_t));
+
+void tg_export_html_plan_map_reference(
+	const MapReferenceInput &input,
+	ReferencePlan &plan,
+	void *statusContext,
+	void *targetContext,
+	void (*write)(void *, const char *, std::size_t));
+
+void tg_export_html_saved_contact_entries(
+	const SavedContactInput *rows,
+	std::size_t count,
+	std::uint64_t idMask,
+	void *context,
+	void (*write)(void *, std::size_t, const ContactEntry *));
+
+void tg_export_html_frequent_contact_entries(
+	const FrequentContactInput *rows,
+	std::size_t count,
+	ContactCategory category,
+	void *context,
+	void (*write)(void *, std::size_t, const ContactEntry *));
 
 void tg_export_html_escape(
 	Bytes value, bool linkify, void *context, Write write);

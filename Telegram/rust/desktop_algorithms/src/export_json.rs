@@ -1,6 +1,7 @@
 mod articles;
 mod buttons;
 mod contacts;
+mod giveaways;
 mod keyboards;
 mod lists;
 mod other_data;

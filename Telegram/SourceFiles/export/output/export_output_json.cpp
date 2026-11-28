@@ -2057,63 +2057,70 @@ QByteArray SerializeMessage(
 	}, [&](const TodoList &data) {
 		pushBare("todo_list", SerializeTodoItems(context, data.items, &data));
 	}, [&](const GiveawayStart &data) {
-		context.nesting.push_back(Context::kArray);
 		const auto channels = ranges::views::all(
 			data.channels
-		) | ranges::views::transform([&](ChannelId id) {
-			return NumberToString(id.bare);
+		) | ranges::views::transform([](ChannelId id) {
+			return std::uint64_t(id.bare);
 		}) | ranges::to_vector;
-		const auto serialized = SerializeArray(context, channels);
-		context.nesting.pop_back();
-
-		context.nesting.push_back(Context::kArray);
-		const auto countries = ranges::views::all(
+		const auto countryStrings = ranges::views::all(
 			data.countries
-		) | ranges::views::transform([&](const QString &code) {
-			return SerializeString(code.toUtf8());
+		) | ranges::views::transform([](const QString &code) {
+			return code.toUtf8();
 		}) | ranges::to_vector;
-		const auto serializedCountries = SerializeArray(context, countries);
-		context.nesting.pop_back();
-
+		const auto countries = ranges::views::all(
+			countryStrings
+		) | ranges::views::transform(BorrowJsonBytes) | ranges::to_vector;
 		const auto additionalPrize = data.additionalPrize.toUtf8();
-
-		pushBare("giveaway_information", SerializeObject(context, {
-			{ "quantity", NumberToString(data.quantity) },
-			{ "months", NumberToString(data.months) },
-			{ "until_date", SerializeDate(data.untilDate) },
-			{ "channels", serialized },
-			{ "countries", serializedCountries },
-			{ "additional_prize", SerializeString(additionalPrize) },
-			{ "stars", NumberToString(data.credits) },
-			{ "is_only_new_subscribers", (!data.all) ? "true" : "false" },
-		}));
+		const auto untilDate = LocalIsoDate(data.untilDate);
+		const auto input = details::JsonGiveawayStart{
+			.channels = channels.data(),
+			.channelCount = channels.size(),
+			.countries = countries.data(),
+			.countryCount = countries.size(),
+			.additionalPrize = BorrowJsonBytes(additionalPrize),
+			.untilDate = BorrowJsonBytes(untilDate),
+			.stars = data.credits,
+			.quantity = data.quantity,
+			.months = data.months,
+			.onlyNewSubscribers = std::uint8_t(!data.all),
+		};
+		auto result = QByteArray();
+		details::desktop_export_json_giveaway_start(
+			&input,
+			context.nesting.size(),
+			WriteExportJson,
+			&result);
+		pushBare("giveaway_information", result);
 	}, [&](const GiveawayResults &data) {
-		context.nesting.push_back(Context::kArray);
 		const auto winners = ranges::views::all(
 			data.winners
-		) | ranges::views::transform([&](PeerId id) {
-			return NumberToString(id.value);
+		) | ranges::views::transform([](PeerId id) {
+			return std::uint64_t(id.value);
 		}) | ranges::to_vector;
-		const auto serialized = SerializeArray(context, winners);
-		context.nesting.pop_back();
-
 		const auto additionalPrize = data.additionalPrize.toUtf8();
-		const auto peersCount = data.additionalPeersCount;
-
-		pushBare("giveaway_results", SerializeObject(context, {
-			{ "channel", NumberToString(data.channel.bare) },
-			{ "winners", serialized },
-			{ "additional_prize", SerializeString(additionalPrize) },
-			{ "until_date", SerializeDate(data.untilDate) },
-			{ "launch_message_id", NumberToString(data.launchId) },
-			{ "additional_peers_count", NumberToString(peersCount) },
-			{ "winners_count", NumberToString(data.winnersCount) },
-			{ "unclaimed_count", NumberToString(data.unclaimedCount) },
-			{ "months", NumberToString(data.months) },
-			{ "stars", NumberToString(data.credits) },
-			{ "is_refunded", data.refunded ? "true" : "false" },
-			{ "is_only_new_subscribers", (!data.all) ? "true" : "false" },
-		}));
+		const auto untilDate = LocalIsoDate(data.untilDate);
+		const auto input = details::JsonGiveawayResults{
+			.winners = winners.data(),
+			.winnerCount = winners.size(),
+			.additionalPrize = BorrowJsonBytes(additionalPrize),
+			.untilDate = BorrowJsonBytes(untilDate),
+			.channel = data.channel.bare,
+			.stars = data.credits,
+			.launchMessageId = data.launchId,
+			.additionalPeersCount = data.additionalPeersCount,
+			.winnersCount = data.winnersCount,
+			.unclaimedCount = data.unclaimedCount,
+			.months = data.months,
+			.refunded = std::uint8_t(data.refunded),
+			.onlyNewSubscribers = std::uint8_t(!data.all),
+		};
+		auto result = QByteArray();
+		details::desktop_export_json_giveaway_results(
+			&input,
+			context.nesting.size(),
+			WriteExportJson,
+			&result);
+		pushBare("giveaway_results", result);
 	}, [&](const PaidMedia &data) {
 		push("paid_stars_amount", data.stars);
 	}, [&](const UnsupportedMedia &) {
