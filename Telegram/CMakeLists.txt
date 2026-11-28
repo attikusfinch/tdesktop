@@ -1109,6 +1109,7 @@ PRIVATE
     history/view/controls/history_view_top_controls.h
     history/view/controls/history_view_compose_media_edit_manager.cpp
     history/view/controls/history_view_compose_media_edit_manager.h
+    history/view/controls/media_edit_manager_bridge.h
     history/view/controls/history_view_compose_search.cpp
     history/view/controls/history_view_compose_search.h
     history/view/controls/history_view_compose_stash.cpp
