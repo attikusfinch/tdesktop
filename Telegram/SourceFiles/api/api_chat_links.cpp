@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "api/api_chat_links.h"
 
+#include "api/api_chat_links_bridge.h"
+
 #include "api/api_text_entities.h"
 #include "apiwrap.h"
 #include "data/data_session.h"
@@ -14,6 +16,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 namespace Api {
 namespace {
+
+using ChatLinksBridge::Effect;
+using ChatLinksBridge::Result;
+using ChatLinksBridge::Run;
 
 [[nodiscard]] ChatLink FromMTP(
 		not_null<Main::Session*> session,
@@ -64,9 +70,22 @@ void ChatLinks::create(
 		ToMTP(session, title, message)
 	)).done([=](const MTPBusinessChatLink &result) {
 		const auto link = FromMTP(session, result);
-		_list.push_back(link);
-		_updates.fire({ .was = QString(), .now = link });
-		if (done) done(link);
+		Run(Result::Created, [&](Effect effect) {
+			switch (effect) {
+			case Effect::Apply:
+				_list.push_back(link);
+				break;
+			case Effect::Publish:
+				_updates.fire({ .was = QString(), .now = link });
+				break;
+			case Effect::Done:
+				if (done) done(link);
+				break;
+			default:
+				Unexpected("Create business chat link effect.");
+			}
+			return false;
+		});
 	}).fail([=](const MTP::Error &error) {
 		const auto type = error.type();
 		if (done) done(Link());
@@ -84,20 +103,37 @@ void ChatLinks::edit(
 		ToMTP(session, title, message)
 	)).done([=](const MTPBusinessChatLink &result) {
 		const auto parsed = FromMTP(session, result);
-		if (parsed.link != link) {
-			LOG(("API Error: EditBusinessChatLink changed the link."));
-			if (done) done(Link());
-			return;
-		}
-		const auto i = ranges::find(_list, link, &Link::link);
-		if (i != end(_list)) {
-			*i = parsed;
-			_updates.fire({ .was = link, .now = parsed });
-			if (done) done(parsed);
-		} else {
-			LOG(("API Error: EditBusinessChatLink link not found."));
-			if (done) done(Link());
-		}
+		auto i = std::vector<Link>::iterator();
+		Run(Result::Edited, [&](Effect effect) {
+			switch (effect) {
+			case Effect::Match:
+				return parsed.link == link;
+			case Effect::Find:
+				i = ranges::find(_list, link, &Link::link);
+				return i != end(_list);
+			case Effect::Apply:
+				*i = parsed;
+				break;
+			case Effect::Publish:
+				_updates.fire({ .was = link, .now = parsed });
+				break;
+			case Effect::Changed:
+				LOG(("API Error: EditBusinessChatLink changed the link."));
+				break;
+			case Effect::Missing:
+				LOG(("API Error: EditBusinessChatLink link not found."));
+				break;
+			case Effect::Done:
+				if (done) done(parsed);
+				break;
+			case Effect::Failed:
+				if (done) done(Link());
+				break;
+			default:
+				Unexpected("Edit business chat link effect.");
+			}
+			return false;
+		});
 	}).fail([=](const MTP::Error &error) {
 		const auto type = error.type();
 		if (done) done(Link());
@@ -110,15 +146,29 @@ void ChatLinks::destroy(
 	_api->request(MTPaccount_DeleteBusinessChatLink(
 		MTP_string(link)
 	)).done([=] {
-		const auto i = ranges::find(_list, link, &Link::link);
-		if (i != end(_list)) {
-			_list.erase(i);
-			_updates.fire({ .was = link });
-			if (done) done();
-		} else {
-			LOG(("API Error: DeleteBusinessChatLink link not found."));
-			if (done) done();
-		}
+		auto i = std::vector<Link>::iterator();
+		Run(Result::Deleted, [&](Effect effect) {
+			switch (effect) {
+			case Effect::Find:
+				i = ranges::find(_list, link, &Link::link);
+				return i != end(_list);
+			case Effect::Apply:
+				_list.erase(i);
+				break;
+			case Effect::Publish:
+				_updates.fire({ .was = link });
+				break;
+			case Effect::Missing:
+				LOG(("API Error: DeleteBusinessChatLink link not found."));
+				break;
+			case Effect::Done:
+				if (done) done();
+				break;
+			default:
+				Unexpected("Delete business chat link effect.");
+			}
+			return false;
+		});
 	}).fail([=](const MTP::Error &error) {
 		const auto type = error.type();
 		if (done) done();
@@ -131,24 +181,49 @@ void ChatLinks::preload() {
 	}
 	_requestId = _api->request(MTPaccount_GetBusinessChatLinks(
 	)).done([=](const MTPaccount_BusinessChatLinks &result) {
-		const auto &data = result.data();
-		const auto session = &_api->session();
-		const auto owner = &session->data();
-		owner->processUsers(data.vusers());
-		owner->processChats(data.vchats());
-		auto links = std::vector<Link>();
-		links.reserve(data.vlinks().v.size());
-		for (const auto &link : data.vlinks().v) {
-			links.push_back(FromMTP(session, link));
-		}
-		_list = std::move(links);
-		_loaded = true;
-		_loadedUpdates.fire({});
+		Run(Result::Loaded, [&](Effect effect) {
+			switch (effect) {
+			case Effect::Apply: {
+				const auto &data = result.data();
+				const auto session = &_api->session();
+				const auto owner = &session->data();
+				owner->processUsers(data.vusers());
+				owner->processChats(data.vchats());
+				auto links = std::vector<Link>();
+				links.reserve(data.vlinks().v.size());
+				for (const auto &link : data.vlinks().v) {
+					links.push_back(FromMTP(session, link));
+				}
+				_list = std::move(links);
+			} break;
+			case Effect::Publish:
+				publishLoaded();
+				break;
+			default:
+				Unexpected("Load business chat links effect.");
+			}
+			return false;
+		});
 	}).fail([=] {
-		_requestId = 0;
-		_loaded = true;
-		_loadedUpdates.fire({});
+		Run(Result::LoadFailed, [&](Effect effect) {
+			switch (effect) {
+			case Effect::Apply:
+				_requestId = 0;
+				break;
+			case Effect::Publish:
+				publishLoaded();
+				break;
+			default:
+				Unexpected("Load business chat links failure effect.");
+			}
+			return false;
+		});
 	}).send();
+}
+
+void ChatLinks::publishLoaded() {
+	_loaded = true;
+	_loadedUpdates.fire({});
 }
 
 const std::vector<ChatLink> &ChatLinks::list() const {
