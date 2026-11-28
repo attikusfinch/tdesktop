@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "editor/editor_trim_timeline.h"
 
+#include "editor/editor_trim_rust.h"
+
 #include "base/event_filter.h"
 #include "ui/text/format_values.h"
 #include "ui/widgets/fields/masked_input_field.h"
@@ -24,10 +26,6 @@ namespace Editor {
 namespace {
 
 constexpr auto kZoomStep = 1.2;
-constexpr auto kZoomSnap = 0.001;
-constexpr auto kMinVisibleSpan = crl::time(2000);
-constexpr auto kMinSelection = crl::time(100);
-constexpr auto kCompactZoom = 4;
 constexpr auto kCompactHandleSpans = 3;
 constexpr auto kEdgeScrollFrame = crl::time(16);
 constexpr auto kEdgeScrollSpeed = 9.; // Per second per pixel of overshoot.
@@ -202,14 +200,11 @@ TrimTimeline::TrimTimeline(
 , _edgeScrollAnimation([=](crl::time now) { return edgeScrollStep(now); }) {
 	setMouseTracking(true);
 
-	_from = std::clamp(
-		descriptor.from,
-		crl::time(0),
-		std::max(_duration - _minDuration, crl::time(0)));
-	const auto limit = std::min(_from + _maxDuration, _duration);
-	_till = (descriptor.till > _from)
-		? std::min(descriptor.till, limit)
-		: limit;
+	const auto range = TrimRust::tdesktop_editor_trim_initial(
+		{ _duration, _minDuration, _maxDuration },
+		{ descriptor.from, descriptor.till });
+	_from = range.from;
+	_till = range.till;
 	_cover = std::clamp(descriptor.cover, _from, _till);
 	const auto &font = st::videoTimelineDurationStyle.font;
 	const auto rangeWidth = font->width(StampRange(_duration, _duration));
@@ -437,23 +432,6 @@ void TrimTimeline::applyDurationText(const QString &text) {
 	}
 }
 
-void TrimTimeline::moveWindowTo(crl::time center) {
-	const auto span = _till - _from;
-	const auto half = span / 2;
-	const auto from = std::clamp(
-		center - half,
-		crl::time(0),
-		std::max(_duration - span, crl::time(0)));
-	if (_from == from) {
-		return;
-	}
-	_from = from;
-	_till = from + span;
-	setCover(std::clamp(_cover, _from, _till), true);
-	_trimChanges.fire_copy(_from);
-	updateHints();
-}
-
 float64 TrimTimeline::visibleSpan() const {
 	return _duration / _zoom;
 }
@@ -470,22 +448,16 @@ crl::time TrimTimeline::visibleTill() const {
 
 crl::time TrimTimeline::timeAt(int x) const {
 	const auto strip = stripRect();
-	if (strip.width() <= 0) {
-		return 0;
-	}
-	const auto shift = std::clamp(x - strip.x(), 0, strip.width());
-	return std::clamp(
-		crl::time(base::SafeRound(
-			_visibleFrom + shift * visibleSpan() / strip.width())),
-		crl::time(0),
-		_duration);
+	return TrimRust::tdesktop_editor_trim_time_at(
+		{ _duration, { _zoom, _visibleFrom }, strip.width() },
+		x - strip.x());
 }
 
 int TrimTimeline::xAt(crl::time time) const {
 	const auto strip = stripRect();
-	const auto clamped = std::clamp(time, crl::time(0), _duration);
-	return strip.x() + int(base::SafeRound(
-		(clamped - _visibleFrom) * strip.width() / visibleSpan()));
+	return strip.x() + TrimRust::tdesktop_editor_trim_offset_at(
+		{ _duration, { _zoom, _visibleFrom }, strip.width() },
+		time);
 }
 
 bool TrimTimeline::draggingHead() const {
@@ -493,13 +465,11 @@ bool TrimTimeline::draggingHead() const {
 }
 
 void TrimTimeline::setTrim(crl::time from, crl::time till) {
-	const auto minimum = minSelection();
-	from = std::clamp(
-		from,
-		crl::time(0),
-		std::max(_duration - minimum, crl::time(0)));
-	const auto limit = std::min(from + _maxDuration, _duration);
-	till = std::clamp(till, std::min(from + minimum, limit), limit);
+	const auto range = TrimRust::tdesktop_editor_trim_set(
+		{ _duration, _minDuration, _maxDuration },
+		{ from, till });
+	from = range.from;
+	till = range.till;
 	if (_from == from && _till == till) {
 		return;
 	}
@@ -531,23 +501,13 @@ void TrimTimeline::setSizeLabel(const QString &text) {
 	update();
 }
 
-float64 TrimTimeline::maxZoom() const {
-	const auto span = _trimOnly
-		? std::clamp(
-			_duration / kCompactZoom,
-			kMinSelection,
-			kMinVisibleSpan)
-		: kMinVisibleSpan;
-	return std::max(_duration / float64(span), 1.);
-}
-
 bool TrimTimeline::setVisibleRange(float64 zoom, float64 from) {
-	zoom = std::clamp(zoom, 1., maxZoom());
-	if (zoom < 1. + kZoomSnap) {
-		zoom = 1.;
-	}
-	const auto span = _duration / zoom;
-	from = (zoom > 1.) ? std::clamp(from, 0., _duration - span) : 0.;
+	const auto range = TrimRust::tdesktop_editor_trim_view(
+		_duration,
+		_trimOnly,
+		{ zoom, from });
+	zoom = range.zoom;
+	from = range.from;
 	if (_zoom == zoom && _visibleFrom == from) {
 		return false;
 	}
@@ -569,11 +529,12 @@ void TrimTimeline::zoomBy(float64 factor, int anchorX) {
 	if (strip.width() <= 0 || factor <= 0.) {
 		return;
 	}
-	const auto shift = std::clamp(anchorX - strip.x(), 0, strip.width());
-	const auto anchor = _visibleFrom + shift * visibleSpan() / strip.width();
-	const auto zoom = std::clamp(_zoom * factor, 1., maxZoom());
-	const auto span = _duration / zoom;
-	setVisibleRange(zoom, anchor - shift * span / strip.width());
+	const auto view = TrimRust::tdesktop_editor_trim_zoom(
+		{ _duration, { _zoom, _visibleFrom }, strip.width() },
+		_trimOnly,
+		factor,
+		anchorX - strip.x());
+	setVisibleRange(view.zoom, view.from);
 }
 
 bool TrimTimeline::scrollBy(float64 pixels) {
@@ -584,7 +545,9 @@ bool TrimTimeline::scrollBy(float64 pixels) {
 	}
 	return setVisibleRange(
 		_zoom,
-		_visibleFrom + pixels * visibleSpan() / strip.width());
+		TrimRust::tdesktop_editor_trim_scroll(
+			{ _duration, { _zoom, _visibleFrom }, strip.width() },
+			pixels));
 }
 
 void TrimTimeline::updateEdgeScroll(QPoint position) {
@@ -626,22 +589,13 @@ bool TrimTimeline::edgeScrollStep(crl::time now) {
 }
 
 bool TrimTimeline::grabClamped(bool forward) const {
-	const auto minimum = minSelection();
-	switch (_grab) {
-	case Grab::Left:
-		return forward ? (_from >= _till - minimum) : (_from <= 0);
-	case Grab::Right:
-		return forward ? (_till >= _duration) : (_till <= _from + minimum);
-	case Grab::Head:
-		return forward ? (_cover >= _till) : (_cover <= _from);
-	case Grab::Window:
-		return forward ? (_till >= _duration) : (_from <= 0);
-	case Grab::None:
-	case Grab::Scroll:
-	case Grab::Hint:
-	case Grab::Label: return true;
-	}
-	return true;
+	return !grabMovesSelection()
+		|| TrimRust::tdesktop_editor_trim_drag_clamped(
+			{ _duration, _minDuration, _maxDuration },
+			{ _from, _till },
+			static_cast<TrimRust::Drag>(_grab),
+			_cover,
+			forward);
 }
 
 void TrimTimeline::visibleRangeChanged() {
@@ -690,11 +644,10 @@ void TrimTimeline::updateHints() {
 }
 
 void TrimTimeline::scrollToSelection() {
-	const auto span = visibleSpan();
-	const auto target = (_till - _from <= span)
-		? ((_from + _till) / 2. - span / 2.)
-		: float64(_from);
-	const auto from = std::clamp(target, 0., _duration - span);
+	const auto from = TrimRust::tdesktop_editor_trim_reveal(
+		_duration,
+		_zoom,
+		{ _from, _till });
 	_scrollAnimation.start(
 		[=] { setVisibleRange(_zoom, _scrollAnimation.value(from)); },
 		_visibleFrom,
@@ -753,13 +706,6 @@ TrimTimeline::Grab TrimTimeline::grabAt(
 		return Grab::Scroll;
 	}
 	return Grab::None;
-}
-
-crl::time TrimTimeline::minSelection() const {
-	return std::clamp(
-		std::max(_minDuration, kMinSelection),
-		crl::time(0),
-		_maxDuration);
 }
 
 void TrimTimeline::updateCursor(Grab grab) {
@@ -930,43 +876,35 @@ void TrimTimeline::leaveEventHook(QEvent *e) {
 }
 
 void TrimTimeline::applyGrab(QPoint position) {
+	static_assert(int(Grab::Left) == int(TrimRust::Drag::Left));
+	static_assert(int(Grab::Right) == int(TrimRust::Drag::Right));
+	static_assert(int(Grab::Head) == int(TrimRust::Drag::Head));
+	static_assert(int(Grab::Window) == int(TrimRust::Drag::Window));
+
 	const auto x = position.x() - _grabShift;
 	const auto at = ((_grab == Grab::Left) && (x == xAt(_from)))
 		? _from
 		: ((_grab == Grab::Right) && (x == xAt(_till)))
 		? _till
 		: timeAt(x);
-	const auto minimum = minSelection();
-	switch (_grab) {
-	case Grab::Left: {
-		const auto highest = std::max(_till - minimum, crl::time(0));
-		_from = std::clamp(at, crl::time(0), highest);
-		if (_till - _from > _maxDuration) {
-			_till = _from + _maxDuration;
-		}
-		setCover(std::clamp(_cover, _from, _till), true);
-		_trimChanges.fire_copy(_from);
-		updateHints();
-	} break;
-	case Grab::Right: {
-		const auto lowest = std::min(_from + minimum, _duration);
-		_till = std::clamp(at, lowest, _duration);
-		if (_till - _from > _maxDuration) {
-			_from = _till - _maxDuration;
-		}
-		setCover(std::clamp(_cover, _from, _till), true);
-		_trimChanges.fire_copy(_till);
-		updateHints();
-	} break;
-	case Grab::Head: {
+	if (_grab == Grab::Head) {
 		setCover(std::clamp(at, _from, _till), true);
-	} break;
-	case Grab::Window: {
-		moveWindowTo(at);
-	} break;
-	case Grab::None:
-	case Grab::Scroll:
-	case Grab::Hint: return;
+	} else if (grabMovesSelection()) {
+		const auto range = TrimRust::tdesktop_editor_trim_drag(
+			{ _duration, _minDuration, _maxDuration },
+			{ _from, _till },
+			static_cast<TrimRust::Drag>(_grab),
+			at);
+		if (_grab != Grab::Window || _from != range.from) {
+			const auto right = (_grab == Grab::Right);
+			_from = range.from;
+			_till = range.till;
+			setCover(std::clamp(_cover, _from, _till), true);
+			_trimChanges.fire_copy(right ? _till : _from);
+			updateHints();
+		}
+	} else {
+		return;
 	}
 	update();
 }

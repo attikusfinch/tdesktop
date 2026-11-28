@@ -172,9 +172,9 @@ protected:
 	virtual std::shared_ptr<ItemBase> duplicate(Data data) const = 0;
 private:
 	enum class StickyAnchor {
-		Start,
-		Center,
-		End,
+		Start = 0,
+		Center = 1,
+		End = 2,
 	};
 	struct Sticky {
 		int line = -1;
@@ -183,9 +183,6 @@ private:
 		[[nodiscard]] bool valid() const {
 			return line >= 0;
 		}
-		friend inline bool operator==(
-			const Sticky &,
-			const Sticky &) = default;
 	};
 	struct StickyAxis {
 		Sticky current;
@@ -218,11 +215,10 @@ private:
 	void applyStickyPosition();
 	void notifyStickyGuides();
 	[[nodiscard]] QRectF stickyBounds() const;
-	[[nodiscard]] Sticky computeSticky(Qt::Orientation orientation) const;
-	[[nodiscard]] float64 stickyShift(
+	[[nodiscard]] float64 stickyOffset(
 		Qt::Orientation orientation,
-		Sticky sticky) const;
-	[[nodiscard]] float64 stickyOffset(Qt::Orientation orientation) const;
+		const QRectF &bounds,
+		const QRectF &canvas) const;
 	[[nodiscard]] std::optional<float64> stickyGuide(
 		Qt::Orientation orientation) const;
 
