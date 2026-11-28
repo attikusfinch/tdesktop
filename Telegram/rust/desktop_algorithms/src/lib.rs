@@ -83,6 +83,7 @@ mod message_field;
 mod message_groups;
 mod message_reactions;
 mod message_slices;
+mod message_views;
 mod mosaic_layout;
 mod notify_settings;
 mod peer_colors;
