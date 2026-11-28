@@ -21,6 +21,7 @@ mod payment_actions;
 mod peer_actions;
 mod personal;
 mod poll_todos;
+mod prose_blocks;
 mod reactions;
 mod references;
 mod sessions;
@@ -526,20 +527,6 @@ fn append_rich_text(output: &mut Vec<u8>, depth: usize, mut tree: RichTree<'_>, 
         depth,
         tag.into_iter().chain(fields).chain(extras).chain(suffix),
     );
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn desktop_export_json_rich_object(
-    fields: *const RichField,
-    count: usize,
-    depth: usize,
-    write: Write,
-    context: *mut c_void,
-) {
-    let mut output = Vec::new();
-    let fields = unsafe { borrow(fields, count) };
-    append_object(&mut output, depth, fields.iter().map(RichField::as_value));
-    write(context, output.as_ptr(), output.len());
 }
 
 #[no_mangle]

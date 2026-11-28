@@ -1,4 +1,4 @@
-use super::{append_close_tag, append_escaped, append_open_tag, borrowed, Bytes, Write};
+use super::{append_close_tag, append_open_tag, borrowed, open_div, text_div, Bytes, Write};
 use std::ffi::c_void;
 
 #[repr(C)]
@@ -22,17 +22,6 @@ pub struct StoryEntryRow {
     has_image: bool,
 }
 
-fn open_div(output: &mut Vec<u8>, class: &[u8], depth: usize) {
-    append_open_tag(
-        output,
-        b"div",
-        [(b"class".as_slice(), class)],
-        depth,
-        true,
-        false,
-    );
-}
-
 fn open_link(output: &mut Vec<u8>, class: &[u8], href: &[u8], depth: usize) {
     append_open_tag(
         output,
@@ -42,12 +31,6 @@ fn open_link(output: &mut Vec<u8>, class: &[u8], href: &[u8], depth: usize) {
         true,
         false,
     );
-}
-
-fn text_div(output: &mut Vec<u8>, class: &[u8], text: &[u8], depth: usize) {
-    open_div(output, class, depth);
-    append_escaped(output, text);
-    append_close_tag(output, b"</div>\n", depth);
 }
 
 unsafe fn render_row(row: &MediaEntryRow, story: Option<&StoryEntryRow>) -> Vec<u8> {

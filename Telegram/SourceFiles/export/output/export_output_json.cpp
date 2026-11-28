@@ -272,24 +272,6 @@ details::JsonRichField BorrowRichJsonField(const RichJsonField &field) {
 	};
 }
 
-QByteArray SerializeRichObject(
-		Context &context,
-		const std::vector<RichJsonField> &values) {
-	auto fields = std::vector<details::JsonRichField>();
-	fields.reserve(values.size());
-	for (const auto &field : values) {
-		fields.push_back(BorrowRichJsonField(field));
-	}
-	auto result = QByteArray();
-	details::desktop_export_json_rich_object(
-		fields.data(),
-		fields.size(),
-		context.nesting.size(),
-		WriteExportJson,
-		&result);
-	return result;
-}
-
 void AppendRichFileAvailability(
 		std::vector<RichJsonField> &values,
 		const Data::File *file,
@@ -904,42 +886,6 @@ QByteArray SerializeRichMapPoint(
 	return result;
 }
 
-QByteArray RichBlockKindToString(Data::RichBlock::Kind kind) {
-	using Kind = Data::RichBlock::Kind;
-	switch (kind) {
-	case Kind::Unsupported: return "unsupported";
-	case Kind::Heading: return "heading";
-	case Kind::Paragraph: return "paragraph";
-	case Kind::Footer: return "footer";
-	case Kind::Thinking: return "thinking";
-	case Kind::AuthorDate: return "author_date";
-	case Kind::Code: return "code";
-	case Kind::Divider: return "divider";
-	case Kind::Anchor: return "anchor";
-	case Kind::List: return "list";
-	case Kind::Quote: return "quote";
-	case Kind::Photo: return "photo";
-	case Kind::Video: return "video";
-	case Kind::Cover: return "cover";
-	case Kind::Embed: return "embed";
-	case Kind::EmbedPost: return "embed_post";
-	case Kind::Collage: return "collage";
-	case Kind::Slideshow: return "slideshow";
-	case Kind::Channel: return "channel";
-	case Kind::Audio: return "audio";
-	case Kind::File: return "file";
-	case Kind::Math: return "math";
-	case Kind::Table: return "table";
-	case Kind::Details: return "details";
-	case Kind::RelatedArticles: return "related_articles";
-	case Kind::Map: return "map";
-	case Kind::InputMap: return "input_map";
-	case Kind::ButtonRow: return "button_row";
-	case Kind::Unknown: return "unsupported";
-	}
-	Unexpected("Kind in RichBlock::Kind.");
-}
-
 QByteArray SerializeRichEmbed(
 		RichSerializeContext &context,
 		const Data::RichBlock &data) {
@@ -1026,26 +972,26 @@ QByteArray SerializeRichBlock(
 		RichSerializeContext &context,
 		const Data::RichBlock &data) {
 	using Kind = Data::RichBlock::Kind;
-	auto values = std::vector<RichJsonField>();
-	if (data.kind != Kind::Embed
-		&& data.kind != Kind::EmbedPost
-		&& data.kind != Kind::List
-		&& data.kind != Kind::Quote
-		&& data.kind != Kind::Table
-		&& data.kind != Kind::Details
-		&& data.kind != Kind::Photo
-		&& data.kind != Kind::Video
-		&& data.kind != Kind::Audio
-		&& data.kind != Kind::File
-		&& data.kind != Kind::Cover
-		&& data.kind != Kind::Collage
-		&& data.kind != Kind::Slideshow
-		&& data.kind != Kind::Map
-		&& data.kind != Kind::InputMap) {
-		values.emplace_back(
-			"type",
-			SerializeString(RichBlockKindToString(data.kind)));
-	}
+	using ProseKind = details::JsonProseBlockKind;
+	const auto encode = [&](
+			ProseKind kind,
+			const QByteArray &first = {},
+			const QByteArray &second = {},
+			const QByteArray &third = {}) {
+		const auto block = details::JsonProseBlock{
+			.first = BorrowJsonBytes(first),
+			.second = BorrowJsonBytes(second),
+			.third = BorrowJsonBytes(third),
+			.kind = kind,
+		};
+		auto result = QByteArray();
+		details::desktop_export_json_prose_block(
+			&block,
+			context.json.nesting.size() - 1,
+			WriteExportJson,
+			&result);
+		return result;
+	};
 	{
 		context.json.nesting.push_back(Context::kObject);
 		const auto guard = gsl::finally([&] {
@@ -1053,48 +999,39 @@ QByteArray SerializeRichBlock(
 		});
 		switch (data.kind) {
 		case Kind::Unsupported:
-			values.emplace_back(
-				"source_type",
-				SerializeString("page_block_unsupported"));
-			values.emplace_back("unsupported", "true");
-			break;
-		case Kind::Heading:
-			values.emplace_back(
-				"level",
-				Data::NumberToString(data.headingLevel));
-			values.emplace_back(
-				"text",
-				SerializeRichText(context, data.text));
-			break;
+			return encode(ProseKind::Unsupported);
+		case Kind::Heading: {
+			const auto level = Data::NumberToString(data.headingLevel);
+			const auto text = SerializeRichText(context, data.text);
+			return encode(ProseKind::Heading, level, text);
+		}
 		case Kind::Paragraph:
+			return encode(
+				ProseKind::Paragraph,
+				SerializeRichText(context, data.text));
 		case Kind::Footer:
+			return encode(
+				ProseKind::Footer,
+				SerializeRichText(context, data.text));
 		case Kind::Thinking:
-			values.emplace_back(
-				"text",
+			return encode(
+				ProseKind::Thinking,
 				SerializeRichText(context, data.text));
-			break;
-		case Kind::AuthorDate:
-			values.emplace_back(
-				"author",
-				SerializeRichText(context, data.text));
-			values.emplace_back("date", SerializeDate(data.date));
-			values.emplace_back(
-				"date_unixtime",
-				SerializeDateRaw(data.date));
-			break;
+		case Kind::AuthorDate: {
+			const auto author = SerializeRichText(context, data.text);
+			const auto date = LocalIsoDate(data.date);
+			const auto unixtime = QString::number(data.date).toUtf8();
+			return encode(ProseKind::AuthorDate, author, date, unixtime);
+		}
 		case Kind::Code:
-			values.emplace_back(
-				"text",
-				SerializeRichText(context, data.text));
-			values.emplace_back(
-				"language",
-				SerializeString(data.language));
-			break;
+			return encode(
+				ProseKind::Code,
+				SerializeRichText(context, data.text),
+				data.language);
 		case Kind::Divider:
-			break;
+			return encode(ProseKind::Divider);
 		case Kind::Anchor:
-			values.emplace_back("name", SerializeString(data.name));
-			break;
+			return encode(ProseKind::Anchor, data.name);
 		case Kind::List: {
 			const auto items = SerializeRichListItems(context, data.listItems);
 			const auto block = details::JsonListBlock{
@@ -1198,10 +1135,9 @@ QByteArray SerializeRichBlock(
 			return result;
 		}
 		case Kind::Channel:
-			values.emplace_back(
-				"channel",
+			return encode(
+				ProseKind::Channel,
 				SerializeRichChannel(context, data.channel));
-			break;
 		case Kind::Video:
 		case Kind::Audio:
 		case Kind::File: {
@@ -1239,8 +1175,7 @@ QByteArray SerializeRichBlock(
 			return result;
 		}
 		case Kind::Math:
-			values.emplace_back("formula", SerializeString(data.formula));
-			break;
+			return encode(ProseKind::Math, data.formula);
 		case Kind::Table: {
 			const auto title = SerializeRichText(context, data.text);
 			const auto rows = SerializeRichTableRows(context, data.tableRows);
@@ -1275,16 +1210,13 @@ QByteArray SerializeRichBlock(
 				&result);
 			return result;
 		}
-		case Kind::RelatedArticles:
-			values.emplace_back(
-				"title",
-				SerializeRichText(context, data.text));
-			values.emplace_back(
-				"articles",
-				SerializeRichRelatedArticles(
-					context,
-					data.relatedArticles));
-			break;
+		case Kind::RelatedArticles: {
+			const auto title = SerializeRichText(context, data.text);
+			const auto articles = SerializeRichRelatedArticles(
+				context,
+				data.relatedArticles);
+			return encode(ProseKind::RelatedArticles, title, articles);
+		}
 		case Kind::Map:
 		case Kind::InputMap: {
 			const auto geo = SerializeRichMapPoint(context, data.mapPoint);
@@ -1308,24 +1240,17 @@ QByteArray SerializeRichBlock(
 				&result);
 			return result;
 		}
-		case Kind::ButtonRow:
-			values.emplace_back(
-				"alignment",
-				SerializeString(Data::RichButtonAlignmentToString(
-					data.buttonAlignment)));
-			values.emplace_back(
-				"buttons",
-				SerializeRichButtons(context, data.buttons));
-			break;
+		case Kind::ButtonRow: {
+			const auto alignment = Data::RichButtonAlignmentToString(
+				data.buttonAlignment);
+			const auto buttons = SerializeRichButtons(context, data.buttons);
+			return encode(ProseKind::ButtonRow, alignment, buttons);
+		}
 		case Kind::Unknown:
-			values.emplace_back(
-				"source_type",
-				SerializeString("unknown"));
-			values.emplace_back("unsupported", "true");
-			break;
+			return encode(ProseKind::Unknown);
 		}
 	}
-	return SerializeRichObject(context.json, values);
+	Unexpected("Kind in RichBlock::Kind.");
 }
 
 QByteArray SerializeRichBlocks(
