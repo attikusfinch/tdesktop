@@ -9,6 +9,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "media/audio/media_audio.h"
 #include "media/player/media_player_progress_rust.h"
+#include "media/view/media_view_playback_progress_rust.h"
 
 namespace Media {
 namespace View {
@@ -49,23 +50,23 @@ void PlaybackProgress::updateState(
 	}
 
 	const auto position = samples.position;
-	const auto animatedProgress =
-		PlayerProgressRust::tdesktop_player_progress_animation_target(
-			position,
+	if (PlaybackProgressRust::tdesktop_media_playback_progress_changed(
 			length,
-			state.frequency,
-			kPlaybackAnimationDurationMs);
-	if (length != _length || position != _position || wasInLoadingState) {
-		const auto animated = length
-			&& _length
-			&& (animatedProgress > value())
-			&& (position > _position)
-			&& (position < _position + state.frequency);
-		if (animated) {
-			setValue(animatedProgress, animated);
-		} else {
-			setValue(samples.progress, animated);
-		}
+			_length,
+			position,
+			_position,
+			wasInLoadingState)) {
+		const auto target =
+			PlaybackProgressRust::tdesktop_media_playback_progress_target(
+				length,
+				_length,
+				position,
+				_position,
+				state.frequency,
+				kPlaybackAnimationDurationMs,
+				value(),
+				samples.progress);
+		setValue(target.value, target.animated);
 		_position = position;
 		_length = length;
 	}
@@ -103,26 +104,37 @@ void PlaybackProgress::setValue(float64 value, bool animated) {
 }
 
 void PlaybackProgress::setAvailableTill(float64 value) {
-	const auto current = a_availableTill.current();
-	if (value > current && current > 0.) {
+	using PlaybackProgressRust::AvailableUpdate;
+	const auto update =
+		PlaybackProgressRust::tdesktop_media_playback_progress_available_update(
+			value,
+			a_availableTill.current(),
+			a_value.current());
+	switch (update) {
+	case AvailableUpdate::Retarget:
 		availableTillAnimationCallback(crl::now());
 		a_availableTill.start(value);
 		_availableTillAnimation.start();
-	} else if (value > a_value.current()) {
+		break;
+	case AvailableUpdate::StartFromProgress:
 		a_availableTill = anim::value(a_value.current(), value);
 		_availableTillAnimation.start();
-	} else {
+		break;
+	case AvailableUpdate::Clear:
 		a_availableTill = anim::value(-1., -1.);
 		_availableTillAnimation.stop();
+		break;
 	}
 	emitUpdatedValue();
 }
 
 bool PlaybackProgress::valueAnimationCallback(float64 now) {
-	const auto time = (now - _valueAnimation.started());
-	const auto dt = anim::Disabled()
-		? 1.
-		: (time / kPlaybackAnimationDurationMs);
+	const auto dt =
+		PlaybackProgressRust::tdesktop_media_playback_progress_fraction(
+			now,
+			_valueAnimation.started(),
+			kPlaybackAnimationDurationMs,
+			anim::Disabled());
 	if (dt >= 1.) {
 		a_value.finish();
 	} else {
@@ -133,10 +145,12 @@ bool PlaybackProgress::valueAnimationCallback(float64 now) {
 }
 
 bool PlaybackProgress::availableTillAnimationCallback(float64 now) {
-	const auto time = now - _availableTillAnimation.started();
-	const auto dt = anim::Disabled()
-		? 1.
-		: (time / kPlaybackAnimationDurationMs);
+	const auto dt =
+		PlaybackProgressRust::tdesktop_media_playback_progress_fraction(
+			now,
+			_availableTillAnimation.started(),
+			kPlaybackAnimationDurationMs,
+			anim::Disabled());
 	if (dt >= 1.) {
 		a_availableTill.finish();
 	} else {
