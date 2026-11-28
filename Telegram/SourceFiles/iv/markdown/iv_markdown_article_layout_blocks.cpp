@@ -7,6 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "iv/markdown/iv_markdown_article_layout_blocks.h"
 
+#include "iv/markdown/iv_markdown_article_table_layout_bridge.h"
 #include "iv/markdown/iv_markdown_article_text.h"
 #include "iv/markdown/iv_markdown_media_block.h"
 #include "iv/markdown/iv_markdown_prepare_links.h"
@@ -311,90 +312,6 @@ void BuildOrReuseCachedTextLeaf(
 	return result;
 }
 
-[[nodiscard]] int TableSpanWidth(
-		const std::vector<int> &columnWidths,
-		int column,
-		int colspan,
-		int border) {
-	const auto from = std::clamp(column, 0, int(columnWidths.size()));
-	const auto to = std::clamp(column + colspan, 0, int(columnWidths.size()));
-	if (from >= to) {
-		return 0;
-	}
-	auto result = 0;
-	for (auto current = from; current != to; ++current) {
-		result += columnWidths[current];
-	}
-	return result + std::max(to - from - 1, 0) * border;
-}
-
-[[nodiscard]] int TableSpanHeight(
-		const std::vector<int> &rowHeights,
-		int row,
-		int rowspan,
-		int border) {
-	const auto from = std::clamp(row, 0, int(rowHeights.size()));
-	const auto to = std::clamp(row + rowspan, 0, int(rowHeights.size()));
-	if (from >= to) {
-		return 0;
-	}
-	auto result = 0;
-	for (auto current = from; current != to; ++current) {
-		result += rowHeights[current];
-	}
-	return result + std::max(to - from - 1, 0) * border;
-}
-
-void DistributeSizeDeficits(
-		std::vector<int> *sizes,
-		std::vector<int> deficits,
-		int *extra) {
-	auto remaining = 0;
-	for (const auto deficit : deficits) {
-		remaining += std::max(deficit, 0);
-	}
-	while (*extra > 0 && remaining > 0) {
-		auto active = 0;
-		for (const auto deficit : deficits) {
-			if (deficit > 0) {
-				++active;
-			}
-		}
-		if (!active) {
-			break;
-		}
-		const auto step = std::max(*extra / active, 1);
-		for (auto i = 0, count = int(deficits.size()); i != count && *extra > 0; ++i) {
-			if (deficits[i] <= 0) {
-				continue;
-			}
-			const auto delta = std::min({ deficits[i], step, *extra });
-			(*sizes)[i] += delta;
-			deficits[i] -= delta;
-			remaining -= delta;
-			*extra -= delta;
-		}
-	}
-}
-
-void DistributeSpanDelta(
-		std::vector<int> *sizes,
-		int from,
-		int to,
-		int delta) {
-	from = std::clamp(from, 0, int(sizes->size()));
-	to = std::clamp(to, 0, int(sizes->size()));
-	while (delta > 0 && from < to) {
-		const auto active = to - from;
-		const auto step = std::max(delta / active, 1);
-		for (auto i = from; i != to && delta > 0; ++i) {
-			const auto current = std::min(step, delta);
-			(*sizes)[i] += current;
-			delta -= current;
-		}
-	}
-}
-
 [[nodiscard]] QMargins TableCellPadding(
 		bool compact,
 		const style::Markdown &st) {
@@ -434,132 +351,6 @@ struct TableRowGeometryData {
 	std::vector<TableCellGeometryData> cells;
 	bool header = false;
 };
-
-struct TableSpannedCellGeometryData {
-	int row = 0;
-	TableCellGeometryData *cell = nullptr;
-};
-
-[[nodiscard]] std::vector<int> ComputeTableColumnWidths(
-		std::vector<TableRowGeometryData> &rows,
-		int columnCount,
-		int width,
-		const style::Markdown &st,
-		bool bordered,
-		bool *overflowed) {
-	const auto &padding = st.table.cellPadding;
-	const auto border = TableBorder(bordered, st);
-	auto constraints = std::vector<TableCellMinimumWidthConstraint>();
-	for (auto &row : rows) {
-		for (auto &cellData : row.cells) {
-			if (!cellData.cell || cellData.minimumWidth <= 0) {
-				continue;
-			}
-			constraints.push_back({
-				.column = cellData.cell->column,
-				.colspan = cellData.cell->colspan,
-				.minimumWidth = TableCellConstraintWidth(
-					cellData.minimumWidth,
-					cellData.preferredWidth,
-					st),
-			});
-		}
-	}
-	auto result = ComputeTableColumnMinimumWidths(
-		std::move(constraints),
-		columnCount,
-		st,
-		bordered);
-	auto singleColumnDeficits = std::vector<int>(std::max(columnCount, 0), 0);
-	auto spannedCells = std::vector<TableSpannedCellGeometryData>();
-	for (auto row = 0, rowCount = int(rows.size()); row != rowCount; ++row) {
-		for (auto &cellData : rows[row].cells) {
-			if (!cellData.cell) {
-				continue;
-			}
-			const auto from = std::clamp(cellData.cell->column, 0, columnCount);
-			const auto to = std::clamp(
-				cellData.cell->column + cellData.cell->colspan,
-				0,
-				columnCount);
-			if (from >= to) {
-				continue;
-			}
-			const auto preferredWidth = cellData.preferredWidth
-				+ padding.left()
-				+ padding.right();
-			if ((to - from) == 1) {
-				singleColumnDeficits[from] = std::max(
-					singleColumnDeficits[from],
-					preferredWidth - result[from]);
-			} else {
-				spannedCells.push_back({ row, &cellData });
-			}
-		}
-	}
-
-	const auto availableWidth = std::max(width, 1);
-	const auto minimumGridWidth = (columnCount > 0)
-		? TableGridWidth(result, st, bordered)
-		: TableMinimumGridWidth(columnCount, st, bordered);
-	*overflowed = (minimumGridWidth > availableWidth);
-	if (*overflowed || !columnCount) {
-		return result;
-	}
-
-	auto extra = availableWidth - minimumGridWidth;
-	DistributeSizeDeficits(&result, std::move(singleColumnDeficits), &extra);
-	std::sort(
-		spannedCells.begin(),
-		spannedCells.end(),
-		[](const TableSpannedCellGeometryData &a,
-				const TableSpannedCellGeometryData &b) {
-			const auto aSpan = a.cell ? a.cell->cell->colspan : 0;
-			const auto bSpan = b.cell ? b.cell->cell->colspan : 0;
-			return (aSpan < bSpan)
-				|| ((aSpan == bSpan) && (a.row < b.row))
-				|| ((aSpan == bSpan)
-					&& (a.row == b.row)
-					&& a.cell
-					&& b.cell
-					&& (a.cell->cell->column < b.cell->cell->column));
-		});
-	for (const auto &spanned : spannedCells) {
-		if (!spanned.cell || !spanned.cell->cell || extra <= 0) {
-			break;
-		}
-		const auto from = std::clamp(spanned.cell->cell->column, 0, columnCount);
-		const auto to = std::clamp(
-			spanned.cell->cell->column + spanned.cell->cell->colspan,
-			0,
-			columnCount);
-		if (from >= to) {
-			continue;
-		}
-		const auto preferredWidth = spanned.cell->preferredWidth
-			+ padding.left()
-			+ padding.right();
-		const auto currentWidth = TableSpanWidth(
-			result,
-			from,
-			to - from,
-			border);
-		const auto delta = std::min(
-			std::max(preferredWidth - currentWidth, 0),
-			extra);
-		DistributeSpanDelta(&result, from, to, delta);
-		extra -= delta;
-	}
-
-	if (extra > 0) {
-		const auto base = extra / columnCount;
-		const auto tail = extra % columnCount;
-		for (auto column = 0; column != columnCount; ++column) {
-			result[column] += base + ((column < tail) ? 1 : 0);
-		}
-	}
-	return result;
-}
 
 void SetSimpleMarkedTextLeaf(
 		Ui::Text::String *leaf,
@@ -1916,17 +1707,18 @@ std::vector<int> ComputeTableColumnMinimumWidths(
 		int columnCount,
 		const style::Markdown &st,
 		bool bordered) {
-	// Fully empty columns may shrink below st.table.minColumnWidth,
-	// to the cell padding and some non-zero content width.
+	// Keep the original ordering of equivalent span keys. Applying two
+	// deficits to the same span can round differently from applying one.
 	const auto &padding = st.table.cellPadding;
 	const auto emptyMinimum = padding.left()
 		+ padding.right()
 		+ std::max(st.table.bodyStyle.font->spacew, 1);
-	auto result = std::vector<int>(std::max(columnCount, 0), emptyMinimum);
+	auto result = std::vector<int>(std::max(columnCount, 0));
 	if (result.empty()) {
 		return result;
 	}
-	const auto border = TableBorder(bordered, st);
+	auto inputs = std::vector<ArticleTableLayoutBridge::Minimum>();
+	inputs.reserve(constraints.size());
 	auto spanned = std::vector<TableCellMinimumWidthConstraint>();
 	for (const auto &constraint : constraints) {
 		const auto from = std::clamp(constraint.column, 0, columnCount);
@@ -1934,11 +1726,13 @@ std::vector<int> ComputeTableColumnMinimumWidths(
 			constraint.column + constraint.colspan,
 			0,
 			columnCount);
-		if (from >= to) {
-			continue;
-		} else if ((to - from) == 1) {
-			result[from] = std::max(result[from], constraint.minimumWidth);
-		} else {
+		if (to - from == 1) {
+			inputs.push_back({
+				constraint.column,
+				constraint.colspan,
+				constraint.minimumWidth,
+			});
+		} else if (to - from > 1) {
 			spanned.push_back(constraint);
 		}
 	}
@@ -1951,21 +1745,19 @@ std::vector<int> ComputeTableColumnMinimumWidths(
 				|| ((a.colspan == b.colspan) && (a.column < b.column));
 		});
 	for (const auto &constraint : spanned) {
-		const auto from = std::clamp(constraint.column, 0, columnCount);
-		const auto to = std::clamp(
-			constraint.column + constraint.colspan,
-			0,
-			columnCount);
-		const auto current = TableSpanWidth(
-			result,
-			from,
-			to - from,
-			border);
-		const auto deficit = constraint.minimumWidth - current;
-		if (deficit > 0) {
-			DistributeSpanDelta(&result, from, to, deficit);
-		}
+		inputs.push_back({
+			constraint.column,
+			constraint.colspan,
+			constraint.minimumWidth,
+		});
 	}
+	ArticleTableLayoutBridge::iv_article_table_minimum_columns(
+		inputs.data(),
+		inputs.size(),
+		emptyMinimum,
+		TableBorder(bordered, st),
+		result.data(),
+		result.size());
 	return result;
 }
 
@@ -4042,41 +3834,54 @@ LaidOutBlock LayoutGroupedMediaBlock(
 		}
 		rows.push_back(std::move(row));
 	}
-	block->tableColumnWidths = ComputeTableColumnWidths(
-		rows,
+	auto constraints = std::vector<TableCellMinimumWidthConstraint>();
+	auto cells = std::vector<ArticleTableLayoutBridge::Cell>();
+	for (auto rowIndex = 0, rowCount = int(rows.size()); rowIndex != rowCount; ++rowIndex) {
+		for (const auto &cellData : rows[rowIndex].cells) {
+			const auto &cell = *cellData.cell;
+			cells.push_back({
+				.row = rowIndex,
+				.column = cell.column,
+				.rowspan = cell.rowspan,
+				.colspan = cell.colspan,
+				.preferredWidth = cellData.preferredWidth,
+				.height = 0,
+			});
+			if (cellData.minimumWidth > 0) {
+				constraints.push_back({
+					.column = cell.column,
+					.colspan = cell.colspan,
+					.minimumWidth = TableCellConstraintWidth(
+						cellData.minimumWidth,
+						cellData.preferredWidth,
+						st),
+				});
+			}
+		}
+	}
+	block->tableColumnWidths = ComputeTableColumnMinimumWidths(
+		std::move(constraints),
 		columnCount,
-		layoutWidth,
 		st,
-		block->tableBordered,
-		&block->overflowed);
+		block->tableBordered);
 	const auto padding = TableCellPadding(prepared.tableCompact, st);
 	const auto border = TableBorder(block->tableBordered, st);
 	block->tableBorder = border;
-	auto tableWidth = border;
-	for (const auto columnWidth : block->tableColumnWidths) {
-		tableWidth += columnWidth + border;
-	}
-	auto columnLefts = std::vector<int>(columnCount, left + border);
-	auto x = left + border;
-	for (auto column = 0; column != columnCount; ++column) {
-		columnLefts[column] = x;
-		x += block->tableColumnWidths[column] + border;
-	}
-	auto rowHeights = std::vector<int>(rows.size(), 0);
-	auto rowSpans = std::vector<TableSpannedCellGeometryData>();
-	for (auto rowIndex = 0, rowCount = int(rows.size()); rowIndex != rowCount; ++rowIndex) {
-		for (auto &cellData : rows[rowIndex].cells) {
-			if (!cellData.cell) {
-				continue;
-			}
-			const auto spanWidth = TableSpanWidth(
-				block->tableColumnWidths,
-				cellData.cell->column,
-				cellData.cell->colspan,
-				border);
-			cellData.cell->textWidth = std::max(
-				spanWidth - padding.left() - padding.right(),
-				1);
+	auto cellWidths = std::vector<ArticleTableLayoutBridge::CellWidth>(
+		cells.size());
+	const auto tableWidth = ArticleTableLayoutBridge::iv_article_table_columns(
+		cells.data(),
+		cells.size(),
+		layoutWidth,
+		padding.left() + padding.right(),
+		border,
+		block->tableColumnWidths.data(),
+		block->tableColumnWidths.size(),
+		cellWidths.data());
+	auto cellOffset = size_t(0);
+	for (auto &row : rows) {
+		for (auto &cellData : row.cells) {
+			cellData.cell->textWidth = cellWidths[cellOffset].textWidth;
 			const auto &textStyle = TableCellTextStyle(*cellData.cell, st);
 			const auto &displayLeaf = cellData.usePlaceholder
 				? cellData.cell->placeholderLeaf
@@ -4092,49 +3897,21 @@ LaidOutBlock LayoutGroupedMediaBlock(
 			cellData.textHeight = ResolveEditableHeight(
 				naturalTextHeight,
 				context);
-			const auto outerHeight = cellData.textHeight
+			cells[cellOffset++].height = cellData.textHeight
 				+ padding.top()
 				+ padding.bottom();
-			if (cellData.cell->rowspan == 1) {
-				rowHeights[rowIndex] = std::max(rowHeights[rowIndex], outerHeight);
-			} else {
-				rowSpans.push_back({ rowIndex, &cellData });
-			}
 		}
 	}
-	std::sort(
-		rowSpans.begin(),
-		rowSpans.end(),
-		[](const TableSpannedCellGeometryData &a,
-				const TableSpannedCellGeometryData &b) {
-			const auto aSpan = a.cell ? a.cell->cell->rowspan : 0;
-			const auto bSpan = b.cell ? b.cell->cell->rowspan : 0;
-			return (aSpan < bSpan)
-				|| ((aSpan == bSpan) && (a.row < b.row))
-				|| ((aSpan == bSpan)
-					&& (a.row == b.row)
-					&& a.cell
-					&& b.cell
-					&& (a.cell->cell->column < b.cell->cell->column));
-		});
-	for (const auto &spanned : rowSpans) {
-		if (!spanned.cell || !spanned.cell->cell) {
-			continue;
-		}
-		const auto outerHeight = spanned.cell->textHeight
-			+ padding.top()
-			+ padding.bottom();
-		const auto currentHeight = TableSpanHeight(
-			rowHeights,
-			spanned.row,
-			spanned.cell->cell->rowspan,
-			border);
-		DistributeSpanDelta(
-			&rowHeights,
-			spanned.row,
-			spanned.row + spanned.cell->cell->rowspan,
-			std::max(outerHeight - currentHeight, 0));
-	}
+	auto rowHeights = std::vector<int>(rows.size());
+	auto cellHeights = std::vector<int>(cells.size());
+	ArticleTableLayoutBridge::iv_article_table_rows(
+		cells.data(),
+		cells.size(),
+		border,
+		rowHeights.data(),
+		rowHeights.size(),
+		cellHeights.data());
+	cellOffset = 0;
 	auto y = tableTop + border;
 	for (auto rowIndex = 0, rowCount = int(rows.size()); rowIndex != rowCount; ++rowIndex) {
 		auto &rowData = rows[rowIndex];
@@ -4151,21 +3928,11 @@ LaidOutBlock LayoutGroupedMediaBlock(
 				cellIndex != cellCount;
 				++cellIndex) {
 			const auto &cellData = rowData.cells[cellIndex];
-			if (!cellData.cell) {
-				continue;
-			}
 			auto &cell = *cellData.cell;
-			const auto column = std::clamp(cell.column, 0, columnCount - 1);
-			const auto spanWidth = TableSpanWidth(
-				block->tableColumnWidths,
-				cell.column,
-				cell.colspan,
-				border);
-			const auto spanHeight = TableSpanHeight(
-				rowHeights,
-				rowIndex,
-				cell.rowspan,
-				border);
+			const auto &cellWidth = cellWidths[cellOffset];
+			const auto cellLeft = left + cellWidth.left;
+			const auto spanWidth = cellWidth.width;
+			const auto spanHeight = cellHeights[cellOffset++];
 			const auto cellTop = y;
 			const auto contentHeight = std::max(
 				spanHeight - padding.top() - padding.bottom(),
@@ -4185,12 +3952,12 @@ LaidOutBlock LayoutGroupedMediaBlock(
 				break;
 			}
 			cell.logicalOuter = QRect(
-				columnLefts[column],
+				cellLeft,
 				cellTop,
 				spanWidth,
 				spanHeight);
 			cell.logicalTextRect = QRect(
-				columnLefts[column] + padding.left(),
+				cellLeft + padding.left(),
 				textTop,
 				cell.textWidth,
 				cellData.textHeight);
