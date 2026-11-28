@@ -34,9 +34,6 @@ public:
 	not_null<HistoryItem*> findItemToEdit(not_null<HistoryItem*> item) const;
 
 private:
-	HistoryItemsList::const_iterator findPositionForItem(
-		const HistoryItemsList &group,
-		not_null<HistoryItem*> item);
 	void refreshViews(const HistoryItemsList &items);
 
 	not_null<Session*> _data;

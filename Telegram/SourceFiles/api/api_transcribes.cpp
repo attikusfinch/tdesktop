@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "api/api_transcribes.h"
 
+#include "api/api_transcribes_bridge.h"
+
 #include "api/api_text_entities.h"
 #include "apiwrap.h"
 #include "data/data_channel.h"
@@ -23,6 +25,31 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "spellcheck/spellcheck_types.h"
 
 namespace Api {
+
+using namespace TranscribesBridge;
+
+namespace {
+
+void NotifyTranscription(
+		not_null<HistoryItem*> item,
+		bool roundview,
+		not_null<Main::Session*> session) {
+	struct Context {
+		not_null<HistoryItem*> item;
+		not_null<Main::Session*> session;
+	};
+	auto context = Context{ item, session };
+	tdesktop_transcribe_notify(roundview, &context, [](void *opaque, bool view) {
+		const auto &context = *static_cast<Context*>(opaque);
+		if (view) {
+			context.session->data().requestItemViewRefresh(context.item);
+		} else {
+			context.session->data().requestItemResize(context.item);
+		}
+	});
+}
+
+} // namespace
 
 Transcribes::Transcribes(not_null<ApiWrap*> api)
 : _session(&api->session())
@@ -58,7 +85,10 @@ void Transcribes::rate(not_null<HistoryItem*> item, bool isGood) {
 bool Transcribes::freeFor(not_null<HistoryItem*> item) const {
 	if (const auto channel = item->history()->peer->asMegagroup()) {
 		const auto owner = &channel->owner();
-		return channel->levelHint() >= owner->groupFreeTranscribeLevel();
+		const auto level = channel->levelHint();
+		return tdesktop_transcribe_group_free(
+			level,
+			owner->groupFreeTranscribeLevel());
 	}
 	return false;
 }
@@ -71,13 +101,13 @@ bool Transcribes::trialsSupport() {
 		const auto until = _session->appConfig().get<int>(
 			u"transcribe_audio_trial_cooldown_until"_q,
 			0);
-		_trialsSupport = (count > 0) || (until > 0);
+		_trialsSupport = tdesktop_transcribe_trials_supported(count, until);
 	}
 	return *_trialsSupport;
 }
 
 TimeId Transcribes::trialsRefreshAt() {
-	if (_trialsRefreshAt < 0) {
+	if (tdesktop_transcribe_read_trial_config(_trialsRefreshAt)) {
 		_trialsRefreshAt = _session->appConfig().get<int>(
 			u"transcribe_audio_trial_cooldown_until"_q,
 			0);
@@ -86,19 +116,19 @@ TimeId Transcribes::trialsRefreshAt() {
 }
 
 int Transcribes::trialsCount() {
-	if (_trialsCount < 0) {
+	if (tdesktop_transcribe_read_trial_config(_trialsCount)) {
 		_trialsCount = _session->appConfig().get<int>(
 			u"transcribe_audio_trial_weekly_number"_q,
 			-1);
-		return std::max(_trialsCount, 0);
+		return tdesktop_transcribe_configured_count(_trialsCount);
 	}
 	return _trialsCount;
 }
 
 crl::time Transcribes::trialsMaxLengthMs() const {
-	return 1000 * _session->appConfig().get<int>(
+	return tdesktop_transcribe_duration_ms(_session->appConfig().get<int>(
 		u"transcribe_audio_trial_duration_max"_q,
-		300);
+		300));
 }
 
 void Transcribes::toggle(not_null<HistoryItem*> item) {
@@ -107,12 +137,10 @@ void Transcribes::toggle(not_null<HistoryItem*> item) {
 	if (i == _map.end()) {
 		load(item);
 		_session->data().requestItemResize(item);
-	} else if (!i->second.requestId) {
-		i->second.shown = !i->second.shown;
-		if (i->second.roundview) {
-			_session->data().requestItemViewRefresh(item);
-		}
-		_session->data().requestItemResize(item);
+	} else if (tdesktop_transcribe_toggle(
+			i->second.requestId,
+			&i->second.shown)) {
+		NotifyTranscription(item, i->second.roundview, _session);
 	}
 }
 
@@ -126,7 +154,7 @@ void Transcribes::toggleSummary(not_null<HistoryItem*> item) {
 		if (entry.result.empty()) {
 			summarize(item);
 		} else {
-			entry.shown = entry.premiumRequired ? false : !entry.shown;
+			tdesktop_transcribe_toggle_summary(entry.premiumRequired, &entry.shown);
 			_session->data().requestItemResize(item);
 			if (entry.shown) {
 				_session->data().requestItemShowHighlight(item);
@@ -163,15 +191,15 @@ void Transcribes::apply(const MTPDupdateTranscribedAudio &update) {
 	j->second.result = text;
 	j->second.pending = update.is_pending();
 	if (const auto item = _session->data().message(i->second)) {
-		if (j->second.roundview) {
-			_session->data().requestItemViewRefresh(item);
-		}
-		_session->data().requestItemResize(item);
+		NotifyTranscription(item, j->second.roundview, _session);
 	}
 }
 
 void Transcribes::load(not_null<HistoryItem*> item) {
-	if (!item->isHistoryEntry() || item->isLocal()) {
+	const auto historyEntry = item->isHistoryEntry();
+	if (!tdesktop_transcribe_can_request(
+			historyEntry,
+			historyEntry && item->isLocal())) {
 		return;
 	}
 	const auto toggleRound = [](not_null<HistoryItem*> item, Entry &entry) {
@@ -191,24 +219,26 @@ void Transcribes::load(not_null<HistoryItem*> item) {
 	)).done([=](const MTPmessages_TranscribedAudio &result) {
 		const auto &data = result.data();
 
-		{
-			const auto trialsCountChanged = data.vtrial_remains_num()
-				&& (_trialsCount != data.vtrial_remains_num()->v);
-			if (trialsCountChanged) {
-				_trialsCount = data.vtrial_remains_num()->v;
-			}
-			const auto refreshAtChanged = data.vtrial_remains_until_date()
-				&& (_trialsRefreshAt != data.vtrial_remains_until_date()->v);
-			if (refreshAtChanged) {
-				_trialsRefreshAt = data.vtrial_remains_until_date()->v;
-			}
-			if (trialsCountChanged) {
-				ShowTrialTranscribesToast(_trialsCount, _trialsRefreshAt);
-			}
+		const auto trialsCountChanged = data.vtrial_remains_num()
+			&& tdesktop_transcribe_trial_changed(
+				_trialsCount,
+				data.vtrial_remains_num()->v);
+		if (trialsCountChanged) {
+			_trialsCount = data.vtrial_remains_num()->v;
+		}
+		const auto refreshAtChanged = data.vtrial_remains_until_date()
+			&& tdesktop_transcribe_trial_changed(
+				_trialsRefreshAt,
+				data.vtrial_remains_until_date()->v);
+		if (refreshAtChanged) {
+			_trialsRefreshAt = data.vtrial_remains_until_date()->v;
+		}
+		if (trialsCountChanged) {
+			ShowTrialTranscribesToast(_trialsCount, _trialsRefreshAt);
 		}
 
 		auto &entry = _map[id];
-		entry.requestId = 0;
+		tdesktop_transcribe_clear_request(&entry.requestId);
 		entry.pending = data.is_pending();
 		entry.result = qs(data.vtext());
 		_ids.emplace(data.vtranscription_id().v, id);
@@ -218,26 +248,29 @@ void Transcribes::load(not_null<HistoryItem*> item) {
 		}
 	}).fail([=](const MTP::Error &error) {
 		auto &entry = _map[id];
-		entry.requestId = 0;
-		entry.pending = false;
-		entry.failed = true;
-		if (error.type() == u"MSG_VOICE_TOO_LONG"_q) {
-			entry.toolong = true;
-		}
+		tdesktop_transcribe_fail(&entry.requestId, &entry.pending, &entry.failed);
+		tdesktop_transcribe_latch_error(
+			error.type() == u"MSG_VOICE_TOO_LONG"_q,
+			&entry.toolong);
 		if (const auto item = _session->data().message(id)) {
 			toggleRound(item, entry);
 			_session->data().requestItemResize(item);
 		}
 	}).send();
 	auto &entry = _map.emplace(id).first->second;
-	entry.requestId = requestId;
-	entry.shown = true;
-	entry.failed = false;
-	entry.pending = false;
+	tdesktop_transcribe_start(
+		requestId,
+		&entry.requestId,
+		&entry.shown,
+		&entry.failed,
+		&entry.pending);
 }
 
 void Transcribes::summarize(not_null<HistoryItem*> item) {
-	if (!item->isHistoryEntry() || item->isLocal()) {
+	const auto historyEntry = item->isHistoryEntry();
+	if (!tdesktop_transcribe_can_request(
+			historyEntry,
+			historyEntry && item->isLocal())) {
 		return;
 	}
 
@@ -257,9 +290,10 @@ void Transcribes::summarize(not_null<HistoryItem*> item) {
 	)).done([=](const MTPTextWithEntities &result) {
 		const auto &data = result.data();
 		auto &entry = _summaries[id];
-		entry.requestId = 0;
-		entry.loading = false;
-		entry.premiumRequired = false;
+		tdesktop_transcribe_finish_summary(
+			&entry.requestId,
+			&entry.loading,
+			&entry.premiumRequired);
 		entry.languageId = translatedTo;
 		entry.result = TextWithEntities(
 			qs(data.vtext()),
@@ -270,21 +304,27 @@ void Transcribes::summarize(not_null<HistoryItem*> item) {
 		}
 	}).fail([=](const MTP::Error &error) {
 		auto &entry = _summaries[id];
-		if (error.type() == u"SUMMARY_FLOOD_PREMIUM"_q) {
-			entry.premiumRequired = true;
-		}
-		entry.requestId = 0;
-		entry.shown = false;
-		entry.loading = false;
+		tdesktop_transcribe_latch_error(
+			error.type() == u"SUMMARY_FLOOD_PREMIUM"_q,
+			&entry.premiumRequired);
+		tdesktop_transcribe_summary_request(
+			false,
+			0,
+			&entry.requestId,
+			&entry.shown,
+			&entry.loading);
 		if (const auto item = _session->data().message(id)) {
 			_session->data().requestItemTextRefresh(item);
 		}
 	}).send();
 
 	auto &entry = _summaries.emplace(id).first->second;
-	entry.requestId = requestId;
-	entry.shown = true;
-	entry.loading = true;
+	tdesktop_transcribe_summary_request(
+		true,
+		requestId,
+		&entry.requestId,
+		&entry.shown,
+		&entry.loading);
 
 	item->setHasSummaryEntry();
 	_session->data().requestItemResize(item);
