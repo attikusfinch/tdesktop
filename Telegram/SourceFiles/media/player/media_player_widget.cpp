@@ -20,6 +20,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "media/player/media_player_button.h"
 #include "media/player/media_player_dropdown.h"
 #include "media/player/media_player_instance.h"
+#include "media/player/media_player_progress_rust.h"
 #include "media/player/media_player_volume_controller.h"
 #include "media/view/media_view_playback_progress.h"
 #include "platform/platform_specific.h"
@@ -389,10 +390,10 @@ not_null<Ui::RpWidget*> Widget::rightControls() {
 void Widget::handleSeekProgress(float64 progress) {
 	if (!_lastDurationMs) return;
 
-	const auto positionMs = std::clamp(
-		static_cast<crl::time>(progress * _lastDurationMs),
-		crl::time(0),
-		_lastDurationMs);
+	const auto positionMs =
+		PlayerProgressRust::tdesktop_player_progress_seek_position(
+			progress,
+			_lastDurationMs);
 	if (_seekPositionMs != positionMs) {
 		_seekPositionMs = positionMs;
 		updateTimeLabel();
@@ -715,26 +716,28 @@ void Widget::handleSongUpdate(const TrackState &state) {
 }
 
 void Widget::updateTimeText(const TrackState &state) {
-	qint64 display = 0;
 	const auto frequency = state.frequency;
 	const auto document = state.id.audio();
-	if (!IsStoppedOrStopping(state.state)) {
-		display = state.position;
-	} else if (state.length) {
-		display = state.length;
-	} else if (document->song()) {
-		display = (document->duration() * frequency) / 1000;
-	}
-
-	_lastDurationMs = (state.length * 1000LL) / frequency;
+	const auto stoppedOrStopping = IsStoppedOrStopping(state.state);
+	const auto fallbackDurationMs = (stoppedOrStopping
+		&& !state.length
+		&& document->song())
+		? document->duration()
+		: 0;
+	const auto time = PlayerProgressRust::tdesktop_player_progress_time_text(
+		state.position,
+		state.length,
+		frequency,
+		stoppedOrStopping,
+		fallbackDurationMs);
+	_lastDurationMs = time.durationMs;
 
 	if (document->loading()) {
 		const auto progress = document->progress() * 100;
 		_time = QString::number(int(base::SafeRound(progress))) + '%';
 		_playbackSlider->setDisabled(true);
 	} else {
-		display = display / frequency;
-		_time = Ui::FormatDurationText(display);
+		_time = Ui::FormatDurationText(time.displaySeconds);
 		_playbackSlider->setDisabled(false);
 	}
 	if (_seekPositionMs < 0) {

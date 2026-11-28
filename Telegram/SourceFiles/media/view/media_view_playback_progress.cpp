@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "media/view/media_view_playback_progress.h"
 
 #include "media/audio/media_audio.h"
+#include "media/player/media_player_progress_rust.h"
 
 namespace Media {
 namespace View {
@@ -31,20 +32,13 @@ void PlaybackProgress::updateState(
 		float64 loadedTillPercent) {
 	_playing = !Player::IsStopped(state.state);
 	const auto length = state.length;
-	const auto position = Player::IsStoppedAtEnd(state.state)
-		? state.length
-		: Player::IsStoppedOrStopping(state.state)
-		? 0
-		: state.position;
-	const auto receivedTill = (length && state.receivedTill > position)
-		? state.receivedTill
-		: -1;
-	const auto loadedTill = (loadedTillPercent != 0.)
-		? int64(std::floor(loadedTillPercent * length))
-		: -1;
-	const auto availableTill = (length && loadedTill > position)
-		? std::max(receivedTill, loadedTill)
-		: receivedTill;
+	const auto samples = PlayerProgressRust::tdesktop_player_progress_samples(
+		state.position,
+		length,
+		state.receivedTill,
+		loadedTillPercent,
+		Player::IsStoppedAtEnd(state.state),
+		Player::IsStoppedOrStopping(state.state));
 
 	const auto wasInLoadingState = _inLoadingState;
 	if (wasInLoadingState) {
@@ -54,18 +48,13 @@ void PlaybackProgress::updateState(
 		}
 	}
 
-	const auto progress = (position > length)
-		? 1.
-		: length
-		? std::clamp(float64(position) / length, 0., 1.)
-		: 0.;
-	const auto availableTillProgress = (availableTill > position)
-		? std::clamp(float64(availableTill) / length, 0., 1.)
-		: -1.;
-	const auto animatedPosition = position + (state.frequency * kPlaybackAnimationDurationMs / 1000);
-	const auto animatedProgress = length
-		? std::max(float64(animatedPosition) / length, 0.)
-		: 0.;
+	const auto position = samples.position;
+	const auto animatedProgress =
+		PlayerProgressRust::tdesktop_player_progress_animation_target(
+			position,
+			length,
+			state.frequency,
+			kPlaybackAnimationDurationMs);
 	if (length != _length || position != _position || wasInLoadingState) {
 		const auto animated = length
 			&& _length
@@ -75,14 +64,14 @@ void PlaybackProgress::updateState(
 		if (animated) {
 			setValue(animatedProgress, animated);
 		} else {
-			setValue(progress, animated);
+			setValue(samples.progress, animated);
 		}
 		_position = position;
 		_length = length;
 	}
-	if (availableTill != _availableTill) {
-		setAvailableTill(availableTillProgress);
-		_availableTill = availableTill;
+	if (samples.availableTill != _availableTill) {
+		setAvailableTill(samples.availableTillProgress);
+		_availableTill = samples.availableTill;
 	}
 }
 

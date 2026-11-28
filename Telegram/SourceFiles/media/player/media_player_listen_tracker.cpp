@@ -13,10 +13,14 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "main/main_session.h"
 #include "media/audio/media_audio.h"
 
+#include <crl/crl_time.h>
+
 namespace Media::Player {
 namespace {
 
-constexpr auto kReportDurationSecondsMin = TimeId(3);
+extern "C" std::int64_t PlayerListenNow() {
+	return crl::now();
+}
 
 } // namespace
 
@@ -33,42 +37,45 @@ void MusicListenTracker::update(const TrackState &state) {
 		finalize();
 		_document = document;
 		_contextId = state.id.contextId();
-		_listenedMs = 0;
-		_playing = false;
-		_pauseTimer.cancel();
+		apply(ListenEvent::Replace);
 	}
-	const auto stopped = IsStopped(state.state);
-	const auto playing = !stopped && !IsPausedOrPausing(state.state);
-	if (_playing == playing) {
-		return;
-	} else if (!_playing) {
-		_playing = true;
-		_playStartedAt = crl::now();
-		_pauseTimer.cancel();
-	} else {
-		_playing = false;
-		_listenedMs += crl::now() - _playStartedAt;
-		if (stopped) {
-			report();
-		} else {
-			_pauseTimer.callOnce(60 * crl::time(1000));
-		}
-	}
+	apply(IsStopped(state.state)
+		? ListenEvent::Stop
+		: IsPausedOrPausing(state.state)
+		? ListenEvent::Pause
+		: ListenEvent::Play);
 }
 
 void MusicListenTracker::finalize() {
-	if (base::take(_playing)) {
-		_listenedMs += crl::now() - _playStartedAt;
+	apply(ListenEvent::Finalize);
+}
+
+void MusicListenTracker::apply(ListenEvent event) {
+	const auto action = tdesktop_player_listen_update(
+		&_accounting,
+		event,
+		&PlayerListenNow);
+	switch (action) {
+	case ListenAction::None: break;
+	case ListenAction::CancelTimer: _pauseTimer.cancel(); break;
+	case ListenAction::ArmTimer:
+		_pauseTimer.callOnce(60 * crl::time(1000));
+		break;
+	case ListenAction::Report: report(); break;
+	case ListenAction::CancelTimerAndReport:
+		_pauseTimer.cancel();
+		report();
+		break;
 	}
-	_pauseTimer.cancel();
-	report();
 }
 
 void MusicListenTracker::report() {
 	const auto document = base::take(_document);
 	const auto contextId = base::take(_contextId);
-	const auto duration = static_cast<int>(base::take(_listenedMs) / 1000);
-	if (!document || duration < kReportDurationSecondsMin) {
+	const auto duration = tdesktop_player_listen_take_duration(
+		&_accounting,
+		document != nullptr);
+	if (!duration) {
 		return;
 	}
 
