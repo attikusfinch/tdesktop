@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #pragma once
 
 #include "base/flat_map.h"
+#include "editor/editor_crop_rust.h"
 #include "editor/photo_editor_common.h"
 #include "ui/effects/animations.h"
 #include "ui/rp_widget.h"
@@ -57,13 +58,7 @@ private:
 		QPoint point;
 		float64 cropRatio = 0.;
 		QRectF bounds;
-
-		struct Borders {
-			int left = 0;
-			int right = 0;
-			int top = 0;
-			int bottom = 0;
-		} borders;
+		CropRust::Borders borders = {};
 	};
 
 	void paintFrame(QPainter &p);

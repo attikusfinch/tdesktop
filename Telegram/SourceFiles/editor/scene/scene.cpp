@@ -80,6 +80,34 @@ namespace {
 
 using ItemPtr = std::shared_ptr<NumberedItem>;
 
+struct HistoryItem {
+	int number;
+	bool normal;
+	bool undone;
+	bool undoable;
+};
+
+extern "C" size_t tdesktop_editor_history_target(
+	const HistoryItem *items,
+	size_t count,
+	bool redo);
+
+[[nodiscard]] ItemPtr HistoryTarget(const std::vector<ItemPtr> &items, bool redo) {
+	auto entries = std::vector<HistoryItem>();
+	entries.reserve(items.size());
+	for (const auto &item : items) {
+		entries.push_back({
+			item->number(),
+			item->isNormalStatus(),
+			item->isUndidStatus(),
+			item->undoable(),
+		});
+	}
+	const auto index = tdesktop_editor_history_target(
+		entries.data(), entries.size(), redo);
+	return (index < items.size()) ? items[index] : nullptr;
+}
+
 class ItemEraser final : public ItemAction {
 public:
 	struct Target {
@@ -1186,32 +1214,24 @@ bool Scene::hasRedo() const {
 }
 
 void Scene::performUndo() {
-	const auto filtered = items(Qt::DescendingOrder);
-
-	const auto it = ranges::find_if(filtered, [](const ItemPtr &item) {
-		return item->isNormalStatus() && item->undoable();
-	});
-	if (it != filtered.end()) {
-		if (const auto action = (*it)->asAction()) {
+	if (const auto target = HistoryTarget(_items, false)) {
+		if (const auto action = target->asAction()) {
 			action->revert();
 		}
-		(*it)->setStatus(NumberedItem::Status::Undid);
-		if ((*it)->videoClip()) {
+		target->setStatus(NumberedItem::Status::Undid);
+		if (target->videoClip()) {
 			checkDurationsLink();
 		}
 	}
 }
 
 void Scene::performRedo() {
-	const auto filtered = items(Qt::AscendingOrder);
-
-	const auto it = ranges::find_if(filtered, &NumberedItem::isUndidStatus);
-	if (it != filtered.end()) {
-		if (const auto action = (*it)->asAction()) {
+	if (const auto target = HistoryTarget(_items, true)) {
+		if (const auto action = target->asAction()) {
 			action->apply();
 		}
-		(*it)->setStatus(NumberedItem::Status::Normal);
-		if ((*it)->videoClip()) {
+		target->setStatus(NumberedItem::Status::Normal);
+		if (target->videoClip()) {
 			checkDurationsLink();
 		}
 	}
