@@ -252,6 +252,35 @@ struct JsonStorySliceItem {
 	std::uint8_t pinned;
 };
 
+struct JsonGiveawayStart {
+	const std::uint64_t *channels;
+	std::size_t channelCount;
+	const JsonBytes *countries;
+	std::size_t countryCount;
+	JsonBytes additionalPrize;
+	JsonBytes untilDate;
+	std::uint64_t stars;
+	std::int32_t quantity;
+	std::int32_t months;
+	std::uint8_t onlyNewSubscribers;
+};
+
+struct JsonGiveawayResults {
+	const std::uint64_t *winners;
+	std::size_t winnerCount;
+	JsonBytes additionalPrize;
+	JsonBytes untilDate;
+	std::uint64_t channel;
+	std::uint64_t stars;
+	std::int32_t launchMessageId;
+	std::int32_t additionalPeersCount;
+	std::int32_t winnersCount;
+	std::int32_t unclaimedCount;
+	std::int32_t months;
+	std::uint8_t refunded;
+	std::uint8_t onlyNewSubscribers;
+};
+
 struct JsonRichNode {
 	JsonBytes text;
 	JsonBytes additional;
@@ -436,6 +465,17 @@ void desktop_export_json_stories_slice(
 	std::size_t count,
 	std::size_t depth,
 	std::uint8_t had_item,
+	JsonWrite write,
+	void *context);
+void desktop_export_json_giveaway_start(
+	const JsonGiveawayStart *input,
+	std::size_t depth,
+	JsonWrite write,
+	void *context);
+
+void desktop_export_json_giveaway_results(
+	const JsonGiveawayResults *input,
+	std::size_t depth,
 	JsonWrite write,
 	void *context);
 void desktop_export_json_item_start(

@@ -700,6 +700,20 @@ std::map<QByteArray, QByteArray> RichBlockAttributes(
 	};
 }
 
+std::map<QByteArray, QByteArray> RichReferenceAttributes(
+		const QByteArray &kind,
+		const HtmlRust::ReferencePlan &plan) {
+	auto attributes = RichBlockAttributes("rich_reference_block", kind);
+	for (const auto &attribute : plan.attributes) {
+		if (attribute.value.size) {
+			attributes.emplace(
+				QByteArray(attribute.name.data, qsizetype(attribute.name.size)),
+				QByteArray(attribute.value.data, qsizetype(attribute.value.size)));
+		}
+	}
+	return attributes;
+}
+
 QByteArray RichHeadingTag(int level) {
 	switch (level) {
 	case 1: return "h1";
@@ -1069,93 +1083,6 @@ bool IsAsciiWord(
 		}
 	}
 	return true;
-}
-
-QByteArray RichChannelSourceName(Data::RichChannel::Source source) {
-	using Source = Data::RichChannel::Source;
-	switch (source) {
-	case Source::ChatEmpty: return "chat_empty";
-	case Source::Chat: return "chat";
-	case Source::ChatForbidden: return "chat_forbidden";
-	case Source::Channel: return "channel";
-	case Source::ChannelForbidden: return "channel_forbidden";
-	case Source::Community: return "community";
-	case Source::CommunityForbidden: return "community_forbidden";
-	}
-	Unexpected("Source in RichChannelSourceName.");
-}
-
-QByteArray RichChannelStatus(const Data::RichChannel &channel) {
-	using Source = Data::RichChannel::Source;
-	auto label = QByteArray();
-	switch (channel.source) {
-	case Source::ChatEmpty:
-	case Source::Chat:
-		label = "Chat";
-		break;
-	case Source::ChatForbidden:
-		label = "Chat unavailable";
-		break;
-	case Source::Channel:
-		label = "Channel";
-		break;
-	case Source::ChannelForbidden:
-		label = "Channel unavailable";
-		break;
-	case Source::Community:
-		label = "Community";
-		break;
-	case Source::CommunityForbidden:
-		label = "Community unavailable";
-		break;
-	}
-	if (label.isEmpty()) {
-		Unexpected("Source in RichChannelStatus.");
-	}
-	return (channel.username && !channel.username->isEmpty())
-		? ('@' + *channel.username + ", " + label)
-		: label;
-}
-
-QByteArray RichMapPointSourceName(Data::RichMapPoint::Source source) {
-	using Source = Data::RichMapPoint::Source;
-	switch (source) {
-	case Source::GeoPointEmpty: return "geo_point_empty";
-	case Source::GeoPoint: return "geo_point";
-	case Source::InputGeoPointEmpty: return "input_geo_point_empty";
-	case Source::InputGeoPoint: return "input_geo_point";
-	}
-	Unexpected("Source in RichMapPointSourceName.");
-}
-
-struct RichMapCoordinateValues {
-	QByteArray latitude;
-	QByteArray longitude;
-};
-
-std::optional<RichMapCoordinateValues> RichMapCoordinates(
-		const Data::RichMapPoint &point) {
-	using Source = Data::RichMapPoint::Source;
-	switch (point.source) {
-	case Source::GeoPointEmpty:
-	case Source::InputGeoPointEmpty:
-		return std::nullopt;
-	case Source::GeoPoint:
-	case Source::InputGeoPoint:
-		break;
-	}
-	if (!std::isfinite(point.latitude)
-		|| !std::isfinite(point.longitude)
-		|| point.latitude < -90.
-		|| point.latitude > 90.
-		|| point.longitude < -180.
-		|| point.longitude > 180.) {
-		return std::nullopt;
-	}
-	return RichMapCoordinateValues{
-		Data::NumberToString(point.latitude),
-		Data::NumberToString(point.longitude),
-	};
 }
 
 bool IsUnicodeHashtagWord(const QByteArray &value) {
@@ -1972,28 +1899,29 @@ QByteArray RichHtmlRenderer::renderEmbedPost(
 QByteArray RichHtmlRenderer::renderChannel(
 		const Data::RichBlock &block) {
 	const auto &channel = block.channel;
-	auto attributes = RichBlockAttributes(
-		"rich_reference_block",
-		"channel");
-	attributes.emplace(
-		"data-channel-source",
-		RichChannelSourceName(channel.source));
-	attributes.emplace("data-channel-id", Data::NumberToString(channel.id));
-	attributes.emplace("data-broadcast", RichBoolAttribute(channel.broadcast));
-	attributes.emplace("data-megagroup", RichBoolAttribute(channel.megagroup));
-	attributes.emplace("data-monoforum", RichBoolAttribute(channel.monoforum));
-	if (channel.accessHash) {
-		attributes.emplace(
-			"data-access-hash",
-			Data::NumberToString(*channel.accessHash));
-	}
-	auto result = _context.pushTag("section", std::move(attributes));
+	const auto id = Data::NumberToString(channel.id);
+	const auto accessHash = channel.accessHash
+		? Data::NumberToString(*channel.accessHash)
+		: QByteArray();
 	auto media = MediaData();
-	media.title = (channel.title && !channel.title->isEmpty())
-		? *channel.title
-		: QByteArray("Channel");
-	media.status = RichChannelStatus(channel);
-	media.classes = "media_contact";
+	auto plan = HtmlRust::ReferencePlan();
+	HtmlRust::tg_export_html_plan_channel_reference({
+		.title = channel.title ? HtmlRust::Bytes(*channel.title) : HtmlRust::Bytes(),
+		.username = channel.username
+			? HtmlRust::Bytes(*channel.username)
+			: HtmlRust::Bytes(),
+		.id = id,
+		.accessHash = accessHash,
+		.source = static_cast<std::uint8_t>(channel.source),
+		.broadcast = channel.broadcast,
+		.megagroup = channel.megagroup,
+		.monoforum = channel.monoforum,
+	}, plan, &media.status, WriteHtmlBytes);
+	auto result = _context.pushTag(
+		"section",
+		RichReferenceAttributes("channel", plan));
+	media.title = QByteArray(plan.title.data, qsizetype(plan.title.size));
+	media.classes = QByteArray(plan.classes.data, qsizetype(plan.classes.size));
 	if (channel.username
 		&& IsAsciiWord(
 			*channel.username,
@@ -2013,43 +1941,38 @@ QByteArray RichHtmlRenderer::renderMap(
 		const Data::RichBlock &block,
 		const QByteArray &kind) {
 	const auto &point = block.mapPoint;
-	auto attributes = RichBlockAttributes("rich_reference_block", kind);
-	attributes.emplace(
-		"data-point-source",
-		RichMapPointSourceName(point.source));
-	attributes.emplace("data-zoom", Data::NumberToString(block.zoom));
-	attributes.emplace(
-		"data-source-width",
-		Data::NumberToString(block.mapWidth));
-	attributes.emplace(
-		"data-source-height",
-		Data::NumberToString(block.mapHeight));
-	if (point.accessHash) {
-		attributes.emplace(
-			"data-access-hash",
-			Data::NumberToString(*point.accessHash));
-	}
-	if (point.accuracyRadius) {
-		attributes.emplace(
-			"data-accuracy-radius",
-			Data::NumberToString(*point.accuracyRadius));
-	}
-	auto result = _context.pushTag("figure", std::move(attributes));
+	const auto latitude = Data::NumberToString(point.latitude);
+	const auto longitude = Data::NumberToString(point.longitude);
+	const auto zoom = Data::NumberToString(block.zoom);
+	const auto width = Data::NumberToString(block.mapWidth);
+	const auto height = Data::NumberToString(block.mapHeight);
+	const auto accessHash = point.accessHash
+		? Data::NumberToString(*point.accessHash)
+		: QByteArray();
+	const auto accuracyRadius = point.accuracyRadius
+		? Data::NumberToString(*point.accuracyRadius)
+		: QByteArray();
 	auto media = MediaData();
-	media.title = "Location";
-	media.classes = "media_location";
-	if (const auto coordinates = RichMapCoordinates(point)) {
-		const auto joined = coordinates->latitude
-			+ ','
-			+ coordinates->longitude;
-		media.status = coordinates->latitude
-			+ ", "
-			+ coordinates->longitude;
-		const auto target = QByteArray("https://maps.google.com/maps?q=")
-			+ joined
-			+ "&ll="
-			+ joined
-			+ "&z=16";
+	auto target = QByteArray();
+	auto plan = HtmlRust::ReferencePlan();
+	HtmlRust::tg_export_html_plan_map_reference({
+		.latitudeText = latitude,
+		.longitudeText = longitude,
+		.zoom = zoom,
+		.width = width,
+		.height = height,
+		.accessHash = accessHash,
+		.accuracyRadius = accuracyRadius,
+		.latitude = point.latitude,
+		.longitude = point.longitude,
+		.source = static_cast<std::uint8_t>(point.source),
+	}, plan, &media.status, &target, WriteHtmlBytes);
+	auto result = _context.pushTag(
+		"figure",
+		RichReferenceAttributes(kind, plan));
+	media.title = QByteArray(plan.title.data, qsizetype(plan.title.size));
+	media.classes = QByteArray(plan.classes.data, qsizetype(plan.classes.size));
+	if (!target.isEmpty()) {
 		if (const auto href = SafeHttpHref(target)) {
 			media.link = QString::fromUtf8(*href);
 		}
@@ -5881,6 +5804,28 @@ Result HtmlWriter::writeContactsList(const Data::ContactsList &data) {
 	return Result::Success();
 }
 
+namespace {
+
+QByteArray RenderContactEntry(
+		auto &file,
+		uint8 colorIndex,
+		const HtmlRust::ContactEntry &entry) {
+	const auto bytes = [](HtmlRust::Bytes value) {
+		return QByteArray::fromRawData(value.data, qsizetype(value.size));
+	};
+	auto userpic = UserpicData{ colorIndex, kEntryUserpicSize };
+	userpic.firstName = bytes(entry.firstName);
+	userpic.lastName = bytes(entry.lastName);
+	userpic.tooltip = bytes(entry.tooltip);
+	return file.pushListEntry(
+		userpic,
+		ComposeName(userpic, bytes(entry.fallbackName)),
+		bytes(entry.details),
+		bytes(entry.info));
+}
+
+} // namespace
+
 Result HtmlWriter::writeSavedContacts(const Data::ContactsList &data) {
 	if (data.list.empty()) {
 		return Result::Success();
@@ -5894,24 +5839,39 @@ Result HtmlWriter::writeSavedContacts(const Data::ContactsList &data) {
 	block.append(file->pushDiv("page_body list_page"));
 	block.append(file->pushAbout(_environment.aboutContacts));
 	block.append(file->pushDiv("entry_list"));
-	for (const auto index : Data::SortedContactsIndices(data)) {
+	const auto indices = Data::SortedContactsIndices(data);
+	auto formatted = std::vector<std::array<QByteArray, 2>>();
+	auto rows = std::vector<HtmlRust::SavedContactInput>();
+	formatted.reserve(indices.size());
+	rows.reserve(indices.size());
+	for (const auto index : indices) {
 		const auto &contact = data.list[index];
-		auto userpic = UserpicData{
-			Data::ContactColorIndex(contact),
-			kEntryUserpicSize
-		};
-		userpic.firstName = contact.firstName;
-		userpic.lastName = contact.lastName;
-		if (contact.userId) {
-			const auto raw = contact.userId.bare & PeerId::kChatTypeMask;
-			userpic.tooltip = (u"ID: "_q + QString::number(raw)).toUtf8();
-		}
-		block.append(file->pushListEntry(
-			userpic,
-			ComposeName(userpic, "Deleted Account"),
+		const auto &fields = formatted.emplace_back(std::array{
 			Data::FormatPhoneNumber(contact.phoneNumber),
-			Data::FormatDateTime(contact.date)));
+			Data::FormatDateTime(contact.date),
+		});
+		rows.push_back({
+			contact.firstName,
+			contact.lastName,
+			fields[0],
+			fields[1],
+			contact.userId.bare,
+		});
 	}
+	auto render = [&](std::size_t index, const HtmlRust::ContactEntry &entry) {
+		block.append(RenderContactEntry(
+			*file,
+			Data::ContactColorIndex(data.list[indices[index]]),
+			entry));
+	};
+	HtmlRust::tg_export_html_saved_contact_entries(
+		rows.data(),
+		rows.size(),
+		PeerId::kChatTypeMask,
+		&render,
+		[](void *context, std::size_t index, const HtmlRust::ContactEntry *entry) {
+			(*static_cast<decltype(&render)>(context))(index, *entry);
+		});
 	if (const auto result = file->writeBlock(block); !result) {
 		return result;
 	} else if (const auto closed = file->close(); !closed) {
@@ -5945,39 +5905,40 @@ Result HtmlWriter::writeFrequentContacts(const Data::ContactsList &data) {
 	block.append(file->pushDiv("entry_list"));
 	const auto writeList = [&](
 			const std::vector<Data::TopPeer> &peers,
-			Data::Utf8String category) {
+			HtmlRust::ContactCategory category) {
+		auto ratings = std::vector<QByteArray>();
+		auto rows = std::vector<HtmlRust::FrequentContactInput>();
+		ratings.reserve(peers.size());
+		rows.reserve(peers.size());
 		for (const auto &top : peers) {
-			const auto name = [&]() -> Data::Utf8String {
-				if (top.peer.chat()) {
-					return top.peer.name();
-				} else if (top.peer.user()->isSelf) {
-					return "Saved messages";
-				} else {
-					return top.peer.user()->info.firstName;
-				}
-			}();
-			const auto lastName = [&]() -> Data::Utf8String {
-				if (top.peer.user() && !top.peer.user()->isSelf) {
-					return top.peer.user()->info.lastName;
-				}
-				return {};
-			}();
-			auto userpic = UserpicData{
-				Data::PeerColorIndex(top.peer.id()),
-				kEntryUserpicSize
-			};
-			userpic.firstName = name;
-			userpic.lastName = lastName;
-			block.append(file->pushListEntry(
-				userpic,
-				ComposeName(userpic, "Deleted Account"),
-				"Rating: " + Data::NumberToString(top.rating),
-				category));
+			const auto user = top.peer.user();
+			const auto &rating = ratings.emplace_back(
+				Data::NumberToString(top.rating));
+			rows.push_back({
+				user ? user->info.firstName : top.peer.chat()->title,
+				user ? HtmlRust::Bytes(user->info.lastName) : HtmlRust::Bytes(),
+				rating,
+				user && user->isSelf,
+			});
 		}
+		auto render = [&](std::size_t index, const HtmlRust::ContactEntry &entry) {
+			block.append(RenderContactEntry(
+				*file,
+				Data::PeerColorIndex(peers[index].peer.id()),
+				entry));
+		};
+		HtmlRust::tg_export_html_frequent_contact_entries(
+			rows.data(),
+			rows.size(),
+			category,
+			&render,
+			[](void *context, std::size_t index, const HtmlRust::ContactEntry *entry) {
+				(*static_cast<decltype(&render)>(context))(index, *entry);
+			});
 	};
-	writeList(data.correspondents, "people");
-	writeList(data.inlineBots, "inline bots");
-	writeList(data.phoneCalls, "calls");
+	writeList(data.correspondents, HtmlRust::ContactCategory::People);
+	writeList(data.inlineBots, HtmlRust::ContactCategory::InlineBots);
+	writeList(data.phoneCalls, HtmlRust::ContactCategory::Calls);
 	if (const auto result = file->writeBlock(block); !result) {
 		return result;
 	} else if (const auto closed = file->close(); !closed) {

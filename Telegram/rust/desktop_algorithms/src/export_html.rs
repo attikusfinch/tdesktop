@@ -1,10 +1,12 @@
 mod articles;
 mod buttons;
+mod contacts;
 mod galleries;
 mod giveaways;
 mod lists;
 mod media;
 mod polls;
+mod references;
 mod sessions;
 mod tables;
 
