@@ -9,6 +9,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 struct GeoPointLocation;
 
+#include "export/data/export_entities_rust.h"
 #include "export/data/export_media_paths_rust.h"
 #include "export/export_settings.h"
 #include "export/output/export_output_file.h"
@@ -278,35 +279,31 @@ std::vector<TextPart> ParseText(
 		const QVector<MTPMessageEntity> &entities) {
 	using Type = TextPart::Type;
 	const auto text = QString::fromUtf8(data.v);
-	const auto size = int(text.size());
-	const auto mid = [&](int offset, int length) {
-		return text.mid(offset, length).toUtf8();
-	};
-	auto result = std::vector<TextPart>();
-	auto offset = 0;
-	auto addTextPart = [&](int till) {
-		if (till > offset) {
-			auto part = TextPart();
-			part.text = mid(offset, till - offset);
-			result.push_back(std::move(part));
-			offset = till;
-		}
-	};
+	auto ranges = std::vector<Entities::Range>();
+	ranges.reserve(entities.size());
 	for (const auto &entity : entities) {
-		const auto start = entity.match([](const auto &data) {
-			return data.voffset().v;
-		});
-		const auto length = entity.match([](const auto &data) {
-			return data.vlength().v;
-		});
+		ranges.push_back(entity.match([](const auto &data) {
+			return Entities::Range{ data.voffset().v, data.vlength().v };
+		}));
+	}
 
-		if (start < offset || length <= 0 || start + length > size) {
+	auto parts = std::vector<Entities::Part>(ranges.size() * 2 + 1);
+	const auto count = Entities::desktop_export_entity_parts(
+		int(text.size()),
+		ranges.data(),
+		ranges.size(),
+		parts.data());
+	auto result = std::vector<TextPart>();
+	result.reserve(count);
+	for (auto i = std::int64_t(0); i != count; ++i) {
+		const auto &slice = parts[i];
+		auto part = TextPart();
+		part.text = text.mid(slice.start, slice.length).toUtf8();
+		if (slice.entity < 0) {
+			result.push_back(std::move(part));
 			continue;
 		}
-
-		addTextPart(start);
-
-		auto part = TextPart();
+		const auto &entity = entities[slice.entity];
 		part.type = entity.match(
 			[](const MTPDmessageEntityUnknown&) { return Type::Unknown; },
 			[](const MTPDmessageEntityMention&) { return Type::Mention; },
@@ -339,7 +336,6 @@ std::vector<TextPart> ParseText(
 			[](const MTPDmessageEntityDiffInsert&) { return Type::Unknown; },
 			[](const MTPDmessageEntityDiffReplace&) { return Type::Unknown; },
 			[](const MTPDmessageEntityDiffDelete&) { return Type::Unknown; });
-		part.text = mid(start, length);
 		part.additional = entity.match(
 		[](const MTPDmessageEntityPre &data) {
 			return ParseString(data.vlanguage());
@@ -354,9 +350,7 @@ std::vector<TextPart> ParseText(
 		}, [](const auto &) { return Utf8String(); });
 
 		result.push_back(std::move(part));
-		offset = start + length;
 	}
-	addTextPart(size);
 	return result;
 }
 
@@ -1259,42 +1253,60 @@ Reaction ParseReaction(const MTPReaction& reaction) {
 }
 
 std::vector<Reaction> ParseReactions(const MTPMessageReactions &data) {
-	auto reactionsMap = std::map<QString, Reaction>();
-	auto reactionsOrder = std::vector<Utf8String>();
-	for (const auto &single : data.data().vresults().v) {
+	const auto &aggregates = data.data().vresults().v;
+	const auto recents = data.data().vrecent_reactions();
+	const auto count = std::int64_t(aggregates.size())
+		+ (recents ? recents->v.size() : 0);
+	if (!count) {
+		return {};
+	}
+
+	auto candidates = std::vector<Reaction>();
+	auto keys = std::vector<QString>();
+	candidates.reserve(count);
+	keys.reserve(count);
+	const auto append = [&](Reaction reaction) {
+		keys.push_back(Reaction::Id(reaction));
+		candidates.push_back(std::move(reaction));
+	};
+	for (const auto &single : aggregates) {
 		auto reaction = ParseReaction(single.data().vreaction());
 		reaction.count = single.data().vcount().v;
-		const auto id = Reaction::Id(reaction);
-		auto const &[_, inserted] = reactionsMap.try_emplace(
-			id,
-			std::move(reaction));
-		if (inserted) {
-			reactionsOrder.push_back(id);
+		append(std::move(reaction));
+	}
+	if (recents) {
+		for (const auto &single : recents->v) {
+			append(ParseReaction(single.data().vreaction()));
 		}
 	}
-	if (data.data().vrecent_reactions().has_value()) {
-		if (const auto list = data.data().vrecent_reactions()) {
-			for (const auto &single : list->v) {
-				auto reaction = ParseReaction(single.data().vreaction());
-				const auto id = Reaction::Id(reaction);
-				auto const &[it, inserted] = reactionsMap.try_emplace(
-					id,
-					std::move(reaction));
-				if (inserted) {
-					reactionsOrder.push_back(id);
-				}
-				it->second.recent.push_back({
-					.peerId = ParsePeerId(single.data().vpeer_id()),
-					.date = single.data().vdate().v,
-				});
-			}
+
+	auto views = std::vector<Entities::Key>();
+	views.reserve(keys.size());
+	for (const auto &key : keys) {
+		views.push_back({ key.utf16(), key.size() });
+	}
+	auto groups = std::vector<std::int64_t>(views.size());
+	const auto groupCount = Entities::desktop_export_reaction_groups(
+		views.data(),
+		views.size(),
+		groups.data());
+
+	auto result = std::vector<Reaction>();
+	result.reserve(groupCount);
+	for (auto i = std::int64_t(0); i != count; ++i) {
+		const auto group = groups[i];
+		if (group == std::int64_t(result.size())) {
+			result.push_back(std::move(candidates[i]));
+		}
+		if (i >= aggregates.size()) {
+			const auto &single = recents->v[i - aggregates.size()].data();
+			result[group].recent.push_back({
+				.peerId = ParsePeerId(single.vpeer_id()),
+				.date = single.vdate().v,
+			});
 		}
 	}
-	return ranges::views::all(
-		reactionsOrder
-	) | ranges::views::transform([&](const Utf8String &id) {
-		return reactionsMap.at(id);
-	}) | ranges::to_vector;
+	return result;
 }
 
 Utf8String FillLeft(const Utf8String &data, int length, char filler) {
