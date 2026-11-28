@@ -9,6 +9,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 struct GeoPointLocation;
 
+#include "export/data/export_media_paths_rust.h"
 #include "export/export_settings.h"
 #include "export/output/export_output_file.h"
 #include "base/base_file_utilities.h"
@@ -39,20 +40,21 @@ QString PrepareFileNameDatePart(TimeId date) {
 }
 
 QString PreparePhotoFileName(int index, TimeId date) {
-	return "photo_"
-		+ QString::number(index)
-		+ PrepareFileNameDatePart(date)
-		+ ".jpg";
+	return MediaPaths::IndexedName(
+		MediaPaths::Name::Photo,
+		index,
+		PrepareFileNameDatePart(date));
 }
 
 QString PrepareStoryFileName(
 		int index,
 		TimeId date,
 		const Utf8String &extension) {
-	return "story_"
-		+ QString::number(index)
-		+ PrepareFileNameDatePart(date)
-		+ extension;
+	return MediaPaths::IndexedName(
+		MediaPaths::Name::Story,
+		index,
+		PrepareFileNameDatePart(date),
+		QString::fromUtf8(extension));
 }
 
 std::vector<std::vector<HistoryMessageMarkupButton>> ButtonRowsFromTL(
@@ -1438,55 +1440,48 @@ void ParseAttributes(
 QString ComputeDocumentName(
 		ParseMediaContext &context,
 		const Document &data,
-		TimeId date) {
-	if (!data.name.isEmpty()) {
+		TimeId date,
+		MediaPaths::Name name) {
+	using Name = MediaPaths::Name;
+	if (name == Name::Supplied) {
 		return QString::fromUtf8(data.name);
 	}
 	const auto mimeString = QString::fromUtf8(data.mime);
 	const auto mimeType = Core::MimeTypeForName(mimeString);
-	const auto hasMimeType = [&](const auto &mime) {
-		return !mimeString.compare(mime, Qt::CaseInsensitive);
-	};
 	const auto patterns = mimeType.globPatterns();
 	const auto pattern = patterns.isEmpty() ? QString() : patterns.front();
-	if (data.isVoiceMessage) {
-		const auto isMP3 = hasMimeType(u"audio/mp3"_q);
-		return u"audio_"_q
-			+ QString::number(++context.audios)
-			+ PrepareFileNameDatePart(date)
-			+ (isMP3 ? u".mp3"_q : u".ogg"_q);
-	} else if (data.isVideoFile) {
-		const auto extension = pattern.isEmpty()
-			? u".mov"_q
-			: QString(pattern).replace('*', QString());
-		return u"video_"_q
-			+ QString::number(++context.videos)
-			+ PrepareFileNameDatePart(date)
-			+ extension;
-	} else {
-		const auto extension = pattern.isEmpty()
-			? u".unknown"_q
-			: QString(pattern).replace('*', QString());
-		return u"file_"_q
-			+ QString::number(++context.files)
-			+ PrepareFileNameDatePart(date)
-			+ extension;
+	if (name == Name::Voice) {
+		const auto isMP3 = !mimeString.compare(
+			u"audio/mp3"_q,
+			Qt::CaseInsensitive);
+		const auto index = ++context.audios;
+		return MediaPaths::IndexedName(
+			name,
+			index,
+			PrepareFileNameDatePart(date),
+			isMP3 ? u".mp3"_q : QString());
 	}
+	const auto index = (name == Name::Video)
+		? ++context.videos
+		: ++context.files;
+	return MediaPaths::IndexedName(
+		name,
+		index,
+		PrepareFileNameDatePart(date),
+		pattern);
 }
 
-QString DocumentFolder(const Document &data) {
-	if (data.isVideoFile) {
-		return "video_files";
-	} else if (data.isAnimated) {
-		return "animations";
-	} else if (data.isSticker) {
-		return "stickers";
-	} else if (data.isVoiceMessage) {
-		return "voice_messages";
-	} else if (data.isVideoMessage) {
-		return "round_video_messages";
+QString DocumentFolder(MediaPaths::Folder folder) {
+	using Folder = MediaPaths::Folder;
+	switch (folder) {
+	case Folder::Video: return u"video_files"_q;
+	case Folder::Animation: return u"animations"_q;
+	case Folder::Sticker: return u"stickers"_q;
+	case Folder::Voice: return u"voice_messages"_q;
+	case Folder::RoundVideo: return u"round_video_messages"_q;
+	case Folder::File: return u"files"_q;
 	}
-	return "files";
+	Unexpected("Folder in DocumentFolder.");
 }
 
 Image ParseDocumentThumb(
@@ -1567,10 +1562,18 @@ Document ParseDocument(
 			data.vaccess_hash(),
 			data.vfile_reference(),
 			MTP_string());
+		using Flags = MediaPaths::DocumentFlags;
+		const auto plan = MediaPaths::desktop_export_media_document_plan(
+			(result.isVideoFile ? Flags::Video : Flags::NoFlags)
+			| (result.isAnimated ? Flags::Animated : Flags::NoFlags)
+			| (result.isSticker ? Flags::Sticker : Flags::NoFlags)
+			| (result.isVoiceMessage ? Flags::Voice : Flags::NoFlags)
+			| (result.isVideoMessage ? Flags::RoundVideo : Flags::NoFlags)
+			| (result.name.isEmpty() ? Flags::NoFlags : Flags::Supplied));
 		result.file.suggestedPath = suggestedFolder
-			+ DocumentFolder(result) + '/'
+			+ DocumentFolder(plan.folder) + '/'
 			+ base::FileNameFromUserString(
-				ComputeDocumentName(context, result, date));
+				ComputeDocumentName(context, result, date, plan.name));
 
 		result.thumb = ParseDocumentThumb(
 			data,
@@ -1594,9 +1597,9 @@ SharedContact ParseSharedContact(
 		result.vcard.content = data.vvcard().v;
 		result.vcard.size = data.vvcard().v.size();
 		result.vcard.suggestedPath = suggestedFolder
-			+ "contacts/contact_"
-			+ QString::number(++context.contacts)
-			+ ".vcard";
+			+ MediaPaths::IndexedName(
+				MediaPaths::Name::Contact,
+				++context.contacts);
 	}
 	return result;
 }

@@ -7,9 +7,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "export/output/export_output_file.h"
 
+#include "export/data/export_media_paths_rust.h"
 #include "export/output/export_output_result.h"
 #include "export/output/export_output_stats.h"
-#include "base/qt/qt_string_view.h"
 
 #include <QtCore/QFileInfo>
 #include <QtCore/QDir>
@@ -101,20 +101,12 @@ QString File::PrepareRelativePath(
 		return suggested;
 	}
 
-	// Not lastIndexOf('.') so that "file.tar.xz" won't be messed up.
-	const auto position = suggested.indexOf('.');
-	const auto base = suggested.mid(0, position);
-	const auto extension = (position >= 0)
-		? base::StringViewMid(suggested, position)
-		: QStringView();
-	const auto relativePart = [&](int attempt) {
-		auto result = base + QString(" (%1)").arg(attempt);
-		result.append(extension);
-		return result;
-	};
 	auto attempt = 0;
 	while (true) {
-		const auto relativePath = relativePart(++attempt);
+		const auto relativePath = MediaPaths::CollisionName(
+			suggested,
+			++attempt,
+			true);
 		if (!QFile::exists(folder + relativePath)) {
 			return relativePath;
 		}

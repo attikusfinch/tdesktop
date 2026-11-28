@@ -7,6 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "export/output/export_output_abstract.h"
 
+#include "export/data/export_media_paths_rust.h"
 #include "export/output/export_output_html_and_json.h"
 #include "export/output/export_output_html.h"
 #include "export/output/export_output_json.h"
@@ -35,7 +36,7 @@ QString NormalizePath(const Settings &settings) {
 		: "DataExport_%1"
 	).arg(date.toString(Qt::ISODate));
 	const auto add = [&](int i) {
-		return base + (i ? " (" + QString::number(i) + ')' : QString());
+		return i ? MediaPaths::CollisionName(base, i, false) : base;
 	};
 	auto index = 0;
 	while (QDir(result + add(index)).exists()) {
