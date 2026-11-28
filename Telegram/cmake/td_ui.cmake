@@ -541,6 +541,7 @@ PRIVATE
     ui/chat/group_call_userpics.h
     ui/chat/message_bar.cpp
     ui/chat/message_bar.h
+    ui/chat/message_bar_bridge.h
     ui/chat/message_bubble.cpp
     ui/chat/message_bubble.h
     ui/chat/message_bubble_bridge.h
