@@ -20,6 +20,7 @@ PRIVATE
     export/export_settings.h
     export/data/export_data_types.cpp
     export/data/export_data_types.h
+    export/data/export_dialogs_rust.h
     export/data/export_entities_rust.h
     export/data/export_media_paths_rust.h
     export/output/export_output_abstract.cpp
@@ -30,6 +31,7 @@ PRIVATE
     export/output/export_output_html.h
     export/output/export_output_html_rust.h
     export/output/export_html_anchors_rust.h
+    export/output/export_html_groups_rust.h
     export/output/export_html_pages_rust.h
     export/output/export_output_html_and_json.cpp
     export/output/export_output_html_and_json.h

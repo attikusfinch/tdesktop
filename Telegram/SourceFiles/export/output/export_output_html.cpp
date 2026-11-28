@@ -11,6 +11,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "countries/countries_instance.h"
 #include "export/data/export_data_types.h"
 #include "export/output/export_html_anchors_rust.h"
+#include "export/output/export_html_groups_rust.h"
 #include "export/output/export_html_pages_rust.h"
 #include "export/output/export_output_html_rust.h"
 #include "export/output/export_output_result.h"
@@ -36,7 +37,6 @@ constexpr auto kEntryUserpicSize = 48;
 constexpr auto kServiceMessagePhotoSize = 60;
 constexpr auto kHistoryUserpicSize = 42;
 constexpr auto kSavedMessagesColorIndex = uint8(3);
-constexpr auto kJoinWithinSeconds = 900;
 constexpr auto kPhotoMaxWidth = 520;
 constexpr auto kPhotoMaxHeight = 520;
 constexpr auto kPhotoMinWidth = 80;
@@ -302,14 +302,6 @@ QByteArray FormatText(
 
 Data::Utf8String FormatUsername(const Data::Utf8String &username) {
 	return username.isEmpty() ? username : ('@' + username);
-}
-
-bool DisplayDate(TimeId date, TimeId previousDate) {
-	if (!previousDate) {
-		return true;
-	}
-	return QDateTime::fromSecsSinceEpoch(date).date()
-		!= QDateTime::fromSecsSinceEpoch(previousDate).date();
 }
 
 QByteArray FormatDateText(TimeId date) {
@@ -3314,7 +3306,8 @@ public:
 		const Data::Photo *photo = nullptr);
 	[[nodiscard]] std::pair<MessageInfo, QByteArray> pushMessage(
 		const Data::Message &message,
-		const MessageInfo *previous,
+		const HtmlGroupsRust::Grouping &grouping,
+		bool previousWasService,
 		const Data::DialogInfo &dialog,
 		const QString &basePath,
 		const PeersMap &peers,
@@ -3339,13 +3332,6 @@ private:
 		const QByteArray &subname,
 		std::initializer_list<QByteArray> details,
 		const QByteArray &info);
-
-	[[nodiscard]] bool messageNeedsWrap(
-		const Data::Message &message,
-		const MessageInfo *previous) const;
-	[[nodiscard]] bool forwardedNeedsWrap(
-		const Data::Message &message,
-		const MessageInfo *previous) const;
 
 	[[nodiscard]] MediaData prepareMediaData(
 		const Data::Message &message,
@@ -3852,7 +3838,8 @@ QByteArray HtmlWriter::Wrap::pushServiceMessage(
 
 auto HtmlWriter::Wrap::pushMessage(
 	const Data::Message &message,
-	const MessageInfo *previous,
+	const HtmlGroupsRust::Grouping &grouping,
+	bool previousWasService,
 	const Data::DialogInfo &dialog,
 	const QString &basePath,
 	const PeersMap &peers,
@@ -4432,7 +4419,7 @@ auto HtmlWriter::Wrap::pushMessage(
 	}
 	info.type = MessageInfo::Type::Default;
 
-	const auto wrap = messageNeedsWrap(message, previous);
+	const auto wrap = grouping.messageWrap || previousWasService;
 	const auto fromPeerId = message.fromId;
 	const auto showForwardedInfo = message.forwarded
 		&& !message.showForwardedAsOriginal;
@@ -4499,7 +4486,7 @@ auto HtmlWriter::Wrap::pushMessage(
 		block.append(popTag());
 	}
 	if (showForwardedInfo) {
-		const auto forwardedWrap = forwardedNeedsWrap(message, previous);
+		const auto forwardedWrap = grouping.forwardedWrap || previousWasService;
 		if (forwardedWrap) {
 			block.append(pushDiv("pull_left forwarded userpic_wrap"));
 			block.append(pushUserpic(forwardedUserpic));
@@ -4718,34 +4705,6 @@ auto HtmlWriter::Wrap::pushMessage(
 	block.append(popTag());
 
 	return { info, block };
-}
-
-bool HtmlWriter::Wrap::messageNeedsWrap(
-		const Data::Message &message,
-		const MessageInfo *previous) const {
-	if (!previous) {
-		return true;
-	} else if (previous->type != MessageInfo::Type::Default) {
-		return true;
-	} else if (!message.fromId || previous->fromId != message.fromId) {
-		return true;
-	} else if (message.viaBotId != previous->viaBotId) {
-		return true;
-	} else if (QDateTime::fromSecsSinceEpoch(previous->date).date()
-		!= QDateTime::fromSecsSinceEpoch(message.date).date()) {
-		return true;
-	} else if (message.forwarded != previous->forwarded
-		|| message.showForwardedAsOriginal != previous->showForwardedAsOriginal
-		|| message.forwardedFromId != previous->forwardedFromId
-		|| message.forwardedFromName != previous->forwardedFromName) {
-		return true;
-	} else if (std::abs(message.date - previous->date)
-		> ((message.forwardedFromId || !message.forwardedFromName.isEmpty())
-			? 1
-			: kJoinWithinSeconds)) {
-		return true;
-	}
-	return false;
 }
 
 QByteArray HtmlWriter::Wrap::pushMedia(
@@ -5586,25 +5545,6 @@ MediaData HtmlWriter::Wrap::prepareMediaData(
 	return result;
 }
 
-bool HtmlWriter::Wrap::forwardedNeedsWrap(
-		const Data::Message &message,
-		const MessageInfo *previous) const {
-	Expects(message.forwarded);
-
-	if (messageNeedsWrap(message, previous)) {
-		return true;
-	} else if (!message.forwardedFromId
-		|| message.forwardedFromId != previous->forwardedFromId) {
-		return true;
-	} else if (!peerIsUser(message.forwardedFromId)) {
-		return true;
-	} else if (abs(message.forwardedDate - previous->forwardedDate)
-		> kJoinWithinSeconds) {
-		return true;
-	}
-	return false;
-}
-
 Result HtmlWriter::Wrap::close() {
 	if (!std::exchange(_closed, true) && !_file.empty()) {
 		auto block = QByteArray();
@@ -6419,6 +6359,45 @@ Result HtmlWriter::writeDialogSlice(const Data::MessagesSlice &data) {
 		_messagesCount,
 		placements.data());
 
+	const auto groupInput = [](const auto &message) {
+		return HtmlGroupsRust::Message{
+			.fromId = message.fromId.value,
+			.viaBotId = message.viaBotId.bare,
+			.forwardedFromId = message.forwardedFromId.value,
+			.localDay = QDateTime::fromSecsSinceEpoch(message.date)
+				.date().toJulianDay(),
+			.date = message.date,
+			.forwardedDate = message.forwardedDate,
+			.forwarded = message.forwarded,
+			.showForwardedAsOriginal = message.showForwardedAsOriginal,
+			.forwardedFromUser = peerIsUser(message.forwardedFromId),
+			.hasForwardedName = !message.forwardedFromName.isEmpty(),
+		};
+	};
+	const auto seed = _lastMessageInfo
+		? std::optional(groupInput(*_lastMessageInfo))
+		: std::nullopt;
+	auto previousName = _lastMessageInfo
+		? _lastMessageInfo->forwardedFromName
+		: QString();
+	auto groupInputs = std::vector<HtmlGroupsRust::Message>();
+	groupInputs.reserve(count);
+	for (auto i = std::uint32_t(); i != count; ++i) {
+		const auto &placement = placements[i];
+		const auto &message = data.list[placement.offset];
+		auto input = groupInput(message);
+		input.sameForwardedName = !(message.forwardedFromName != previousName);
+		input.startsNextPage = (placement.startsNextPage != 0);
+		groupInputs.push_back(input);
+		previousName = message.forwardedFromName;
+	}
+	auto groupings = std::vector<HtmlGroupsRust::Grouping>(count);
+	HtmlGroupsRust::tg_export_html_group_slice(
+		seed ? &*seed : nullptr,
+		groupInputs.data(),
+		count,
+		groupings.data());
+
 	auto previous = _lastMessageInfo.get();
 	auto saved = std::optional<MessageInfo>();
 	auto block = QByteArray();
@@ -6451,7 +6430,8 @@ Result HtmlWriter::writeDialogSlice(const Data::MessagesSlice &data) {
 			_chatFileEmpty = false;
 		}
 		const auto date = message.date;
-		if (DisplayDate(date, previous ? previous->date : 0)) {
+		const auto &grouping = groupings[i];
+		if (grouping.dateMarker) {
 			block.append(_chat->pushServiceMessage(
 				--_dateMessageId,
 				_dialog,
@@ -6460,7 +6440,8 @@ Result HtmlWriter::writeDialogSlice(const Data::MessagesSlice &data) {
 		}
 		const auto &[info, content] = _chat->pushMessage(
 			message,
-			previous,
+			grouping,
+			previous && previous->type == MessageInfo::Type::Service,
 			_dialog,
 			_settings.path,
 			data.peers,

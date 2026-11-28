@@ -194,8 +194,40 @@ const Data::Document *FindRichDocument(
 	return (i != end(context.message.documents)) ? &i->second : nullptr;
 }
 
+struct RichJsonField {
+	QByteArray key;
+	QByteArray value;
+	bool isString = false;
+};
+
+details::JsonRichField BorrowRichJsonField(const RichJsonField &field) {
+	return {
+		BorrowJsonBytes(field.key),
+		BorrowJsonBytes(field.value),
+		std::uint8_t(field.isString),
+	};
+}
+
+QByteArray SerializeRichObject(
+		Context &context,
+		const std::vector<RichJsonField> &values) {
+	auto fields = std::vector<details::JsonRichField>();
+	fields.reserve(values.size());
+	for (const auto &field : values) {
+		fields.push_back(BorrowRichJsonField(field));
+	}
+	auto result = QByteArray();
+	details::desktop_export_json_rich_object(
+		fields.data(),
+		fields.size(),
+		context.nesting.size(),
+		WriteExportJson,
+		&result);
+	return result;
+}
+
 void AppendRichFileAvailability(
-		std::vector<std::pair<QByteArray, QByteArray>> &values,
+		std::vector<RichJsonField> &values,
 		const Data::File *file,
 		const QByteArray &pathKey,
 		const QByteArray &reasonKey) {
@@ -203,34 +235,30 @@ void AppendRichFileAvailability(
 	if (file) {
 		switch (file->skipReason) {
 		case SkipReason::Unavailable:
-			values.emplace_back(
-				reasonKey,
-				SerializeString("unavailable"));
+			values.emplace_back(reasonKey, "unavailable", true);
 			return;
 		case SkipReason::FileType:
-			values.emplace_back(reasonKey, SerializeString("file_type"));
+			values.emplace_back(reasonKey, "file_type", true);
 			return;
 		case SkipReason::FileSize:
-			values.emplace_back(reasonKey, SerializeString("file_size"));
+			values.emplace_back(reasonKey, "file_size", true);
 			return;
 		case SkipReason::DateLimits:
-			values.emplace_back(reasonKey, SerializeString("date_limits"));
+			values.emplace_back(reasonKey, "date_limits", true);
 			return;
 		case SkipReason::None:
 			if (!file->relativePath.isEmpty()) {
-				values.emplace_back(
-					pathKey,
-					SerializeString(file->relativePath.toUtf8()));
+				values.emplace_back(pathKey, file->relativePath.toUtf8(), true);
 				return;
 			}
 			break;
 		}
 	}
-	values.emplace_back(reasonKey, SerializeString("unavailable"));
+	values.emplace_back(reasonKey, "unavailable", true);
 }
 
 void AppendRichPhotoMetadata(
-		std::vector<std::pair<QByteArray, QByteArray>> &values,
+		std::vector<RichJsonField> &values,
 		const Data::Photo *photo,
 		const QByteArray &pathKey,
 		const QByteArray &reasonKey,
@@ -259,7 +287,7 @@ void AppendRichPhotoMetadata(
 }
 
 void AppendRichDocumentMetadata(
-		std::vector<std::pair<QByteArray, QByteArray>> &values,
+		std::vector<RichJsonField> &values,
 		const Data::Document *document,
 		bool includeDimensions) {
 	AppendRichFileAvailability(
@@ -271,7 +299,7 @@ void AppendRichDocumentMetadata(
 		return;
 	}
 	if (!document->name.isEmpty()) {
-		values.emplace_back("file_name", SerializeString(document->name));
+		values.emplace_back("file_name", document->name, true);
 	}
 	values.emplace_back(
 		"file_size",
@@ -287,35 +315,29 @@ void AppendRichDocumentMetadata(
 			Data::NumberToString(document->thumb.file.size));
 	}
 	if (document->isSticker) {
-		values.emplace_back("media_type", SerializeString("sticker"));
+		values.emplace_back("media_type", "sticker", true);
 		if (!document->stickerEmoji.isEmpty()) {
-			values.emplace_back(
-				"sticker_emoji",
-				SerializeString(document->stickerEmoji));
+			values.emplace_back("sticker_emoji", document->stickerEmoji, true);
 		}
 	} else if (document->isVideoMessage) {
-		values.emplace_back("media_type", SerializeString("video_message"));
+		values.emplace_back("media_type", "video_message", true);
 	} else if (document->isVoiceMessage) {
-		values.emplace_back("media_type", SerializeString("voice_message"));
+		values.emplace_back("media_type", "voice_message", true);
 	} else if (document->isAnimated) {
-		values.emplace_back("media_type", SerializeString("animation"));
+		values.emplace_back("media_type", "animation", true);
 	} else if (document->isVideoFile) {
-		values.emplace_back("media_type", SerializeString("video_file"));
+		values.emplace_back("media_type", "video_file", true);
 	} else if (document->isAudioFile) {
-		values.emplace_back("media_type", SerializeString("audio_file"));
+		values.emplace_back("media_type", "audio_file", true);
 		if (!document->songPerformer.isEmpty()) {
-			values.emplace_back(
-				"performer",
-				SerializeString(document->songPerformer));
+			values.emplace_back("performer", document->songPerformer, true);
 		}
 		if (!document->songTitle.isEmpty()) {
-			values.emplace_back(
-				"title",
-				SerializeString(document->songTitle));
+			values.emplace_back("title", document->songTitle, true);
 		}
 	}
 	if (!document->mime.isEmpty()) {
-		values.emplace_back("mime_type", SerializeString(document->mime));
+		values.emplace_back("mime_type", document->mime, true);
 	}
 	if (document->duration) {
 		values.emplace_back(
@@ -472,8 +494,8 @@ QByteArray SerializeRichButtonAction(
 
 struct RichTextInput {
 	std::vector<details::JsonRichNode> nodes;
-	std::vector<details::JsonField> extras;
-	std::vector<std::vector<std::pair<QByteArray, QByteArray>>> storage;
+	std::vector<details::JsonRichField> extras;
+	std::vector<std::vector<RichJsonField>> storage;
 };
 
 void CollectRichText(
@@ -555,11 +577,8 @@ void CollectRichText(
 						*data.button->style)));
 			}
 		}
-		for (const auto &[key, value] : values) {
-			input.extras.push_back({
-				BorrowJsonBytes(key),
-				BorrowJsonBytes(value),
-			});
+		for (const auto &field : values) {
+			input.extras.push_back(BorrowRichJsonField(field));
 		}
 	}
 	auto &node = input.nodes[index];
@@ -845,7 +864,7 @@ QByteArray SerializeRichTableRows(
 QByteArray SerializeRichRelatedArticle(
 		RichSerializeContext &context,
 		const Data::RichRelatedArticle &data) {
-	auto values = std::vector<std::pair<QByteArray, QByteArray>>{
+	auto values = std::vector<RichJsonField>{
 		{ "url", SerializeString(data.url) },
 		{ "webpage_id", SerializeRichNumberString(data.webpageId) },
 	};
@@ -881,7 +900,7 @@ QByteArray SerializeRichRelatedArticle(
 			"published_date_unixtime",
 			SerializeDateRaw(*data.publishedDate));
 	}
-	return SerializeObject(context.json, values);
+	return SerializeRichObject(context.json, values);
 }
 
 QByteArray SerializeRichRelatedArticles(
@@ -1005,7 +1024,7 @@ QByteArray SerializeRichBlock(
 	using Kind = Data::RichBlock::Kind;
 	using ListKind = Data::RichListKind;
 	using QuoteContent = Data::RichQuoteContent;
-	auto values = std::vector<std::pair<QByteArray, QByteArray>>{
+	auto values = std::vector<RichJsonField>{
 		{ "type", SerializeString(RichBlockKindToString(data.kind)) },
 	};
 	{
@@ -1327,7 +1346,7 @@ QByteArray SerializeRichBlock(
 			break;
 		}
 	}
-	return SerializeObject(context.json, values);
+	return SerializeRichObject(context.json, values);
 }
 
 QByteArray SerializeRichBlocks(
