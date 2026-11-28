@@ -10,6 +10,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_msg_id.h"
 
 #include <memory>
+#include <type_traits>
 
 namespace Ui {
 class InputField;
@@ -92,6 +93,13 @@ public:
 	[[nodiscard]] static constexpr DraftKey Local(
 			MsgId topicRootId,
 			PeerId monoforumPeerId) {
+		if (!std::is_constant_evaluated()) {
+			return RuntimeKey(
+				KeyOperation::Local,
+				topicRootId.bare,
+				monoforumPeerId.value,
+				peerIsUser(monoforumPeerId));
+		}
 		return Invalid(topicRootId, monoforumPeerId)
 			? None()
 			: (topicRootId
@@ -103,6 +111,13 @@ public:
 	[[nodiscard]] static constexpr DraftKey LocalEdit(
 			MsgId topicRootId,
 			PeerId monoforumPeerId) {
+		if (!std::is_constant_evaluated()) {
+			return RuntimeKey(
+				KeyOperation::LocalEdit,
+				topicRootId.bare,
+				monoforumPeerId.value,
+				peerIsUser(monoforumPeerId));
+		}
 		return Invalid(topicRootId, monoforumPeerId)
 			? None()
 			: (kEditDraftShift
@@ -115,6 +130,13 @@ public:
 	[[nodiscard]] static constexpr DraftKey Cloud(
 			MsgId topicRootId,
 			PeerId monoforumPeerId) {
+		if (!std::is_constant_evaluated()) {
+			return RuntimeKey(
+				KeyOperation::Cloud,
+				topicRootId.bare,
+				monoforumPeerId.value,
+				peerIsUser(monoforumPeerId));
+		}
 		return Invalid(topicRootId, monoforumPeerId)
 			? None()
 			: topicRootId
@@ -124,25 +146,43 @@ public:
 			: kCloudDraftIndex;
 	}
 	[[nodiscard]] static constexpr DraftKey Scheduled() {
+		if (!std::is_constant_evaluated()) {
+			return RuntimeKey(KeyOperation::Scheduled, 0);
+		}
 		return kScheduledDraftIndex;
 	}
 	[[nodiscard]] static constexpr DraftKey ScheduledEdit() {
+		if (!std::is_constant_evaluated()) {
+			return RuntimeKey(KeyOperation::ScheduledEdit, 0);
+		}
 		return kScheduledDraftIndex + kEditDraftShift;
 	}
 	[[nodiscard]] static constexpr DraftKey WelcomeMessages() {
+		if (!std::is_constant_evaluated()) {
+			return RuntimeKey(KeyOperation::WelcomeMessages, 0);
+		}
 		return kWelcomeMessagesDraftIndex;
 	}
 	[[nodiscard]] static constexpr DraftKey WelcomeMessagesEdit() {
+		if (!std::is_constant_evaluated()) {
+			return RuntimeKey(KeyOperation::WelcomeMessagesEdit, 0);
+		}
 		return kWelcomeMessagesDraftIndex + kEditDraftShift;
 	}
 	[[nodiscard]] static constexpr DraftKey Shortcut(
 			BusinessShortcutId shortcutId) {
+		if (!std::is_constant_evaluated()) {
+			return RuntimeKey(KeyOperation::Shortcut, shortcutId);
+		}
 		return (shortcutId < 0 || shortcutId >= ServerMaxMsgId)
 			? None()
 			: (kShortcutDraftShift + shortcutId);
 	}
 	[[nodiscard]] static constexpr DraftKey ShortcutEdit(
 			BusinessShortcutId shortcutId) {
+		if (!std::is_constant_evaluated()) {
+			return RuntimeKey(KeyOperation::ShortcutEdit, shortcutId);
+		}
 		return (shortcutId < 0 || shortcutId >= ServerMaxMsgId)
 			? None()
 			: (kShortcutDraftShift + kEditDraftShift + shortcutId);
@@ -156,6 +196,9 @@ public:
 	}
 
 	[[nodiscard]] static constexpr DraftKey FromSerializedOld(int32 value) {
+		if (!std::is_constant_evaluated()) {
+			return RuntimeKey(KeyOperation::FromSerializedOld, value);
+		}
 		return !value
 			? None()
 			: (value == kLocalDraftIndex + kEditDraftShiftOld)
@@ -170,11 +213,17 @@ public:
 			: None();
 	}
 	[[nodiscard]] constexpr bool isLocal() const {
+		if (!std::is_constant_evaluated()) {
+			return RuntimeKey(KeyOperation::IsLocal, _value);
+		}
 		return (_value == kLocalDraftIndex)
 			|| (_value > 0
 				&& (_value & kMonoforumDraftMask) < ServerMaxMsgId.bare);
 	}
 	[[nodiscard]] constexpr bool isCloud() const {
+		if (!std::is_constant_evaluated()) {
+			return RuntimeKey(KeyOperation::IsCloud, _value);
+		}
 		return (_value == kCloudDraftIndex)
 			|| ((_value & kMonoforumDraftMask) > kCloudDraftShift
 				&& ((_value & kMonoforumDraftMask)
@@ -182,6 +231,9 @@ public:
 	}
 
 	[[nodiscard]] constexpr MsgId topicRootId() const {
+		if (!std::is_constant_evaluated()) {
+			return RuntimeKey(KeyOperation::TopicRootId, _value);
+		}
 		const auto max = ServerMaxMsgId.bare;
 		if (_value & kMonoforumDraftBit) {
 			return 0;
@@ -197,6 +249,11 @@ public:
 		return 0;
 	}
 	[[nodiscard]] constexpr PeerId monoforumPeerId() const {
+		if (!std::is_constant_evaluated()) {
+			return PeerId(UserId(RuntimeKey(
+				KeyOperation::MonoforumPeerId,
+				_value)));
+		}
 		const auto max = ServerMaxMsgId.bare;
 		const auto value = _value & kMonoforumDraftMask;
 		if (!(_value & kMonoforumDraftBit)) {
@@ -221,6 +278,29 @@ public:
 	}
 
 private:
+	// Keep the constexpr API usable by constant expressions.
+	enum class KeyOperation : unsigned char {
+		Local = 0,
+		LocalEdit = 1,
+		Cloud = 2,
+		Scheduled = 3,
+		ScheduledEdit = 4,
+		WelcomeMessages = 5,
+		WelcomeMessagesEdit = 6,
+		Shortcut = 7,
+		ShortcutEdit = 8,
+		FromSerializedOld = 9,
+		IsLocal = 10,
+		IsCloud = 11,
+		TopicRootId = 12,
+		MonoforumPeerId = 13,
+	};
+	[[nodiscard]] static int64 RuntimeKey(
+		KeyOperation operation,
+		int64 value,
+		uint64 peer = 0,
+		bool user = true);
+
 	constexpr DraftKey(int64 value) : _value(value) {
 	}
 

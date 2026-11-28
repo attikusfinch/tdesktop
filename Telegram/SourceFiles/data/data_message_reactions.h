@@ -437,6 +437,8 @@ public:
 	bool clearCloudData();
 
 private:
+	void removeMyRecent(const ReactionId &id, bool removed);
+
 	struct Paid {
 		std::vector<TopPaid> top;
 		PeerId scheduledShownPeer = 0;

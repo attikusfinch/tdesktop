@@ -34,6 +34,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_compose_stash.h"
 #include "data/data_document.h"
 #include "data/data_drafts.h"
+#include "data/data_drafts_rust.h"
 #include "data/data_emoji_statuses.h"
 #include "data/data_folder.h"
 #include "data/data_forum.h"
@@ -90,7 +91,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace {
 
 constexpr auto kNewBlockEachMessage = 50;
-constexpr auto kSkipCloudDraftsFor = TimeId(2);
 constexpr auto kCountUnreadMessagesLimit = 10000;
 
 using UpdateFlag = Data::HistoryUpdate::Flag;
@@ -317,38 +317,42 @@ void History::takeLocalDraft(not_null<History*> from) {
 void History::createLocalDraftFromCloud(
 		MsgId topicRootId,
 		PeerId monoforumPeerId) {
+	using namespace Data::DraftsRust;
 	const auto draft = cloudDraft(topicRootId, monoforumPeerId);
-	if (!draft) {
+	auto existing = localDraft(topicRootId, monoforumPeerId);
+	const auto action = td_draft_local_from_cloud(
+		draft != nullptr,
+		Data::DraftIsNull(draft),
+		draft && draft->hasRichMessage(),
+		draft ? draft->date : TimeId(0),
+		existing != nullptr,
+		Data::DraftIsNull(existing),
+		existing ? existing->date : TimeId(0),
+		existing == draft);
+	if (action == Reconcile::Clear) {
 		clearLocalDraft(topicRootId, monoforumPeerId);
 		return;
-	} else if (Data::DraftIsNull(draft) || !draft->date) {
-		return;
-	} else if (draft->hasRichMessage()) {
+	} else if (action == Reconcile::Keep) {
 		return;
 	}
 
-	auto existing = localDraft(topicRootId, monoforumPeerId);
 	const auto suggestAllowed = suggestDraftAllowed();
-	if (Data::DraftIsNull(existing)
-		|| !existing->date
-		|| draft->date >= existing->date) {
-		if (!existing) {
-			setLocalDraft(CloneDraftForThread(
-				*draft,
-				topicRootId,
-				monoforumPeerId,
-				suggestAllowed));
-			existing = localDraft(topicRootId, monoforumPeerId);
-		} else if (existing != draft) {
-			CopyDraftForThread(
-				existing,
-				*draft,
-				topicRootId,
-				monoforumPeerId,
-				suggestAllowed);
-		}
-		existing->date = draft->date;
+	if (action == Reconcile::Clone) {
+		setLocalDraft(CloneDraftForThread(
+			*draft,
+			topicRootId,
+			monoforumPeerId,
+			suggestAllowed));
+		existing = localDraft(topicRootId, monoforumPeerId);
+	} else if (action == Reconcile::Copy) {
+		CopyDraftForThread(
+			existing,
+			*draft,
+			topicRootId,
+			monoforumPeerId,
+			suggestAllowed);
 	}
+	existing->date = draft->date;
 }
 
 Data::Draft *History::draft(Data::DraftKey key) const {
@@ -409,7 +413,13 @@ Data::Draft *History::createCloudDraft(
 		MsgId topicRootId,
 		PeerId monoforumPeerId,
 		const Data::Draft *fromDraft) {
-	if (Data::DraftIsNull(fromDraft)) {
+	using namespace Data::DraftsRust;
+	auto existing = cloudDraft(topicRootId, monoforumPeerId);
+	const auto action = td_draft_cloud_from_local(
+		Data::DraftIsNull(fromDraft),
+		existing != nullptr,
+		existing == fromDraft);
+	if (action == Reconcile::ResetCloud) {
 		setCloudDraft(std::make_unique<Data::Draft>(
 			TextWithTags(),
 			FullReplyTo{
@@ -421,16 +431,15 @@ Data::Draft *History::createCloudDraft(
 			Data::WebPageDraft()));
 		cloudDraft(topicRootId, monoforumPeerId)->date = TimeId(0);
 	} else {
-		auto existing = cloudDraft(topicRootId, monoforumPeerId);
 		const auto suggestAllowed = suggestDraftAllowed();
-		if (!existing) {
+		if (action == Reconcile::Clone) {
 			setCloudDraft(CloneDraftForThread(
 				*fromDraft,
 				topicRootId,
 				monoforumPeerId,
 				suggestAllowed));
 			existing = cloudDraft(topicRootId, monoforumPeerId);
-		} else if (existing != fromDraft) {
+		} else if (action == Reconcile::Copy) {
 			CopyDraftForThread(
 				existing,
 				*fromDraft,
@@ -458,17 +467,20 @@ bool History::skipCloudDraftUpdate(
 		MsgId topicRootId,
 		PeerId monoforumPeerId,
 		TimeId date) const {
-	if (Iv::Editor::IsComposeBoxOpen(
-			&session(),
-			peer->id,
-			topicRootId,
-			monoforumPeerId)) {
-		return true;
-	}
+	const auto composeOpen = Iv::Editor::IsComposeBoxOpen(
+		&session(),
+		peer->id,
+		topicRootId,
+		monoforumPeerId);
 	const auto key = Data::DraftKey::Local(topicRootId, monoforumPeerId);
 	const auto i = _acceptCloudDraftsAfter.find(key);
-	return _savingCloudDraftRequests.contains(key)
-		|| (i != _acceptCloudDraftsAfter.end() && date < i->second);
+	const auto hasDeadline = (i != _acceptCloudDraftsAfter.end());
+	return Data::DraftsRust::td_draft_skip_cloud(
+		composeOpen,
+		_savingCloudDraftRequests.contains(key),
+		hasDeadline,
+		date,
+		hasDeadline ? i->second : TimeId(0));
 }
 
 void History::startSavingCloudDraft(
@@ -490,7 +502,7 @@ void History::finishSavingCloudDraft(
 		}
 	}
 	auto &after = _acceptCloudDraftsAfter[key];
-	after = std::max(after, savedAt + kSkipCloudDraftsFor);
+	after = Data::DraftsRust::td_draft_accept_cloud_after(after, savedAt);
 }
 
 void History::applyCloudDraft(MsgId topicRootId, PeerId monoforumPeerId) {
