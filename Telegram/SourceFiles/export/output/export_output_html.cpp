@@ -1729,11 +1729,17 @@ QByteArray RichHtmlRenderer::renderCollage(const Data::RichBlock &block) {
 		kGroupWidthMax,
 		kGroupWidthMin,
 		kGroupSkip);
-	auto full = QRect();
+	auto tiles = std::vector<HtmlRust::GalleryRect>();
+	tiles.reserve(layout.size());
 	for (const auto &part : layout) {
-		full = full.united(part);
+		tiles.push_back({ part.x(), part.y(), part.width(), part.height() });
 	}
-	if (layout.size() != sizes.size() || full.isEmpty()) {
+	auto size = HtmlRust::GallerySize();
+	if (!HtmlRust::tg_export_html_plan_collage(
+			tiles.data(),
+			tiles.size(),
+			sizes.size(),
+			&size)) {
 		return renderMediaGroup(block, "collage", true);
 	}
 	auto attributes = RichBlockAttributes("rich_media_group", "collage");
@@ -1742,20 +1748,20 @@ QByteArray RichHtmlRenderer::renderCollage(const Data::RichBlock &block) {
 	auto result = _context.pushTag("section", std::move(attributes));
 	result += _context.pushTag("div", {
 		{ "class", "rich_collage_box" },
-		{ "style", RichAspectRatioStyle(full.size()) },
+		{ "style", RichAspectRatioStyle(QSize(size.width, size.height)) },
 	});
-	for (auto i = 0, count = int(block.blocks.size()); i != count; ++i) {
-		const auto &geometry = layout[i];
+	for (auto i = std::size_t(0); i != tiles.size(); ++i) {
+		const auto &tile = tiles[i];
 		result += _context.pushTag("div", {
 			{ "class", "rich_collage_item" },
 			{ "style", "left: "
-				+ RichPercentValue(geometry.x() - full.x(), full.width())
+				+ RichPercentValue(tile.x, size.width)
 				+ "; top: "
-				+ RichPercentValue(geometry.y() - full.y(), full.height())
+				+ RichPercentValue(tile.y, size.height)
 				+ "; width: "
-				+ RichPercentValue(geometry.width(), full.width())
+				+ RichPercentValue(tile.width, size.width)
 				+ "; height: "
-				+ RichPercentValue(geometry.height(), full.height()) },
+				+ RichPercentValue(tile.height, size.height) },
 		});
 		result += renderBlock(block.blocks[i]);
 		result += _context.popTag();
@@ -1768,25 +1774,26 @@ QByteArray RichHtmlRenderer::renderCollage(const Data::RichBlock &block) {
 
 QByteArray RichHtmlRenderer::renderSlideshow(const Data::RichBlock &block) {
 	const auto sizes = mediaGroupSizes(block.blocks);
-	if (sizes.empty()) {
+	auto dimensions = std::vector<HtmlRust::GallerySize>();
+	dimensions.reserve(sizes.size());
+	for (const auto &size : sizes) {
+		dimensions.push_back({ size.width(), size.height() });
+	}
+	auto plan = HtmlRust::SlideshowPlan();
+	if (!HtmlRust::tg_export_html_plan_slideshow(
+			dimensions.data(),
+			dimensions.size(),
+			&plan)) {
 		return renderMediaGroup(block, "slideshow", true);
 	}
-	auto widest = sizes.front();
-	for (const auto &size : sizes) {
-		if (int64(size.width()) * widest.height()
-			> int64(widest.width()) * size.height()) {
-			widest = size;
-		}
-	}
-	const auto count = int(block.blocks.size());
-	const auto controls = (count > 1);
 	auto attributes = RichBlockAttributes("rich_media_group", "slideshow");
 	attributes.emplace("data-rich-has-items", RichBoolAttribute(true));
 	attributes.emplace("data-rich-items-end-media", RichBoolAttribute(true));
 	auto result = _context.pushTag("section", std::move(attributes));
 	result += _context.pushTag("div", {
 		{ "class", "rich_slideshow_box" },
-		{ "style", RichAspectRatioStyle(widest) },
+		{ "style", RichAspectRatioStyle(
+			QSize(plan.size.width, plan.size.height)) },
 	});
 	result += _context.pushTag("div", {
 		{ "class", "rich_slideshow_track" },
@@ -1797,7 +1804,7 @@ QByteArray RichHtmlRenderer::renderSlideshow(const Data::RichBlock &block) {
 		result += _context.popTag();
 	}
 	result += _context.popTag();
-	if (controls) {
+	if (plan.controls) {
 		result += _context.pushTag("button", {
 			{ "class", "rich_slideshow_prev" },
 			{ "type", "button" },
@@ -1815,7 +1822,7 @@ QByteArray RichHtmlRenderer::renderSlideshow(const Data::RichBlock &block) {
 		result += _context.pushTag("div", {
 			{ "class", "rich_slideshow_dots" },
 		});
-		for (auto i = 0; i != count; ++i) {
+		for (auto i = std::size_t(0); i != plan.count; ++i) {
 			result += _context.pushTag("button", {
 				{ "class", "rich_slideshow_dot" },
 				{ "type", "button" },

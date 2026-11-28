@@ -196,6 +196,45 @@ struct JsonOtherDataState {
 	std::uint8_t hadItem;
 };
 
+struct JsonRelatedArticle {
+	JsonBytes url;
+	JsonBytes title;
+	JsonBytes description;
+	JsonBytes author;
+	JsonBytes date;
+	JsonBytes unixtime;
+	const JsonRichField *photoFields;
+	std::size_t photoFieldCount;
+	std::uint64_t webpageId;
+	std::uint64_t photoId;
+	std::uint8_t hasPhoto;
+	std::uint8_t hasDate;
+};
+
+struct JsonRichChannel {
+	JsonBytes title;
+	JsonBytes username;
+	std::uint64_t id;
+	std::int64_t accessHash;
+	std::uint8_t source;
+	std::uint8_t hasTitle;
+	std::uint8_t hasUsername;
+	std::uint8_t hasAccessHash;
+	std::uint8_t broadcast;
+	std::uint8_t megagroup;
+	std::uint8_t monoforum;
+};
+
+struct JsonRichMapPoint {
+	JsonBytes latitude;
+	JsonBytes longitude;
+	std::int64_t accessHash;
+	std::int32_t accuracyRadius;
+	std::uint8_t source;
+	std::uint8_t hasAccessHash;
+	std::uint8_t hasAccuracyRadius;
+};
+
 struct JsonRichNode {
 	JsonBytes text;
 	JsonBytes additional;
@@ -349,6 +388,22 @@ void desktop_export_json_other_data_batch(
 	const JsonOtherDataToken *tokens,
 	std::size_t count,
 	JsonOtherDataState *state,
+	JsonWrite write,
+	void *context) noexcept;
+void desktop_export_json_related_articles(
+	const JsonRelatedArticle *articles,
+	std::size_t count,
+	std::size_t depth,
+	JsonWrite write,
+	void *context);
+void desktop_export_json_rich_channel(
+	const JsonRichChannel *channel,
+	std::size_t depth,
+	JsonWrite write,
+	void *context) noexcept;
+void desktop_export_json_rich_map_point(
+	const JsonRichMapPoint *point,
+	std::size_t depth,
 	JsonWrite write,
 	void *context) noexcept;
 void desktop_export_json_item_start(

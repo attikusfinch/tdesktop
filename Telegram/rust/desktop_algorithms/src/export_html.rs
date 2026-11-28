@@ -1,4 +1,5 @@
 mod buttons;
+mod galleries;
 mod lists;
 mod tables;
 

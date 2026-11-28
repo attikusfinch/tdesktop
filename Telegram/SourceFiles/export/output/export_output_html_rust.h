@@ -106,6 +106,24 @@ struct TableCellPlan {
 	std::int32_t sourceRowspan;
 };
 
+struct GallerySize {
+	std::int32_t width;
+	std::int32_t height;
+};
+
+struct GalleryRect {
+	std::int32_t x;
+	std::int32_t y;
+	std::int32_t width;
+	std::int32_t height;
+};
+
+struct SlideshowPlan {
+	GallerySize size;
+	std::size_t count;
+	bool controls;
+};
+
 using Write = void (*)(void *, const char *, std::size_t);
 
 // All buffers are borrowed for the duration of the call. The sink consumes
@@ -132,6 +150,17 @@ const char *tg_export_html_plan_table(
 	const TableCell *cells,
 	std::size_t count,
 	TableCellPlan *output);
+
+bool tg_export_html_plan_collage(
+	GalleryRect *layout,
+	std::size_t layoutCount,
+	std::size_t itemCount,
+	GallerySize *size);
+
+bool tg_export_html_plan_slideshow(
+	const GallerySize *sizes,
+	std::size_t count,
+	SlideshowPlan *plan);
 
 void tg_export_html_escape(
 	Bytes value, bool linkify, void *context, Write write);
