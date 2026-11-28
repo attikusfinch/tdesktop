@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "export/output/export_output_json.h"
 
 #include "export/output/export_output_result.h"
+#include "export/output/export_output_json_rust.h"
 #include "export/data/export_data_types.h"
 #include "core/utils.h"
 
@@ -30,51 +31,23 @@ struct RichSerializeContext {
 	const Data::RichMessage &message;
 };
 
-QByteArray SerializeString(const QByteArray &value) {
-	const auto size = value.size();
-	const auto begin = value.data();
-	const auto end = begin + size;
+details::JsonBytes BorrowJsonBytes(const QByteArray &value) {
+	return { value.constData(), std::size_t(value.size()) };
+}
 
+extern "C" void WriteExportJson(
+		void *context,
+		const char *data,
+		std::size_t size) noexcept {
+	*static_cast<QByteArray*>(context) = QByteArray(data, qsizetype(size));
+}
+
+QByteArray SerializeString(const QByteArray &value) {
 	auto result = QByteArray();
-	result.reserve(2 + size * 4);
-	result.append('"');
-	for (auto p = begin; p != end; ++p) {
-		const auto ch = *p;
-		if (ch == '\n') {
-			result.append("\\n", 2);
-		} else if (ch == '\r') {
-			result.append("\\r", 2);
-		} else if (ch == '\t') {
-			result.append("\\t", 2);
-		} else if (ch == '"') {
-			result.append("\\\"", 2);
-		} else if (ch == '\\') {
-			result.append("\\\\", 2);
-		} else if (ch >= 0 && ch < 32) {
-			result.append("\\u00", 4).append('0' + (ch >> 4));
-			const auto left = (ch & 0x0F);
-			if (left >= 10) {
-				result.append('A' + (left - 10));
-			} else {
-				result.append('0' + left);
-			}
-		} else if (ch == char(0xE2)
-			&& (p + 2 < end)
-			&& *(p + 1) == char(0x80)) {
-			if (*(p + 2) == char(0xA8)) { // Line separator.
-				result.append("\\u2028", 6);
-				p += 2;
-			} else if (*(p + 2) == char(0xA9)) { // Paragraph separator.
-				result.append("\\u2029", 6);
-				p += 2;
-			} else {
-				result.append(ch);
-			}
-		} else {
-			result.append(ch);
-		}
-	}
-	result.append('"');
+	details::desktop_export_json_string(
+		BorrowJsonBytes(value),
+		WriteExportJson,
+		&result);
 	return result;
 }
 
@@ -101,60 +74,39 @@ QByteArray FloatAllowNull(float64 value) {
 		: QByteArray("null");
 }
 
-QByteArray Indentation(int size) {
-	return QByteArray(size, ' ');
-}
-
-QByteArray Indentation(const Context &context) {
-	return Indentation(context.nesting.size());
-}
-
 QByteArray SerializeObject(
 		Context &context,
 		const std::vector<std::pair<QByteArray, QByteArray>> &values) {
-	const auto indent = Indentation(context);
-
-	context.nesting.push_back(Context::kObject);
-	const auto guard = gsl::finally([&] { context.nesting.pop_back(); });
-	const auto next = '\n' + Indentation(context);
-
-	auto first = true;
-	auto result = QByteArray();
-	result.append('{');
+	auto fields = std::vector<details::JsonField>();
+	fields.reserve(values.size());
 	for (const auto &[key, value] : values) {
-		if (value.isEmpty()) {
-			continue;
-		}
-		if (first) {
-			first = false;
-		} else {
-			result.append(',');
-		}
-		result.append(next).append(SerializeString(key)).append(": ", 2);
-		result.append(value);
+		fields.push_back({ BorrowJsonBytes(key), BorrowJsonBytes(value) });
 	}
-	result.append('\n').append(indent).append("}");
+	auto result = QByteArray();
+	details::desktop_export_json_object(
+		fields.data(),
+		fields.size(),
+		context.nesting.size(),
+		WriteExportJson,
+		&result);
 	return result;
 }
 
 QByteArray SerializeArray(
 		Context &context,
 		const std::vector<QByteArray> &values) {
-	const auto indent = Indentation(context.nesting.size());
-	const auto next = '\n' + Indentation(context.nesting.size() + 1);
-
-	auto first = true;
-	auto result = QByteArray();
-	result.append('[');
+	auto items = std::vector<details::JsonBytes>();
+	items.reserve(values.size());
 	for (const auto &value : values) {
-		if (first) {
-			first = false;
-		} else {
-			result.append(',');
-		}
-		result.append(next).append(value);
+		items.push_back(BorrowJsonBytes(value));
 	}
-	result.append('\n').append(indent).append("]");
+	auto result = QByteArray();
+	details::desktop_export_json_array(
+		items.data(),
+		items.size(),
+		context.nesting.size(),
+		WriteExportJson,
+		&result);
 	return result;
 }
 
@@ -2519,15 +2471,27 @@ QByteArray JsonWriter::pushNesting(Context::Type type) {
 
 QByteArray JsonWriter::prepareObjectItemStart(const QByteArray &key) {
 	const auto guard = gsl::finally([&] { _currentNestingHadItem = true; });
-	return (_currentNestingHadItem ? ",\n" : "\n")
-		+ Indentation(_context)
-		+ SerializeString(key)
-		+ ": ";
+	const auto bytes = BorrowJsonBytes(key);
+	auto result = QByteArray();
+	details::desktop_export_json_item_start(
+		&bytes,
+		_context.nesting.size(),
+		_currentNestingHadItem,
+		WriteExportJson,
+		&result);
+	return result;
 }
 
 QByteArray JsonWriter::prepareArrayItemStart() {
 	const auto guard = gsl::finally([&] { _currentNestingHadItem = true; });
-	return (_currentNestingHadItem ? ",\n" : "\n") + Indentation(_context);
+	auto result = QByteArray();
+	details::desktop_export_json_item_start(
+		nullptr,
+		_context.nesting.size(),
+		_currentNestingHadItem,
+		WriteExportJson,
+		&result);
+	return result;
 }
 
 QByteArray JsonWriter::popNesting() {
@@ -2538,9 +2502,13 @@ QByteArray JsonWriter::popNesting() {
 	_context.nesting.pop_back();
 
 	_currentNestingHadItem = true;
-	return '\n'
-		+ Indentation(_context)
-		+ (type == Context::kObject ? '}' : ']');
+	auto result = QByteArray();
+	details::desktop_export_json_close(
+		_context.nesting.size(),
+		(type == Context::kObject ? '}' : ']'),
+		WriteExportJson,
+		&result);
+	return result;
 }
 
 Result JsonWriter::writePersonal(const Data::PersonalInfo &data) {
