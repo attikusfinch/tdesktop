@@ -7,6 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/view/controls/history_view_compose_media_edit_manager.h"
 
+#include "history/view/controls/media_edit_manager_bridge.h"
 #include "data/data_document.h"
 #include "data/data_file_origin.h"
 #include "data/data_peer.h"
@@ -23,6 +24,18 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "styles/style_chat_helpers.h"
 
 namespace HistoryView {
+namespace {
+
+using namespace MediaEditBridge;
+
+static_assert(int(SendMenu::Action::Type::SpoilerOn) == 2);
+static_assert(int(SendMenu::Action::Type::SpoilerOff) == 3);
+static_assert(int(SendMenu::Action::Type::CaptionUp) == 4);
+static_assert(int(SendMenu::Action::Type::CaptionDown) == 5);
+static_assert(int(SendMenu::Action::Type::EditCover) == 8);
+static_assert(int(SendMenu::Action::Type::RemoveCover) == 9);
+
+} // namespace
 
 MediaEditManager::MediaEditManager()
 : _coverUploader([=] { _updateRequests.fire({}); }) {
@@ -39,8 +52,14 @@ void MediaEditManager::start(
 	}
 	resetCover();
 	_item = item;
-	_spoilered = spoilered.value_or(media->hasSpoiler());
-	_invertCaption = invertCaption.value_or(item->invertMedia());
+	_spoilered = tdesktop_media_edit_preference(
+		spoilered.has_value(),
+		spoilered.value_or(false),
+		media->hasSpoiler());
+	_invertCaption = tdesktop_media_edit_preference(
+		invertCaption.has_value(),
+		invertCaption.value_or(false),
+		item->invertMedia());
 	_lifetime = item->history()->owner().itemRemoved(
 	) | rpl::on_next([=](not_null<const HistoryItem*> removed) {
 		if (removed == _item) {
@@ -58,21 +77,21 @@ void MediaEditManager::start(
 void MediaEditManager::apply(
 		SendMenu::Action action,
 		std::shared_ptr<ChatHelpers::Show> show) {
-	using Type = SendMenu::Action::Type;
-	if (action.type == Type::CaptionUp) {
-		_invertCaption = true;
-	} else if (action.type == Type::CaptionDown) {
-		_invertCaption = false;
-	} else if (action.type == Type::SpoilerOn) {
-		_spoilered = true;
-	} else if (action.type == Type::SpoilerOff) {
-		_spoilered = false;
-	} else if (action.type == Type::EditCover) {
+	const auto transition = tdesktop_media_edit_apply(
+		static_cast<std::uint8_t>(action.type),
+		_spoilered,
+		_invertCaption);
+	switch (transition.effect) {
+	case Effect::ChooseCover:
 		editVideoCover(std::move(show));
 		return;
-	} else if (action.type == Type::RemoveCover) {
+	case Effect::RemoveCover:
 		removeVideoCover();
 		return;
+	case Effect::Update:
+		_spoilered = transition.spoilered;
+		_invertCaption = transition.invertCaption;
+		break;
 	}
 	_updateRequests.fire({});
 }
@@ -97,7 +116,9 @@ void MediaEditManager::showMenu(
 	const auto media = _item->media();
 	const auto hasPreview = media && media->hasReplyPreview();
 	const auto preview = hasPreview ? media->replyPreview() : nullptr;
-	if (!preview || (media && media->webpage())) {
+	if (!tdesktop_media_edit_show_menu(
+			preview != nullptr,
+			preview && media && media->webpage())) {
 		return;
 	}
 	_menu = base::make_unique_q<Ui::PopupMenu>(
@@ -186,7 +207,9 @@ Api::VideoCoverEdit MediaEditManager::videoCover() {
 	const auto weak = base::make_weak(&_coverUploader);
 	return {
 		.photo = photo,
-		.cleared = _coverCleared && !photo,
+		.cleared = tdesktop_media_edit_save_clear(
+			_coverCleared,
+			photo != nullptr),
 		.refresh = [weak](Fn<void(PhotoData*)> done) {
 			if (const auto strong = weak.get()) {
 				strong->reupload(std::move(done));
@@ -211,31 +234,35 @@ SendMenu::Details MediaEditManager::sendMenuDetails(
 	const auto editPhoto = editingMedia ? media->photo() : nullptr;
 	const auto editDocument = editingMedia ? media->document() : nullptr;
 	const auto canSaveSpoiler = CanBeSpoilered(_item);
-	const auto canMoveCaption = media->allowsEditCaption()
+	const auto captionAllowed = media->allowsEditCaption();
+	const auto captionVideoOrGif = captionAllowed
 		&& hasCaptionText
-		&& (editPhoto
-			|| (editDocument
-				&& (editDocument->isVideoFile() || editDocument->isGifv())));
+		&& !editPhoto
+		&& editDocument
+		&& (editDocument->isVideoFile() || editDocument->isGifv());
+	const auto canMoveCaption = tdesktop_media_edit_caption_allowed(
+		captionAllowed,
+		hasCaptionText,
+		editPhoto != nullptr,
+		captionVideoOrGif);
 	const auto canEditCover = CanEditVideoCover(_item);
-	const auto hasCover = (_coverUploader.photo() != nullptr)
-		|| _coverUploader.uploading()
-		|| (media->videoCover() && !_coverCleared);
+	const auto uploaded = (_coverUploader.photo() != nullptr);
+	const auto uploading = !uploaded && _coverUploader.uploading();
+	const auto existingCover = !uploaded && !uploading && media->videoCover();
+	const auto states = tdesktop_media_edit_menu(
+		canSaveSpoiler,
+		_spoilered,
+		canMoveCaption,
+		_invertCaption,
+		canEditCover,
+		uploaded,
+		uploading,
+		existingCover,
+		_coverCleared);
 	return {
-		.spoiler = (!canSaveSpoiler
-			? SendMenu::SpoilerState::None
-			: _spoilered
-			? SendMenu::SpoilerState::Enabled
-			: SendMenu::SpoilerState::Possible),
-		.caption = (!canMoveCaption
-			? SendMenu::CaptionState::None
-			: _invertCaption
-			? SendMenu::CaptionState::Above
-			: SendMenu::CaptionState::Below),
-		.cover = (!canEditCover
-			? SendMenu::CoverState::None
-			: hasCover
-			? SendMenu::CoverState::Has
-			: SendMenu::CoverState::Add),
+		.spoiler = states.spoiler,
+		.caption = states.caption,
+		.cover = states.cover,
 	};
 }
 
@@ -248,8 +275,10 @@ bool MediaEditManager::CanBeSpoilered(not_null<HistoryItem*> item) {
 	const auto editingMedia = media && media->allowsEditMedia();
 	const auto editPhoto = editingMedia ? media->photo() : nullptr;
 	const auto editDocument = editingMedia ? media->document() : nullptr;
-	return (editPhoto && !editPhoto->isNull())
-		|| (editDocument
+	const auto validPhoto = editPhoto && !editPhoto->isNull();
+	return tdesktop_media_edit_spoiler_allowed(
+		validPhoto,
+		!validPhoto && editDocument
 			&& (editDocument->isVideoFile() || editDocument->isGifv()));
 }
 
@@ -259,10 +288,17 @@ bool MediaEditManager::CanEditVideoCover(not_null<HistoryItem*> item) {
 		? media->document()
 		: nullptr;
 	const auto peer = item->history()->peer;
-	return document
-		&& document->isVideoFile()
-		&& !document->dimensions.isEmpty()
-		&& (peer->isBroadcast() || peer->isSelf() || peer->isBot());
+	const auto video = document && document->isVideoFile();
+	const auto hasDimensions = video && !document->dimensions.isEmpty();
+	const auto broadcast = hasDimensions && peer->isBroadcast();
+	const auto self = hasDimensions && !broadcast && peer->isSelf();
+	const auto bot = hasDimensions && !broadcast && !self && peer->isBot();
+	return tdesktop_media_edit_cover_allowed(
+		video,
+		hasDimensions,
+		broadcast,
+		self,
+		bot);
 }
 
 void MediaEditManager::editVideoCover(
@@ -277,8 +313,10 @@ void MediaEditManager::removeVideoCover() {
 	_coverUploader.reset();
 	const auto item = _item;
 	const auto media = item ? item->media() : nullptr;
-	_coverCleared = media && (media->videoCover() != nullptr);
-	if (_coverCleared) {
+	const auto removal = tdesktop_media_edit_remove_cover(
+		media && (media->videoCover() != nullptr));
+	_coverCleared = (removal == Removal::RefreshPreview);
+	if (removal == Removal::RefreshPreview) {
 		media->document()->loadThumbnail(item->fullId());
 		_coverClearedLifetime.destroy();
 		item->history()->session().downloaderTaskFinished(
