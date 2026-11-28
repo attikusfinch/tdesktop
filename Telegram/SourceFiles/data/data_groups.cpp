@@ -7,18 +7,36 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "data/data_groups.h"
 
-#include "data/data_forum.h"
-#include "data/data_forum_topic.h"
+#include "data/data_groups_bridge.h"
 #include "data/data_media_types.h"
 #include "data/data_session.h"
-#include "dialogs/ui/dialogs_message_view.h"
-#include "history/history.h"
 #include "history/history_item.h"
+
+#include <algorithm>
 
 namespace Data {
 namespace {
 
-constexpr auto kMaxItemsInGroup = 10;
+extern "C" {
+
+std::int64_t GroupIdAt(const void *items, std::size_t index) {
+	return (*static_cast<const HistoryItemsList*>(items))[index]->id.bare;
+}
+
+const void *GroupItemAt(const void *items, std::size_t index) {
+	return (*static_cast<const HistoryItemsList*>(items))[index].get();
+}
+
+void GroupCopyItem(void *items, std::size_t to, std::size_t from) {
+	auto &list = *static_cast<HistoryItemsList*>(items);
+	list[to] = list[from];
+}
+
+bool GroupHasText(const void *items, std::size_t index) {
+	return !(*static_cast<const HistoryItemsList*>(items))[index]->emptyText();
+}
+
+} // extern "C"
 
 } // namespace
 
@@ -47,8 +65,10 @@ void Groups::registerMessage(not_null<HistoryItem*> item) {
 	}
 	const auto i = _groups.emplace(item->groupId(), Group()).first;
 	auto &items = i->second.items;
-	if (items.size() < kMaxItemsInGroup) {
-		items.insert(findPositionForItem(items, item), item);
+	auto position = std::size_t();
+	if (tdesktop_message_groups_register(
+			&items, items.size(), item->id.bare, GroupIdAt, &position)) {
+		items.insert(begin(items) + position, item);
 		if (items.size() > 1) {
 			refreshViews(items);
 		}
@@ -63,10 +83,10 @@ void Groups::unregisterMessage(not_null<const HistoryItem*> item) {
 	const auto i = _groups.find(groupId);
 	if (i != end(_groups)) {
 		auto &items = i->second.items;
-		const auto removed = ranges::remove(items, item);
-		const auto last = end(items);
-		if (removed != last) {
-			items.erase(removed, last);
+		const auto kept = tdesktop_message_groups_remove(
+			&items, items.size(), item.get(), GroupItemAt, GroupCopyItem);
+		if (kept != items.size()) {
+			items.erase(begin(items) + kept, end(items));
 			if (!items.empty()) {
 				refreshViews(items);
 			} else {
@@ -100,37 +120,35 @@ void Groups::refreshMessage(
 		return;
 	}
 
-	const auto position = findPositionForItem(items, item);
-	auto current = ranges::find(items, item);
-	if (current == end(items)) {
-		items.insert(position, item);
-	} else if (position == current + 1) {
-		return;
-	} else if (position > current + 1) {
-		for (++current; current != position; ++current) {
-			std::swap(*(current - 1), *current);
-		}
-	} else if (position < current) {
-		for (; current != position; --current) {
-			std::swap(*(current - 1), *current);
-		}
-	} else {
+	auto current = std::size_t();
+	auto position = std::size_t();
+	tdesktop_message_groups_reposition(
+		&items,
+		items.size(),
+		item.get(),
+		item->id.bare,
+		GroupIdAt,
+		GroupItemAt,
+		&current,
+		&position);
+	if (current == items.size()) {
+		items.insert(begin(items) + position, item);
+	} else if (position == items.size()) {
 		Unexpected("Position of item in Groups::refreshMessage().");
+	} else if (position == current) {
+		return;
+	} else if (position > current) {
+		std::rotate(
+			begin(items) + current,
+			begin(items) + current + 1,
+			begin(items) + position + 1);
+	} else {
+		std::rotate(
+			begin(items) + position,
+			begin(items) + current,
+			begin(items) + current + 1);
 	}
 	refreshViews(items);
-}
-
-HistoryItemsList::const_iterator Groups::findPositionForItem(
-		const HistoryItemsList &group,
-		not_null<HistoryItem*> item) {
-	const auto last = end(group);
-	const auto itemId = item->id;
-	for (auto result = begin(group); result != last; ++result) {
-		if ((*result)->id > itemId) {
-			return result;
-		}
-	}
-	return last;
 }
 
 const Group *Groups::find(not_null<const HistoryItem*> item) const {
@@ -165,13 +183,8 @@ not_null<HistoryItem*> Groups::findItemToEdit(
 		return item;
 	}
 	const auto &list = group->items;
-	const auto it = ranges::find_if(
-		list,
-		ranges::not_fn(&HistoryItem::emptyText));
-	if (it == end(list)) {
-		return list.front();
-	}
-	return (*it);
+	return list[tdesktop_message_groups_edit(
+		&list, list.size(), GroupHasText)];
 }
 
 } // namespace Data

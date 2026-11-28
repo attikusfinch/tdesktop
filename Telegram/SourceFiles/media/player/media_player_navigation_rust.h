@@ -19,6 +19,43 @@ struct TgPlayerPageId {
 	bool currentPeer;
 };
 
+enum class TgPlayerPlaylistRefresh : int {
+	Keep,
+	Reload,
+	CheckDistance,
+};
+
+enum class TgPlayerPlaylistViewer : int {
+	Merged,
+	Scheduled,
+	SavedMusic,
+};
+
+enum class TgPlayerPlaylistModeChange : int {
+	Refresh,
+	ValidateShuffle,
+	ClearShuffle,
+	Keep,
+};
+
+TgPlayerPlaylistRefresh tdesktop_player_playlist_refresh(
+	bool hasKey,
+	bool hasSlice,
+	bool matchesRequest,
+	bool sliceMatchesRequest);
+bool tdesktop_player_playlist_distance_valid(int distance);
+TgPlayerPlaylistViewer tdesktop_player_playlist_viewer(
+	std::int64_t topic,
+	std::int64_t scheduledTopic,
+	std::int64_t savedMusicTopic);
+std::int64_t tdesktop_player_playlist_opposite_anchor(
+	bool atStart,
+	bool migrated,
+	std::int64_t serverMaxId);
+TgPlayerPlaylistModeChange tdesktop_player_playlist_mode_change(
+	bool repeatChanged,
+	int mode);
+
 struct TgPlayerPlaylistMove {
 	int unwrapped;
 	int index;

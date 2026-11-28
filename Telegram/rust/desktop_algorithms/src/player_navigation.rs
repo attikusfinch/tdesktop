@@ -11,6 +11,102 @@ const SHUFFLE_PLAYLIST_LIMIT: usize = 10_000;
 const REMEMBER_SHUFFLED_ITEMS: i32 = 16;
 type Draw = extern "C" fn(i32) -> i32;
 
+#[repr(i32)]
+pub enum PlaylistRefresh {
+    Keep,
+    Reload,
+    CheckDistance,
+}
+
+#[no_mangle]
+pub extern "C" fn tdesktop_player_playlist_refresh(
+    has_key: bool,
+    has_slice: bool,
+    matches_request: bool,
+    slice_matches_request: bool,
+) -> PlaylistRefresh {
+    if !has_key {
+        if has_slice {
+            PlaylistRefresh::Reload
+        } else {
+            PlaylistRefresh::Keep
+        }
+    } else if !has_slice {
+        PlaylistRefresh::Reload
+    } else if matches_request {
+        PlaylistRefresh::Keep
+    } else if slice_matches_request {
+        PlaylistRefresh::CheckDistance
+    } else {
+        PlaylistRefresh::Reload
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn tdesktop_player_playlist_distance_valid(distance: i32) -> bool {
+    // Refresh when the current key is this far from the requested center.
+    distance.unsigned_abs() < 28
+}
+
+#[repr(i32)]
+pub enum PlaylistViewer {
+    Merged,
+    Scheduled,
+    SavedMusic,
+}
+
+#[no_mangle]
+pub extern "C" fn tdesktop_player_playlist_viewer(
+    topic: i64,
+    scheduled_topic: i64,
+    saved_music_topic: i64,
+) -> PlaylistViewer {
+    if topic == scheduled_topic {
+        PlaylistViewer::Scheduled
+    } else if topic == saved_music_topic {
+        PlaylistViewer::SavedMusic
+    } else {
+        PlaylistViewer::Merged
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn tdesktop_player_playlist_opposite_anchor(
+    at_start: bool,
+    migrated: bool,
+    server_max_id: i64,
+) -> i64 {
+    if at_start {
+        server_max_id - 1
+    } else if migrated {
+        1 - server_max_id
+    } else {
+        1
+    }
+}
+
+#[repr(i32)]
+pub enum PlaylistModeChange {
+    Refresh,
+    ValidateShuffle,
+    ClearShuffle,
+    Keep,
+}
+
+#[no_mangle]
+pub extern "C" fn tdesktop_player_playlist_mode_change(
+    repeat_changed: bool,
+    mode: i32,
+) -> PlaylistModeChange {
+    // The media mode discriminants are checked at the C++ call sites.
+    match (repeat_changed, mode) {
+        (true, 2) => PlaylistModeChange::Refresh,
+        (true, _) => PlaylistModeChange::Keep,
+        (false, 2) => PlaylistModeChange::ValidateShuffle,
+        (false, _) => PlaylistModeChange::ClearShuffle,
+    }
+}
+
 #[repr(C)]
 pub struct PlaylistMove {
     unwrapped: i32,
