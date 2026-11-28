@@ -581,6 +581,7 @@ PRIVATE
     chat_helpers/emoji_interactions.h
     chat_helpers/emoji_keywords.cpp
     chat_helpers/emoji_keywords.h
+    chat_helpers/emoji_keywords_rust.h
     chat_helpers/emoji_list_widget.cpp
     chat_helpers/emoji_list_widget.h
     chat_helpers/emoji_picker_overlay.cpp
@@ -782,6 +783,7 @@ PRIVATE
     data/data_cloud_file.h
     data/data_cloud_themes.cpp
     data/data_cloud_themes.h
+    data/data_cloud_themes_bridge.h
     data/data_community.cpp
     data/data_community.h
     data/data_compose_stash.h

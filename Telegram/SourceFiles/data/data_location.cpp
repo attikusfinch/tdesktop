@@ -9,8 +9,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "data/data_file_origin.h"
 #include "ui/image/image.h"
-
-#include <cmath>
+#include "ui/image/image_location_bridge.h"
 
 namespace Data {
 namespace {
@@ -23,10 +22,7 @@ namespace {
 } // namespace
 
 bool ValidGeoCoordinates(float64 lat, float64 lon) {
-	return std::isfinite(lat)
-		&& std::isfinite(lon)
-		&& (std::abs(lat) <= 90.)
-		&& (std::abs(lon) <= 180.);
+	return tdesktop_image_geo_valid(lat, lon);
 }
 
 LocationPoint::LocationPoint(float64 lat, float64 lon, uint64 accessHash)

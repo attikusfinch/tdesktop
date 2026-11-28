@@ -10,9 +10,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "base/openssl_help.h"
 #include "media/media_common.h"
 #include "storage/cache/storage_cache_types.h"
+#include "ui/image/image_location_bridge.h"
 #include "ui/widgets/fields/input_field.h"
-
-#include <QtCore/QtEndian>
 
 namespace Data {
 namespace {
@@ -21,10 +20,13 @@ constexpr auto kDocumentCacheTag = 0x0000000000000100ULL;
 constexpr auto kDocumentCacheMask = 0x00000000000000FFULL;
 constexpr auto kDocumentThumbCacheTag = 0x0000000000000200ULL;
 constexpr auto kDocumentThumbCacheMask = 0x00000000000000FFULL;
-constexpr auto kAudioAlbumThumbCacheTag = 0x0000000000000300ULL;
-constexpr auto kWebDocumentCacheTag = 0x0000020000000000ULL;
-constexpr auto kUrlCacheTag = 0x0000030000000000ULL;
-constexpr auto kGeoPointCacheTag = 0x0000040000000000ULL;
+Storage::Cache::Key DownloadHashKey(const QByteArray &url, bool web) {
+	std::uint8_t hash[32];
+	openssl::Sha256To(bytes::object_as_span(&hash), bytes::make_span(url));
+	std::uint64_t key[2];
+	tdesktop_image_download_hash_key(web, &hash, &key);
+	return { key[0], key[1] };
+}
 
 } // namespace
 
@@ -44,58 +46,30 @@ Storage::Cache::Key DocumentThumbCacheKey(int32 dcId, uint64 id) {
 }
 
 Storage::Cache::Key WebDocumentCacheKey(const WebFileLocation &location) {
-	const auto CacheDcId = 4; // The default production value. Doesn't matter.
-	const auto dcId = uint64(CacheDcId) & 0xFFULL;
-	const auto &url = location.url();
-	const auto hash = openssl::Sha256(bytes::make_span(url));
-	const auto bytes = bytes::make_span(hash);
-	const auto bytes1 = bytes.subspan(0, sizeof(uint32));
-	const auto bytes2 = bytes.subspan(sizeof(uint32), sizeof(uint64));
-	const auto part1 = qFromUnaligned<uint32>(bytes1.data());
-	const auto part2 = qFromUnaligned<uint64>(bytes2.data());
-	return Storage::Cache::Key{
-		Data::kWebDocumentCacheTag | (dcId << 32) | part1,
-		part2
-	};
+	return DownloadHashKey(location.url(), true);
 }
 
 Storage::Cache::Key UrlCacheKey(const QString &location) {
-	const auto url = location.toUtf8();
-	const auto hash = openssl::Sha256(bytes::make_span(url));
-	const auto bytes = bytes::make_span(hash);
-	const auto bytes1 = bytes.subspan(0, sizeof(uint32));
-	const auto bytes2 = bytes.subspan(sizeof(uint32), sizeof(uint64));
-	const auto bytes3 = bytes.subspan(
-		sizeof(uint32) + sizeof(uint64),
-		sizeof(uint16));
-	const auto part1 = qFromUnaligned<uint32>(bytes1.data());
-	const auto part2 = qFromUnaligned<uint64>(bytes2.data());
-	const auto part3 = qFromUnaligned<uint16>(bytes3.data());
-	return Storage::Cache::Key{
-		Data::kUrlCacheTag | (uint64(part3) << 32) | part1,
-		part2
-	};
+	return DownloadHashKey(location.toUtf8(), false);
 }
 
 Storage::Cache::Key GeoPointCacheKey(const GeoPointLocation &location) {
-	const auto zoomscale = ((uint32(location.zoom) & 0x0FU) << 8)
-		| (uint32(location.scale) & 0x0FU);
-	const auto widthheight = ((uint32(location.width) & 0xFFFFU) << 16)
-		| (uint32(location.height) & 0xFFFFU);
-	return Storage::Cache::Key{
-		Data::kGeoPointCacheTag | (uint64(zoomscale) << 32) | widthheight,
-		(uint64(base::SafeRound(
-			std::abs(location.lat + 360.) * 1000000)) << 32)
-		| uint64(base::SafeRound(std::abs(location.lon + 360.) * 1000000))
-	};
+	const auto fields = ImageLocationBridge::GeoFields(location);
+	std::uint64_t key[2];
+	tdesktop_image_geo_key(
+		&fields,
+		uint64(base::SafeRound(std::abs(location.lat + 360.) * 1000000)),
+		uint64(base::SafeRound(std::abs(location.lon + 360.) * 1000000)),
+		false,
+		&key);
+	return { key[0], key[1] };
 }
 
 Storage::Cache::Key AudioAlbumThumbCacheKey(
 		const AudioAlbumThumbLocation &location) {
-	return Storage::Cache::Key{
-		Data::kAudioAlbumThumbCacheTag,
-		location.documentId,
-	};
+	std::uint64_t key[2];
+	tdesktop_image_album_key(location.documentId, &key);
+	return { key[0], key[1] };
 }
 
 } // namespace Data

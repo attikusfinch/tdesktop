@@ -8,12 +8,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #pragma once
 
 #include "data/data_peer_id.h"
+#include "ui/image/image_location_bridge.h"
 
 class FileLoader;
-
-namespace ImageLocationBridge {
-struct StorageFields;
-} // namespace ImageLocationBridge
 
 namespace Storage {
 namespace Cache {
@@ -318,37 +315,16 @@ struct GeoPointLocation {
 	int32 scale = 0;
 };
 
-inline bool operator==(
-		const GeoPointLocation &a,
-		const GeoPointLocation &b) {
-	return (a.lat == b.lat)
-		&& (a.lon == b.lon)
-		&& (a.access == b.access)
-		&& (a.width == b.width)
-		&& (a.height == b.height)
-		&& (a.zoom == b.zoom)
-		&& (a.scale == b.scale);
+inline bool operator==(const GeoPointLocation &a, const GeoPointLocation &b) {
+	const auto first = ImageLocationBridge::GeoFields(a);
+	const auto second = ImageLocationBridge::GeoFields(b);
+	return tdesktop_image_geo_compare(&first, &second) == 2;
 }
 
-inline bool operator<(
-		const GeoPointLocation &a,
-		const GeoPointLocation &b) {
-	return std::tie(
-		a.access,
-		a.lat,
-		a.lon,
-		a.width,
-		a.height,
-		a.zoom,
-		a.scale)
-		< std::tie(
-			b.access,
-			b.lat,
-			b.lon,
-			b.width,
-			b.height,
-			b.zoom,
-			b.scale);
+inline bool operator<(const GeoPointLocation &a, const GeoPointLocation &b) {
+	const auto first = ImageLocationBridge::GeoFields(a);
+	const auto second = ImageLocationBridge::GeoFields(b);
+	return tdesktop_image_geo_compare(&first, &second) == 1;
 }
 
 inline bool operator!=(
