@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "ui/chat/choose_theme_controller.h"
 
+#include "ui/chat/choose_theme_controller_bridge.h"
+
 #include "apiwrap.h"
 #include "boxes/background_box.h"
 #include "boxes/transfer_gift_box.h"
@@ -43,6 +45,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 namespace Ui {
 namespace {
+
+using namespace ChatThemePickerBridge;
 
 const auto kDisableElement = [] { return u"disable"_q; };
 
@@ -350,23 +354,25 @@ void ChooseThemeController::initButtons() {
 		}));
 	});
 	apply->setClickedCallback([=] {
-		if (const auto chosen = findChosen()) {
-			const auto was = _peer->themeToken();
-			const auto now = chosen->key ? _chosen.current() : QString();
-			const auto user = chosen->gift
-				? chosen->gift->themeUser
-				: nullptr;
-			if (was != now) {
-				if (!user || user == _peer) {
-					setTheme(now, chosen->theme);
-				} else {
-					confirmTakeGiftTheme(now, chosen->theme, user);
-				}
-			} else {
-				_controller->toggleChooseChatTheme(_peer);
-			}
-		} else {
+		const auto chosen = findChosen();
+		const auto was = chosen ? _peer->themeToken() : QString();
+		const auto now = (chosen && chosen->key) ? _chosen.current() : QString();
+		const auto user = (chosen && chosen->gift)
+			? chosen->gift->themeUser
+			: nullptr;
+		switch (td_chat_theme_apply(
+				chosen != nullptr,
+				was != now,
+				user && (user != _peer))) {
+		case Apply::Close:
 			_controller->toggleChooseChatTheme(_peer);
+			break;
+		case Apply::Set:
+			setTheme(now, chosen->theme);
+			break;
+		case Apply::Confirm:
+			confirmTakeGiftTheme(now, chosen->theme, user);
+			break;
 		}
 	});
 	choose->setClickedCallback([=] {
@@ -489,7 +495,10 @@ void ChooseThemeController::initList() {
 			const auto mouse = static_cast<QMouseEvent*>(event.get());
 			const auto entry = byPoint(mouse->pos());
 			const auto chosen = chosenText(entry);
-			if (entry && chosen == _pressed && chosen != _chosen.current()) {
+			if (td_chat_theme_select(
+					entry != nullptr,
+					chosen == _pressed,
+					chosen == _chosen.current())) {
 				clearCurrentBackgroundState();
 				if (const auto was = findChosen()) {
 					was->chosen = false;
@@ -507,16 +516,10 @@ void ChooseThemeController::initList() {
 			_pressed = QString();
 		} else if (type == QEvent::Wheel) {
 			const auto wheel = static_cast<QWheelEvent*>(event.get());
-			const auto was = _inner->x();
-			updateInnerLeft((wheel->angleDelta().x() != 0)
-				? (was + (wheel->pixelDelta().x()
-					? wheel->pixelDelta().x()
-					: wheel->angleDelta().x()))
-				: (wheel->angleDelta().y() != 0)
-				? (was + (wheel->pixelDelta().y()
-					? wheel->pixelDelta().y()
-					: wheel->angleDelta().y()))
-				: was);
+			const auto angle = wheel->angleDelta();
+			const auto pixel = wheel->pixelDelta();
+			updateInnerLeft(_inner->x() + td_chat_theme_wheel_delta(
+				angle.x(), angle.y(), pixel.x(), pixel.y()));
 		}
 	}, lifetime());
 
@@ -548,19 +551,18 @@ void ChooseThemeController::initList() {
 void ChooseThemeController::applyInitialInnerLeft() {
 	if (const auto chosen = findChosen()) {
 		updateInnerLeft(
-			_content->width() / 2 - chosen->geometry.center().x());
+			td_chat_theme_initial_left(
+				_content->width(),
+				chosen->geometry.center().x()));
 	}
 	_initialInnerLeftApplied = true;
 }
 
 void ChooseThemeController::updateInnerLeft(int now) {
-	const auto skip = _content->width() - _inner->width();
-	const auto clamped = (skip >= 0)
-		? (skip / 2)
-		: std::clamp(now, skip, 0);
+	const auto content = _content->width();
+	const auto clamped = td_chat_theme_inner_left(content, _inner->width(), now);
 	_inner->move(clamped, 0);
-	const auto visibleTill = -clamped + _content->width();
-	if (_giftsFinishAt - visibleTill < _content->width()) {
+	if (td_chat_theme_load_more(_content->width(), clamped, _giftsFinishAt)) {
 		_peer->owner().cloudThemes().myGiftThemesLoadMore();
 	}
 }
@@ -588,9 +590,10 @@ auto ChooseThemeController::findChosen() -> Entry* {
 		return nullptr;
 	}
 	for (auto &entry : _entries) {
-		if (!entry.key && chosen == kDisableElement()) {
-			return &entry;
-		} else if (chosen == entry.token) {
+		if (td_chat_theme_matches(
+				!!entry.key,
+				chosen == kDisableElement(),
+				chosen == entry.token)) {
 			return &entry;
 		}
 	}
@@ -610,7 +613,8 @@ void ChooseThemeController::fill(
 	const auto skip = st::chatThemeEntrySkip;
 	const auto &margin = st::chatThemeEntryMargin;
 	const auto initial = _peer->themeToken();
-	if (initial.isEmpty()) {
+	if (td_chat_theme_initial_choice(true, initial.isEmpty(), false)
+		== InitialChoice::Reset) {
 		_chosen = kDisableElement();
 	}
 
@@ -625,40 +629,42 @@ void ChooseThemeController::fill(
 			return;
 		}
 		clearCurrentBackgroundState();
-		if (_chosen.current().isEmpty() && !initial.isEmpty()) {
+		if (td_chat_theme_initial_choice(
+				false, initial.isEmpty(), _chosen.current().isEmpty())
+			== InitialChoice::PeerToken) {
 			_chosen = initial;
 		}
 
 		_cachingLifetime.destroy();
 		const auto old = base::take(_entries);
 		auto x = margin.left();
-		_entries.push_back({
-			.emoji = _disabledEmoji,
-			.preview = GenerateEmptyPreview(),
-			.geometry = QRect(QPoint(x, margin.top()), single),
-			.chosen = (_chosen.current() == kDisableElement()),
-		});
-		Assert(_entries.front().emoji != nullptr);
-		style::PaletteChanged(
-		) | rpl::on_next([=] {
-			_entries.front().preview = GenerateEmptyPreview();
-		}, _cachingLifetime);
-
-		const auto type = dark
+		const auto advance = [&] {
+			x = td_chat_theme_next_x(x, single.width(), skip);
+		};
+		const auto geometry = [&](bool reset) {
+			const auto top = td_chat_theme_entry_top(reset, margin.top(), skip);
+			return QRect(QPoint(x, top), single);
+		};
+		const auto mode = td_chat_theme_mode(dark);
+		const auto type = (mode == Mode::Dark)
 			? Data::CloudThemeType::Dark
 			: Data::CloudThemeType::Light;
 
-		x += single.width() + skip;
-
 		const auto owner = &_controller->session().data();
-		const auto manager = &owner->customEmojiManager();
+		using Manager = decltype(&owner->customEmojiManager());
+		auto manager = Manager();
 		const auto push = [&](
 				const Data::CloudTheme &theme,
-				const QString &token) {
-			if (token.isEmpty() || !theme.settings.contains(type)) {
+				const QString &token,
+				Source source) {
+			if (!td_chat_theme_include(
+					source == Source::Initial,
+					token == initial,
+					token.isEmpty(),
+					theme.settings.contains(type))) {
 				return;
 			}
-			const auto key = ChatThemeKey{ theme.id, dark };
+			const auto key = ChatThemeKey{ theme.id, mode == Mode::Dark };
 			const auto isChosen = (_chosen.current() == token);
 			const auto themeUser = theme.unique
 				? theme.unique->themeUser
@@ -679,7 +685,7 @@ void ChooseThemeController::fill(
 				.emoji = (theme.emoticon.isEmpty()
 					? nullptr
 					: Ui::Emoji::Find(theme.emoticon)),
-				.geometry = QRect(QPoint(x, skip), single),
+				.geometry = geometry(false),
 				.chosen = isChosen,
 			});
 			_controller->cachedChatThemeValue(
@@ -734,31 +740,56 @@ void ChooseThemeController::fill(
 					_inner->update();
 				}, _cachingLifetime);
 			}, _cachingLifetime);
-			x += single.width() + skip;
+			advance();
 		};
 
-		_giftsFinishAt = 0;
-		if (const auto now = cloudThemes->themeForToken(initial)) {
-			push(*now, initial);
-		}
-		for (const auto &token : cloudThemes->myGiftThemesTokens()) {
-			if (const auto found = cloudThemes->themeForToken(token)) {
-				if (token != initial) {
-					push(*found, token);
-					_giftsFinishAt = x;
+		auto visit = [&](Source source) {
+			switch (source) {
+			case Source::Reset:
+				_entries.push_back({
+					.emoji = _disabledEmoji,
+					.preview = GenerateEmptyPreview(),
+					.geometry = geometry(true),
+					.chosen = (_chosen.current() == kDisableElement()),
+				});
+				Assert(_entries.front().emoji != nullptr);
+				style::PaletteChanged(
+				) | rpl::on_next([=] {
+					_entries.front().preview = GenerateEmptyPreview();
+				}, _cachingLifetime);
+				break;
+			case Source::Initial:
+				advance();
+				manager = &owner->customEmojiManager();
+				_giftsFinishAt = 0;
+				if (const auto now = cloudThemes->themeForToken(initial)) {
+					push(*now, initial, source);
 				}
-			}
-		}
-		for (const auto &theme : themes) {
-			if (const auto emoji = Ui::Emoji::Find(theme.emoticon)) {
-				const auto token = emoji->text();
-				if (token != initial) {
-					push(theme, token);
+				break;
+			case Source::Gift:
+				for (const auto &token : cloudThemes->myGiftThemesTokens()) {
+					if (const auto found = cloudThemes->themeForToken(token)) {
+						push(*found, token, source);
+						_giftsFinishAt = td_chat_theme_gift_boundary(
+							_giftsFinishAt, x, token == initial);
+					}
 				}
+				break;
+			case Source::Standard:
+				for (const auto &theme : themes) {
+					if (const auto emoji = Ui::Emoji::Find(theme.emoticon)) {
+						push(theme, emoji->text(), source);
+					}
+				}
+				break;
 			}
-		}
+		};
+		td_chat_theme_build(&visit, [](void *context, Source source) {
+			(*static_cast<decltype(visit)*>(context))(source);
+		});
 
-		const auto full = x - skip + margin.right();
+		const auto full = td_chat_theme_full_width(
+			x, skip, margin.right());
 		_inner->resize(
 			full,
 			margin.top() + single.height() + margin.bottom());
