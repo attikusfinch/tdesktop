@@ -248,6 +248,23 @@ pub unsafe extern "C" fn desktop_export_json_array(
     write(context, output.as_ptr(), output.len());
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn desktop_export_json_array_parts(
+    depth: usize,
+    write: Write,
+    context: *mut c_void,
+) {
+    let mut output = vec![b'['];
+    item_start(&mut output, depth + 1, false);
+    write(context, output.as_ptr(), output.len());
+    output.clear();
+    item_start(&mut output, depth + 1, true);
+    write(context, output.as_ptr(), output.len());
+    output.clear();
+    close(&mut output, depth, b']');
+    write(context, output.as_ptr(), output.len());
+}
+
 const PLAIN_TEXT: u8 = 10;
 
 fn append_text_object(output: &mut Vec<u8>, part: &TextPart, text: &[u8], depth: usize) {

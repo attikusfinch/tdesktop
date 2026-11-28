@@ -22,8 +22,6 @@ struct Message {
 	std::uint8_t showForwardedAsOriginal;
 	std::uint8_t forwardedFromUser;
 	std::uint8_t hasForwardedName;
-	std::uint8_t sameForwardedName = 0;
-	std::uint8_t startsNextPage = 0;
 };
 
 struct Grouping {
@@ -32,10 +30,9 @@ struct Grouping {
 	std::uint8_t dateMarker;
 };
 
-extern "C" void tg_export_html_group_slice(
-	const Message *seed,
-	const Message *messages,
-	std::uint32_t count,
-	Grouping *groupings);
+extern "C" Grouping tg_export_html_group_message(
+	const Message *previous,
+	const Message &message,
+	bool sameForwardedName);
 
 } // namespace Export::Output::HtmlGroupsRust

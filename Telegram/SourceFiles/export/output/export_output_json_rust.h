@@ -753,6 +753,10 @@ void desktop_export_json_object(
 	std::size_t depth,
 	JsonWrite write,
 	void *context);
+void desktop_export_json_array_parts(
+	std::size_t depth,
+	JsonWrite write,
+	void *context) noexcept;
 void desktop_export_json_array(
 	const JsonBytes *items,
 	std::size_t count,

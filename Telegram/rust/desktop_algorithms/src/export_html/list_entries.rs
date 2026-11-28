@@ -16,7 +16,6 @@ pub struct SummarySection {
     label: Bytes,
     section_type: Bytes,
     link: Bytes,
-    depth: usize,
     count: i32,
 }
 
@@ -51,21 +50,14 @@ pub unsafe extern "C" fn tg_export_html_generic_list_entry_body(
     unsafe { write(context, output.as_ptr(), output.len()) };
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn tg_export_html_summary_section(
-    input: &SummarySection,
-    context: *mut c_void,
-    write: Write,
-) {
-    let mut output = Vec::new();
-    let depth = input.depth;
+unsafe fn append_summary_section(output: &mut Vec<u8>, input: &SummarySection, depth: usize) {
     let class = [b"section block_link ".as_slice(), unsafe {
         input.section_type.read()
     }]
     .concat();
     let href = [unsafe { input.link.read() }, b"#allow_back"].concat();
     append_open_tag(
-        &mut output,
+        output,
         b"a",
         [
             (b"class".as_slice(), &class[..]),
@@ -76,17 +68,31 @@ pub unsafe extern "C" fn tg_export_html_summary_section(
         false,
     );
     text_div(
-        &mut output,
+        output,
         b"counter details",
         input.count.to_string().as_bytes(),
         depth + 1,
     );
     text_div(
-        &mut output,
+        output,
         b"label bold",
         unsafe { input.label.read() },
         depth + 1,
     );
-    append_close_tag(&mut output, b"</a>\n", depth);
+    append_close_tag(output, b"</a>\n", depth);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tg_export_html_summary_sections(
+    entries: *const SummarySection,
+    count: usize,
+    depth: usize,
+    context: *mut c_void,
+    write: Write,
+) {
+    let mut output = Vec::new();
+    for entry in unsafe { borrowed(entries, count) } {
+        unsafe { append_summary_section(&mut output, entry, depth) };
+    }
     unsafe { write(context, output.as_ptr(), output.len()) };
 }

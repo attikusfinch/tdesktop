@@ -671,7 +671,6 @@ struct SummarySection {
 	Bytes label;
 	Bytes sectionType;
 	Bytes link;
-	std::size_t depth;
 	std::int32_t count;
 };
 
@@ -1243,8 +1242,10 @@ void tg_export_html_generic_list_entry_body(
 	void *context,
 	Write write);
 
-void tg_export_html_summary_section(
-	const SummarySection &input,
+void tg_export_html_summary_sections(
+	const SummarySection *entries,
+	std::size_t count,
+	std::size_t depth,
 	void *context,
 	Write write);
 

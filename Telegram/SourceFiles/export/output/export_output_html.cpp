@@ -3019,11 +3019,8 @@ public:
 	[[nodiscard]] QByteArray pushHeader(
 		const QByteArray &header,
 		const QString &path = QString());
-	[[nodiscard]] QByteArray pushSection(
-		const QByteArray &label,
-		const QByteArray &type,
-		int count,
-		const QString &path);
+	[[nodiscard]] QByteArray pushSections(
+		const std::vector<SavedSection> &sections);
 	[[nodiscard]] QByteArray pushAbout(
 		const QByteArray &text,
 		bool withDivider = false);
@@ -3409,19 +3406,27 @@ QByteArray HtmlWriter::Wrap::pushHeader(
 	return result;
 }
 
-QByteArray HtmlWriter::Wrap::pushSection(
-		const QByteArray &header,
-		const QByteArray &type,
-		int count,
-		const QString &link) {
+QByteArray HtmlWriter::Wrap::pushSections(
+		const std::vector<SavedSection> &sections) {
+	auto links = std::vector<QByteArray>();
+	auto entries = std::vector<HtmlRust::SummarySection>();
+	links.reserve(sections.size());
+	entries.reserve(sections.size());
+	for (const auto &section : sections) {
+		entries.push_back({
+			section.label,
+			section.type,
+			links.emplace_back(relativePath(section.path).toUtf8()),
+			section.count,
+		});
+	}
 	auto result = QByteArray();
-	HtmlRust::tg_export_html_summary_section({
-		header,
-		type,
-		link.toUtf8(),
+	HtmlRust::tg_export_html_summary_sections(
+		entries.data(),
+		entries.size(),
 		std::size_t(indent().size()),
-		count,
-	}, &result, WriteHtmlBytes);
+		&result,
+		WriteHtmlBytes);
 	return result;
 }
 
@@ -5795,19 +5800,6 @@ Result HtmlWriter::writeDialogSlice(const Data::MessagesSlice &data) {
 	const auto messageLinkWrapper = [&](int messageId, QByteArray text) {
 		return wrapMessageLink(messageId, text);
 	};
-	auto included = std::vector<std::uint8_t>();
-	included.reserve(data.list.size());
-	for (const auto &message : data.list) {
-		included.push_back(!Data::SkipMessageByDate(message, _settings));
-	}
-	auto placements = std::vector<HtmlPagesRust::MessagePlacement>(
-		data.list.size());
-	const auto count = HtmlPagesRust::tg_export_html_plan_slice(
-		included.data(),
-		std::uint32_t(included.size()),
-		_messagesCount,
-		placements.data());
-
 	const auto groupInput = [](const auto &message) {
 		return HtmlGroupsRust::Message{
 			.fromId = message.fromId.value,
@@ -5823,41 +5815,24 @@ Result HtmlWriter::writeDialogSlice(const Data::MessagesSlice &data) {
 			.hasForwardedName = !message.forwardedFromName.isEmpty(),
 		};
 	};
-	const auto seed = _lastMessageInfo
-		? std::optional(groupInput(*_lastMessageInfo))
-		: std::nullopt;
-	auto previousName = _lastMessageInfo
-		? _lastMessageInfo->forwardedFromName
-		: QString();
-	auto groupInputs = std::vector<HtmlGroupsRust::Message>();
-	groupInputs.reserve(count);
-	for (auto i = std::uint32_t(); i != count; ++i) {
-		const auto &placement = placements[i];
-		const auto &message = data.list[placement.offset];
-		auto input = groupInput(message);
-		input.sameForwardedName = !(message.forwardedFromName != previousName);
-		input.startsNextPage = (placement.startsNextPage != 0);
-		groupInputs.push_back(input);
-		previousName = message.forwardedFromName;
-	}
-	auto groupings = std::vector<HtmlGroupsRust::Grouping>(count);
-	HtmlGroupsRust::tg_export_html_group_slice(
-		seed ? &*seed : nullptr,
-		groupInputs.data(),
-		count,
-		groupings.data());
-
 	auto previous = _lastMessageInfo.get();
+	auto previousInput = std::optional<HtmlGroupsRust::Message>();
+	auto window = HtmlPagesRust::PageWindow{};
 	auto saved = std::optional<MessageInfo>();
 	auto block = QByteArray();
-	for (auto i = std::uint32_t(); i != count; ++i) {
-		const auto &placement = placements[i];
-		const auto &message = data.list[placement.offset];
-		if (placement.startsNextPage) {
+	for (const auto &message : data.list) {
+		if (Data::SkipMessageByDate(message, _settings)) {
+			continue;
+		}
+		if (!window.remaining) {
+			window = HtmlPagesRust::tg_export_html_page_window(_messagesCount);
+		}
+		if (window.startsNextPage) {
+			window.startsNextPage = false;
 			if (const auto result = _chat->writeBlock(block); !result) {
 				return result;
 			} else if (const auto next = switchToNextChatFile(
-					placement.page)) {
+					window.page)) {
 				Assert(saved.has_value() || _lastMessageInfo != nullptr);
 				const auto id = saved ? saved->id : _lastMessageInfo->id;
 				_lastMessageIdsPerFile.push_back(
@@ -5867,19 +5842,29 @@ Result HtmlWriter::writeDialogSlice(const Data::MessagesSlice &data) {
 				block = QByteArray();
 				_lastMessageInfo = nullptr;
 				previous = nullptr;
+				previousInput.reset();
 				saved = std::nullopt;
 			} else {
 				return next;
 			}
 		}
 		if (_chatFileEmpty) {
-			if (const auto result = writeDialogOpening(placement.page); !result) {
+			if (const auto result = writeDialogOpening(window.page); !result) {
 				return result;
 			}
 			_chatFileEmpty = false;
 		}
 		const auto date = message.date;
-		const auto &grouping = groupings[i];
+		if (previous && !previousInput) {
+			previousInput = groupInput(*previous);
+		}
+		const auto input = groupInput(message);
+		const auto sameForwardedName = previous
+			&& !(message.forwardedFromName != previous->forwardedFromName);
+		const auto grouping = HtmlGroupsRust::tg_export_html_group_message(
+			previousInput ? &*previousInput : nullptr,
+			input,
+			sameForwardedName);
 		if (grouping.dateMarker) {
 			block.append(_chat->pushServiceMessage(
 				--_dateMessageId,
@@ -5899,8 +5884,10 @@ Result HtmlWriter::writeDialogSlice(const Data::MessagesSlice &data) {
 		block.append(content);
 
 		++_messagesCount;
+		--window.remaining;
 		saved = info;
 		previous = &*saved;
+		previousInput = input;
 	}
 	if (saved) {
 		_lastMessageInfo = std::make_unique<MessageInfo>(*saved);
@@ -6074,18 +6061,11 @@ Result HtmlWriter::writeSections() {
 		_summaryNeedDivider = false;
 	}
 
-	auto block = QByteArray();
 	ranges::sort(_savedSections, std::less<>(), [](const SavedSection &data) {
 		return data.priority;
 	});
-	for (const auto &section : base::take(_savedSections)) {
-		block.append(_summary->pushSection(
-			section.label,
-			section.type,
-			section.count,
-			_summary->relativePath(section.path)));
-	}
-	return _summary->writeBlock(block);
+	const auto sections = base::take(_savedSections);
+	return _summary->writeBlock(_summary->pushSections(sections));
 }
 
 QByteArray HtmlWriter::wrapMessageLink(int messageId, QByteArray text) {
