@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "boxes/edit_caption_box.h"
 
+#include "boxes/edit_caption_bridge.h"
+
 #include "api/api_editing.h"
 #include "api/api_text_entities.h"
 #include "apiwrap.h"
@@ -36,6 +38,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "editor/photo_editor.h"
 #include "editor/photo_editor_layer_widget.h"
 #include "history/view/controls/history_view_compose_ai_button.h"
+#include "history/view/controls/media_edit_manager_bridge.h"
 #include "history/history.h"
 #include "history/history_drag_area.h"
 #include "history/history_item.h"
@@ -78,6 +81,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 namespace {
 
+using namespace EditCaptionBridge;
+
 constexpr auto kChangesDebounceTimeout = crl::time(1000);
 
 [[nodiscard]] Ui::PreparedList ListFromMimeData(
@@ -108,27 +113,55 @@ constexpr auto kChangesDebounceTimeout = crl::time(1000);
 	}
 	const auto media = item->media();
 
-	if (media->photo()) {
-		return Ui::AlbumType::PhotoVideo;
-	} else if (const auto document = media->document()) {
-		if (document->isVideoFile()) {
-			return Ui::AlbumType::PhotoVideo;
-		} else if (document->isSong()) {
-			return Ui::AlbumType::Music;
-		} else {
-			return Ui::AlbumType::File;
-		}
-	}
-	return Ui::AlbumType();
+	const auto photo = (media->photo() != nullptr);
+	const auto document = photo ? nullptr : media->document();
+	const auto photoOrVideo = photo || (document && document->isVideoFile());
+	const auto song = !photoOrVideo && document && document->isSong();
+	return Ui::AlbumType(tdesktop_edit_caption_album(
+		photoOrVideo,
+		document != nullptr,
+		song));
 }
 
 [[nodiscard]] bool CanToggleCompressed(Ui::AlbumType type) {
-	return (type == Ui::AlbumType::None);
+	return tdesktop_edit_caption_can_toggle(int(type));
 }
 
-[[nodiscard]] bool AlbumTypeCompressed(Ui::AlbumType type) {
-	return (type == Ui::AlbumType::None)
-		|| (type == Ui::AlbumType::PhotoVideo);
+[[nodiscard]] bool EditCompressed(Ui::AlbumType type, const bool &asFile) {
+	return tdesktop_edit_caption_compressed(
+		int(type),
+		CanToggleCompressed(type) && asFile);
+}
+
+[[nodiscard]] bool CheckReplacement(
+		const Ui::PreparedList &list,
+		Ui::AlbumType type,
+		const auto &showError) {
+	const auto single = (list.files.size() == 1);
+	auto sticker = false;
+	auto invalidForAlbum = false;
+	if (single) {
+		const auto &file = list.files.front();
+		const auto mime = file.information->filemime;
+		sticker = Core::IsMimeSticker(mime);
+		invalidForAlbum = !sticker
+			&& (type != Ui::AlbumType::None)
+			&& !file.canBeInAlbumType(type);
+	}
+	switch (tdesktop_edit_caption_replacement(
+			single,
+			sticker,
+			invalidForAlbum)) {
+	case Replacement::Accept: return true;
+	case Replacement::Ignore: return false;
+	case Replacement::Sticker:
+		showError(tr::lng_edit_media_invalid_file);
+		return false;
+	case Replacement::AlbumError:
+		showError(tr::lng_edit_media_album_error);
+		return false;
+	}
+	Unexpected("Replacement result in EditCaptionBox.");
 }
 
 void ChooseReplacement(
@@ -148,20 +181,7 @@ void ChooseReplacement(
 		};
 
 		const auto checkResult = [=](const Ui::PreparedList &list) {
-			if (list.files.size() != 1) {
-				return false;
-			}
-			const auto &file = list.files.front();
-			const auto mime = file.information->filemime;
-			if (Core::IsMimeSticker(mime)) {
-				showError(tr::lng_edit_media_invalid_file);
-				return false;
-			} else if (type != Ui::AlbumType::None
-				&& !file.canBeInAlbumType(type)) {
-				showError(tr::lng_edit_media_album_error);
-				return false;
-			}
-			return true;
+			return CheckReplacement(list, type, showError);
 		};
 		const auto premium = strong->session().premium();
 		auto list = Storage::PreparedFileFromFilesDialog(
@@ -270,7 +290,7 @@ EditCaptionBox::EditCaptionBox(
 	Expects(!_initialList.files.empty());
 	Expects(item->allowsEditMedia());
 
-	_asFile = !AlbumTypeCompressed(_albumType);
+	_asFile = !EditCompressed(_albumType, false);
 	_sendLargePhotos = Core::App().settings().sendFilesWay().sendLargePhotos();
 
 	_mediaEditManager.start(item, spoilered, invertCaption);
@@ -333,20 +353,7 @@ void EditCaptionBox::StartMediaReplace(
 		controller->showToast(t(tr::now));
 	};
 	const auto checkResult = [=](const Ui::PreparedList &list) {
-		if (list.files.size() != 1) {
-			return false;
-		}
-		const auto &file = list.files.front();
-		const auto mime = file.information->filemime;
-		if (Core::IsMimeSticker(mime)) {
-			showError(tr::lng_edit_media_invalid_file);
-			return false;
-		} else if (type != Ui::AlbumType::None
-			&& !file.canBeInAlbumType(type)) {
-			showError(tr::lng_edit_media_album_error);
-			return false;
-		}
-		return true;
+		return CheckReplacement(list, type, showError);
 	};
 	if (list.error != Ui::PreparedList::Error::None) {
 		showError(tr::lng_send_media_invalid_files);
@@ -424,25 +431,28 @@ void EditCaptionBox::prepare() {
 		const auto allWithSpoilers = ranges::all_of(
 			_preparedList.files,
 			&Ui::PreparedFile::spoiler);
-		result.spoiler = !_preparedList.hasSpoilerMenu(!_asFile)
-			? SendMenu::SpoilerState::None
-			: allWithSpoilers
-			? SendMenu::SpoilerState::Enabled
-			: SendMenu::SpoilerState::Possible;
+		const auto spoilerAllowed = _preparedList.hasSpoilerMenu(!_asFile);
 		const auto canMoveCaption = _preparedList.canMoveCaption(
 			false,
 			!_asFile
 		) && _field && HasSendText(_field);
-		result.caption = !canMoveCaption
-			? SendMenu::CaptionState::None
-			: _mediaEditManager.invertCaption()
-			? SendMenu::CaptionState::Above
-			: SendMenu::CaptionState::Below;
-		result.photoQuality = !hasSendLargePhotosOption()
-			? SendMenu::PhotoQualityState::None
-			: _sendLargePhotos
-			? SendMenu::PhotoQualityState::High
-			: SendMenu::PhotoQualityState::Standard;
+		const auto invert = canMoveCaption && _mediaEditManager.invertCaption();
+		const auto menu = HistoryView::MediaEditBridge::tdesktop_media_edit_menu(
+			spoilerAllowed,
+			allWithSpoilers,
+			canMoveCaption,
+			invert,
+			false,
+			false,
+			false,
+			false,
+			false);
+		result.spoiler = menu.spoiler;
+		result.caption = menu.caption;
+		const auto qualityAvailable = hasSendLargePhotosOption();
+		result.photoQuality = tdesktop_edit_caption_quality(
+			qualityAvailable,
+			qualityAvailable && _sendLargePhotos);
 		return result;
 	});
 	const auto callback = [=](SendMenu::Action action, const auto &) {
@@ -794,11 +804,14 @@ void EditCaptionBox::showMenu(QPoint globalPos, bool forceTopRight) {
 	const auto canEditVideo = !_asFile
 		&& !_preparedList.files.empty()
 		&& _preparedList.files.front().canEditVideo();
-	if (canDraw) {
+	const auto editor = tdesktop_edit_caption_editor_action(
+		canDraw,
+		canEditVideo);
+	if (editor == EditorAction::Draw) {
 		_previewMenu->addAction(tr::lng_context_draw(tr::now), [=] {
 			_photoEditorOpens.fire({});
 		}, &st::menuIconDraw);
-	} else if (canEditVideo) {
+	} else if (editor == EditorAction::EditVideo) {
 		_previewMenu->addAction(tr::lng_context_edit_video(tr::now), [=] {
 			_photoEditorOpens.fire({});
 		}, &st::menuIconDraw);
@@ -1021,14 +1034,21 @@ void EditCaptionBox::setupDragArea() {
 	auto computeState = [=](const QMimeData *data) {
 		using DragState = Storage::MimeDataState;
 		const auto state = Storage::ComputeMimeDataState(data);
-		return (state == DragState::PhotoFiles
-			|| state == DragState::Image
-			|| state == DragState::MediaFiles)
-			? (_asFile ? DragState::Files : DragState::Image)
-			: (state == DragState::Folder
-				|| state == DragState::FilesArchive)
-			? DragState::None
-			: state;
+		const auto visual = (state == DragState::PhotoFiles)
+			|| (state == DragState::Image)
+			|| (state == DragState::MediaFiles);
+		const auto blocked = !visual && ((state == DragState::Folder)
+			|| (state == DragState::FilesArchive));
+		switch (tdesktop_edit_caption_drop_target(
+				visual,
+				blocked,
+				visual && _asFile)) {
+		case DropTarget::Keep: return state;
+		case DropTarget::Files: return DragState::Files;
+		case DropTarget::Image: return DragState::Image;
+		case DropTarget::None: return DragState::None;
+		}
+		Unexpected("Drop target in EditCaptionBox.");
 	};
 	const auto areas = DragArea::SetupDragAreaToContainer(
 		this,
@@ -1153,9 +1173,7 @@ bool EditCaptionBox::hasSpoiler() const {
 }
 
 bool EditCaptionBox::hasSendLargePhotosOption() const {
-	const auto compressed = CanToggleCompressed(_albumType)
-		? (!_asFile)
-		: AlbumTypeCompressed(_albumType);
+	const auto compressed = EditCompressed(_albumType, _asFile);
 	return compressed
 		&& !_preparedList.files.empty()
 		&& _preparedList.hasSendLargePhotosOption(compressed);
@@ -1279,7 +1297,7 @@ void EditCaptionBox::setInnerFocus() {
 bool EditCaptionBox::validateLength(const QString &text) const {
 	const auto session = &_controller->session();
 	const auto limit = Data::PremiumLimits(session).captionLengthCurrent();
-	const auto remove = int(text.size()) - limit;
+	const auto remove = tdesktop_edit_caption_excess(int(text.size()), limit);
 	if (remove <= 0) {
 		return true;
 	}
@@ -1340,9 +1358,7 @@ void EditCaptionBox::save() {
 			applyChanges();
 		}
 
-		const auto compressed = CanToggleCompressed(_albumType)
-			? (!_asFile)
-			: AlbumTypeCompressed(_albumType);
+		const auto compressed = EditCompressed(_albumType, _asFile);
 		saveSendWaySettings();
 		_controller->session().api().editMedia(
 			std::move(_preparedList),
@@ -1360,18 +1376,28 @@ void EditCaptionBox::save() {
 
 	const auto fail = crl::guard(this, [=](const QString &error) {
 		_saveRequestId = 0;
-		if (ranges::contains(Api::kDefaultEditMessagesErrors, error)) {
+		const auto defaultError = ranges::contains(
+			Api::kDefaultEditMessagesErrors,
+			error);
+		const auto notModified = !defaultError
+			&& (error == u"MESSAGE_NOT_MODIFIED"_q);
+		const auto empty = !defaultError
+			&& !notModified
+			&& (error == u"MESSAGE_EMPTY"_q);
+		switch (tdesktop_edit_caption_save_failure(
+				defaultError, notModified, empty)) {
+		case SaveFailure::Generic:
 			_error = tr::lng_edit_error(tr::now);
 			update();
-		} else if (error == u"MESSAGE_NOT_MODIFIED"_q) {
+			break;
+		case SaveFailure::NotModified:
 			closeAfterSave();
-		} else if (error == u"MESSAGE_EMPTY"_q) {
+			break;
+		case SaveFailure::Empty:
 			_field->setFocus();
 			_field->showError();
 			update();
-		} else {
-			_error = tr::lng_edit_error(tr::now);
-			update();
+			break;
 		}
 	});
 
