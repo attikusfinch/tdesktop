@@ -128,7 +128,9 @@ pub unsafe extern "C" fn tg_replies_list_edit(
         None
     } else if let (Some(before), Some(after)) = (before, after) {
         let total = i64::from(before) + length as i64 + i64::from(delta) + i64::from(after);
-        Some(public_count(total))
+        // Native list.size() makes this an unsigned sum, narrowed to int
+        // when the updated count is published. Keep its low 32 bits.
+        Some(total as i32)
     } else {
         known
             .filter(|&count| delta > 0 || count > 0)
@@ -149,6 +151,33 @@ pub struct RepliesListPlacement {
     id: i64,
     date: i32,
     server: u8,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{mem::MaybeUninit, ptr};
+
+    #[test]
+    fn adding_to_a_full_known_range_preserves_native_count_narrowing() {
+        let mut out = MaybeUninit::uninit();
+        let edit = unsafe {
+            tg_replies_list_edit(
+                ptr::null(),
+                0,
+                1,
+                0,
+                &i32::MAX,
+                &0,
+                ptr::null(),
+                out.as_mut_ptr(),
+            );
+            out.assume_init()
+        };
+        assert_eq!(edit.action, 1);
+        assert_eq!(edit.publish_count, 1);
+        assert_eq!(edit.full_count, i32::MIN);
+    }
 }
 
 /// # Safety
