@@ -188,6 +188,7 @@ PRIVATE
     api/api_forward_reply.h
     api/api_global_privacy.cpp
     api/api_global_privacy.h
+    api/api_global_privacy_bridge.h
     api/api_hash.cpp
     api/api_hash.h
     api/api_invite_links.cpp
