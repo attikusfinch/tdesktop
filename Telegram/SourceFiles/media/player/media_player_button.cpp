@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "media/player/media_player_button.h"
 
+#include "media/player/media_player_button_rust.h"
+
 #include "media/media_common.h"
 #include "ui/effects/ripple_animation.h"
 #include "ui/painter.h"
@@ -19,130 +21,20 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace Media::Player {
 namespace {
 
-using Quad = std::array<QPointF, 4>;
-
-struct Shape {
-	Quad left;
-	Quad right;
-	float64 radius = 0.;
-};
-
 [[nodiscard]] QString SpeedText(float64 speed) {
 	return QString::number(base::SafeRound(speed * 10) / 10.) + 'X';
 }
 
-[[nodiscard]] QPointF Normalized(QPointF value) {
-	const auto length = std::hypot(value.x(), value.y());
-	return length ? (value / length) : value;
-}
-
-[[nodiscard]] QPointF InsetCorner(
-		QPointF previous,
-		QPointF corner,
-		QPointF next,
+void AddQuad(
+		QPainterPath &path,
+		const ButtonGeometry::Polygon &polygon,
 		float64 radius) {
-	const auto in = Normalized(corner - previous);
-	const auto out = Normalized(next - corner);
-	const auto cosine = (in.x() * out.x()) + (in.y() * out.y());
-	const auto sine = std::sqrt(std::max((1. + cosine) / 2., 0.));
-	return corner + Normalized(out - in) * (radius / sine);
-}
-
-[[nodiscard]] Shape PlayShape(const style::MediaPlayerPlayIcon &st) {
-	const auto radius = style::ConvertScaleExact(st.playRadius);
-	const auto left = 0. + st.playPosition.x();
-	const auto top = 0. + st.playPosition.y();
-	const auto right = left + st.playSize.width();
-	const auto bottom = top + st.playSize.height();
-	const auto first = QPointF(left, top);
-	const auto second = QPointF(right, (top + bottom) / 2.);
-	const auto third = QPointF(left, bottom);
-	const auto one = InsetCorner(third, first, second, radius);
-	const auto two = InsetCorner(first, second, third, radius);
-	const auto three = InsetCorner(second, third, first, radius);
-	const auto upper = (one + two) / 2.;
-	const auto lower = (three + two) / 2.;
-	return {
-		{ one, upper, lower, three },
-		{ upper, two, two, lower },
-		radius,
-	};
-}
-
-[[nodiscard]] Shape PauseShape(const style::MediaPlayerPlayIcon &st) {
-	const auto radius = style::ConvertScaleExact(st.pauseRadius);
-	const auto top = st.pausePosition.y() + radius;
-	const auto bottom = st.pausePosition.y()
-		+ st.pauseSize.height()
-		- radius;
-	const auto bar = [&](float64 left) {
-		const auto right = left + st.pauseBarWidth - 2 * radius;
-		return Quad{
-			QPointF(left, top),
-			QPointF(right, top),
-			QPointF(right, bottom),
-			QPointF(left, bottom),
-		};
-	};
-	const auto left = st.pausePosition.x() + radius;
-	const auto skip = st.pauseSize.width() - st.pauseBarWidth;
-	return { bar(left), bar(left + skip), radius };
-}
-
-[[nodiscard]] Shape CancelShape(const style::MediaPlayerPlayIcon &st) {
-	const auto radius = style::ConvertScaleExact(st.cancelRadius);
-	const auto left = st.cancelPosition.x() + radius;
-	const auto top = st.cancelPosition.y() + radius;
-	const auto right = st.cancelPosition.x()
-		+ st.cancelSize.width()
-		- radius;
-	const auto bottom = st.cancelPosition.y()
-		+ st.cancelSize.height()
-		- radius;
-	const auto topLeft = QPointF(left, top);
-	const auto topRight = QPointF(right, top);
-	const auto bottomLeft = QPointF(left, bottom);
-	const auto bottomRight = QPointF(right, bottom);
-	return {
-		{ topLeft, topLeft, bottomRight, bottomRight },
-		{ topRight, topRight, bottomLeft, bottomLeft },
-		radius,
-	};
-}
-
-[[nodiscard]] Shape Interpolate(
-		const Shape &from,
-		const Shape &to,
-		float64 ratio) {
-	auto result = Shape();
-	for (auto i = 0; i != 4; ++i) {
-		result.left[i] = from.left[i] + (to.left[i] - from.left[i]) * ratio;
-		result.right[i] = from.right[i]
-			+ (to.right[i] - from.right[i]) * ratio;
-	}
-	result.radius = from.radius + (to.radius - from.radius) * ratio;
-	return result;
-}
-
-void AddQuad(QPainterPath &path, const Quad &quad, float64 radius) {
-	const auto same = [](QPointF a, QPointF b) {
-		return (std::abs(a.x() - b.x()) < 0.001)
-			&& (std::abs(a.y() - b.y()) < 0.001);
-	};
-	auto points = Quad();
-	auto count = 0;
-	for (const auto &point : quad) {
-		if (!count || !same(points[count - 1], point)) {
-			points[count++] = point;
-		}
-	}
-	if (count > 2 && same(points[0], points[count - 1])) {
-		--count;
-	}
+	const auto &points = polygon.points;
+	const auto count = polygon.count;
 	auto skeleton = QPainterPath();
-	skeleton.moveTo(points[0]);
-	for (auto i = 1; i != count; ++i) {
-		skeleton.lineTo(points[i]);
+	skeleton.moveTo(points[0].x, points[0].y);
+	for (auto i = uint32(1); i != count; ++i) {
+		skeleton.lineTo(points[i].x, points[i].y);
 	}
 	if (count > 2) {
 		skeleton.closeSubpath();
@@ -155,7 +47,10 @@ void AddQuad(QPainterPath &path, const Quad &quad, float64 radius) {
 	path.addPath(skeleton);
 }
 
-void PaintShape(QPainter &p, const Shape &shape, const QBrush &brush) {
+void PaintShape(
+		QPainter &p,
+		const ButtonGeometry::Frame &shape,
+		const QBrush &brush) {
 	auto path = QPainterPath();
 	AddQuad(path, shape.left, shape.radius);
 	AddQuad(path, shape.right, shape.radius);
@@ -177,20 +72,31 @@ void PlayButtonLayout::setState(State state) {
 		return;
 	}
 	_nextState = state;
-	if (!_transformProgress.animating()) {
+	const auto animating = _transformProgress.animating();
+	const auto transition = ButtonGeometry::tdesktop_player_button_transition(
+		animating,
+		_state,
+		_oldState,
+		_nextState,
+		_transformBackward);
+	switch (transition.action) {
+	case ButtonGeometry::Action::Stay:
+	case ButtonGeometry::Action::Start:
 		_oldState = _state;
 		_state = _nextState;
 		_transformBackward = false;
-		if (_state != _oldState) {
-			startTransform(0., 1.);
+		if (transition.action == ButtonGeometry::Action::Start) {
+			startTransform(transition.from, transition.to);
 			if (_callback) _callback();
 		}
-	} else if (_oldState == _nextState) {
+		break;
+	case ButtonGeometry::Action::Reverse:
 		std::swap(_oldState, _state);
-		startTransform(
-			_transformBackward ? 0. : 1.,
-			_transformBackward ? 1. : 0.);
+		startTransform(transition.from, transition.to);
 		_transformBackward = !_transformBackward;
+		break;
+	case ButtonGeometry::Action::Queue:
+		break;
 	}
 }
 
@@ -201,21 +107,51 @@ void PlayButtonLayout::finishTransform() {
 }
 
 void PlayButtonLayout::paint(QPainter &p, const QBrush &brush) {
-	const auto shape = [&](State state) {
+	const auto spec = [&](State state) {
 		switch (state) {
-		case State::Play: return PlayShape(_st);
-		case State::Pause: return PauseShape(_st);
-		case State::Cancel: return CancelShape(_st);
+		case State::Play:
+			return ButtonGeometry::ShapeSpec{
+				style::ConvertScaleExact(_st.playRadius),
+				_st.playPosition.x(),
+				_st.playPosition.y(),
+				_st.playSize.width(),
+				_st.playSize.height(),
+				0,
+				state,
+			};
+		case State::Pause:
+			return ButtonGeometry::ShapeSpec{
+				style::ConvertScaleExact(_st.pauseRadius),
+				_st.pausePosition.x(),
+				_st.pausePosition.y(),
+				_st.pauseSize.width(),
+				_st.pauseSize.height(),
+				_st.pauseBarWidth,
+				state,
+			};
+		case State::Cancel:
+			return ButtonGeometry::ShapeSpec{
+				style::ConvertScaleExact(_st.cancelRadius),
+				_st.cancelPosition.x(),
+				_st.cancelPosition.y(),
+				_st.cancelSize.width(),
+				_st.cancelSize.height(),
+				0,
+				state,
+			};
 		}
 		Unexpected("State in Media::Player::PlayButtonLayout.");
 	};
 	const auto progress = _transformProgress.value(1.);
-	const auto current = !_transformProgress.animating()
-		? shape(_state)
-		: Interpolate(
-			shape(_oldState),
-			shape(_state),
-			_transformBackward ? (1. - progress) : progress);
+	const auto animating = _transformProgress.animating();
+	const auto to = spec(_state);
+	const auto from = animating ? spec(_oldState) : to;
+	const auto current = ButtonGeometry::tdesktop_player_button_frame(
+		from,
+		to,
+		animating,
+		progress,
+		_transformBackward);
 
 	PainterHighQualityEnabler hq(p);
 	PaintShape(p, current, brush);

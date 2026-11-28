@@ -7,6 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 use std::slice;
 
+const SHUFFLE_PLAYLIST_LIMIT: usize = 10_000;
 const REMEMBER_SHUFFLED_ITEMS: i32 = 16;
 type Draw = extern "C" fn(i32) -> i32;
 
@@ -62,8 +63,24 @@ pub extern "C" fn tdesktop_player_playlist_available(
     }
 }
 
+#[no_mangle]
+pub extern "C" fn tdesktop_player_playlist_opposite_edge(at_start: bool, at_end: bool) -> i32 {
+    match (at_start, at_end) {
+        (true, false) => 1,
+        (false, true) => -1,
+        _ => 0,
+    }
+}
+
+#[repr(C)]
+pub struct PageId {
+    id: i64,
+    current_peer: bool,
+}
+
 #[derive(Default)]
 pub struct Shuffle {
+    playlist: Vec<i64>,
     unplayed: Vec<i64>,
     played: Vec<i64>,
     index: i32,
@@ -163,55 +180,116 @@ pub unsafe extern "C" fn tdesktop_player_shuffle_free(state: *mut Shuffle) {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn tdesktop_player_shuffle_reset(
-    state: &mut Shuffle,
-    ids: *const i64,
-    count: usize,
-) {
+pub extern "C" fn tdesktop_player_shuffle_clear(state: &mut Shuffle) {
+    state.playlist.clear();
+    state.unplayed.clear();
     state.played.clear();
     state.index = 0;
-    unsafe { tdesktop_player_shuffle_replace_unplayed(state, ids, count) };
+}
+
+#[repr(i32)]
+pub enum ShuffleRecenter {
+    Keep,
+    Restart,
+    Reload,
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn tdesktop_player_shuffle_replace_unplayed(
+pub extern "C" fn tdesktop_player_shuffle_recenter(
     state: &mut Shuffle,
-    ids: *const i64,
-    count: usize,
-) {
-    state.unplayed.clear();
-    unsafe { tdesktop_player_shuffle_append(state, ids, count) };
+    current: i64,
+) -> ShuffleRecenter {
+    let matches = state.played.get(state.index as usize).map_or_else(
+        || state.unplayed.contains(&current),
+        |&played| played == current,
+    );
+    if matches {
+        return ShuffleRecenter::Keep;
+    }
+    if state.playlist.contains(&current) {
+        state.played.clear();
+        state.index = 0;
+        state.unplayed.clone_from(&state.playlist);
+        ShuffleRecenter::Restart
+    } else {
+        tdesktop_player_shuffle_clear(state);
+        ShuffleRecenter::Reload
+    }
+}
+
+#[repr(C)]
+pub struct ShuffleLoad {
+    anchor: i64,
+    read_scheduled: bool,
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn tdesktop_player_shuffle_append(
-    state: &mut Shuffle,
-    ids: *const i64,
-    count: usize,
-) {
-    if count != 0 {
-        state
-            .unplayed
-            .extend_from_slice(unsafe { slice::from_raw_parts(ids, count) });
+pub extern "C" fn tdesktop_player_shuffle_plan_load(
+    state: &Shuffle,
+    scheduled: bool,
+    scheduled_count: i32,
+    server_max_id: i64,
+) -> ShuffleLoad {
+    if scheduled {
+        ShuffleLoad {
+            anchor: 0,
+            read_scheduled: scheduled_count > 0 && state.playlist.is_empty(),
+        }
+    } else {
+        ShuffleLoad {
+            anchor: state.playlist.last().copied().unwrap_or(server_max_id - 1),
+            read_scheduled: false,
+        }
     }
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn tdesktop_player_shuffle_load_scheduled(
+    state: &mut Shuffle,
+    ids: *const i64,
+    count: usize,
+) {
+    state.playlist.clear();
+    state
+        .playlist
+        .extend_from_slice(unsafe { slice::from_raw_parts(ids, count) });
+    state.unplayed.clone_from(&state.playlist);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tdesktop_player_shuffle_append_page(
+    state: &mut Shuffle,
+    ids: *const PageId,
+    count: usize,
+    server_max_id: i64,
+    at_start: bool,
+) -> bool {
+    if count != 0 {
+        let ids = unsafe { slice::from_raw_parts(ids, count) };
+        for entry in ids.iter().rev() {
+            let id = if entry.current_peer {
+                entry.id
+            } else {
+                entry.id - server_max_id
+            };
+            if state.playlist.last().map_or(true, |&last| last > id) {
+                state.playlist.push(id);
+                state.unplayed.push(id);
+            }
+        }
+    }
+    at_start || state.playlist.len() >= SHUFFLE_PLAYLIST_LIMIT
+}
+
+#[no_mangle]
 pub extern "C" fn tdesktop_player_shuffle_remove(state: &mut Shuffle, id: i64) {
+    let _ = remove_first(&mut state.playlist, id);
     let _ = remove_first(&mut state.unplayed, id);
     if let Some(index) = remove_first(&mut state.played, id) {
         if state.index as usize > index {
             state.index -= 1;
         }
     }
-}
-
-#[no_mangle]
-pub extern "C" fn tdesktop_player_shuffle_matches(state: &Shuffle, current: i64) -> bool {
-    state.played.get(state.index as usize).map_or_else(
-        || state.unplayed.contains(&current),
-        |&played| played == current,
-    )
 }
 
 #[no_mangle]
@@ -234,10 +312,10 @@ pub extern "C" fn tdesktop_player_shuffle_move(
     current: i64,
     delta: i32,
     repeat_all: bool,
-    playlist_size: i32,
     draw: Draw,
     target: &mut i64,
 ) -> bool {
+    let playlist_size = state.playlist.len() as i32;
     let Some(id) = state.move_to(current, delta, repeat_all, playlist_size, draw) else {
         return false;
     };

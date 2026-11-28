@@ -14,9 +14,25 @@ extern "C" {
 
 struct TgPlayerShuffle;
 
+struct TgPlayerPageId {
+	std::int64_t id;
+	bool currentPeer;
+};
+
 struct TgPlayerPlaylistMove {
 	int unwrapped;
 	int index;
+};
+
+enum class TgPlayerShuffleRecenter : int {
+	Keep,
+	Restart,
+	Reload,
+};
+
+struct TgPlayerShuffleLoad {
+	std::int64_t anchor;
+	bool readScheduled;
 };
 
 TgPlayerPlaylistMove tdesktop_player_playlist_move(
@@ -35,24 +51,30 @@ bool tdesktop_player_playlist_available(
 	int delta,
 	bool reverse);
 
+int tdesktop_player_playlist_opposite_edge(bool atStart, bool atEnd);
+
 TgPlayerShuffle *tdesktop_player_shuffle_new();
 void tdesktop_player_shuffle_free(TgPlayerShuffle *state);
-void tdesktop_player_shuffle_reset(
+void tdesktop_player_shuffle_clear(TgPlayerShuffle *state);
+TgPlayerShuffleRecenter tdesktop_player_shuffle_recenter(
 	TgPlayerShuffle *state,
-	const std::int64_t *ids,
-	std::size_t count);
-void tdesktop_player_shuffle_replace_unplayed(
-	TgPlayerShuffle *state,
-	const std::int64_t *ids,
-	std::size_t count);
-void tdesktop_player_shuffle_append(
-	TgPlayerShuffle *state,
-	const std::int64_t *ids,
-	std::size_t count);
-void tdesktop_player_shuffle_remove(TgPlayerShuffle *state, std::int64_t id);
-bool tdesktop_player_shuffle_matches(
-	const TgPlayerShuffle *state,
 	std::int64_t current);
+TgPlayerShuffleLoad tdesktop_player_shuffle_plan_load(
+	const TgPlayerShuffle *state,
+	bool scheduled,
+	int scheduledCount,
+	std::int64_t serverMaxId);
+void tdesktop_player_shuffle_load_scheduled(
+	TgPlayerShuffle *state,
+	const std::int64_t *ids,
+	std::size_t count);
+bool tdesktop_player_shuffle_append_page(
+	TgPlayerShuffle *state,
+	const TgPlayerPageId *ids,
+	std::size_t count,
+	std::int64_t serverMaxId,
+	bool atStart);
+void tdesktop_player_shuffle_remove(TgPlayerShuffle *state, std::int64_t id);
 bool tdesktop_player_shuffle_available(
 	const TgPlayerShuffle *state,
 	int delta,
@@ -62,7 +84,6 @@ bool tdesktop_player_shuffle_move(
 	std::int64_t current,
 	int delta,
 	bool repeatAll,
-	int playlistSize,
 	int (*draw)(int),
 	std::int64_t *target);
 

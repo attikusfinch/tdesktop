@@ -52,8 +52,6 @@ constexpr auto kIdsLimit = 32;
 // Preload next messages if we went further from current than that.
 constexpr auto kIdsPreloadAfter = 28;
 
-constexpr auto kShufflePlaylistLimit = 10'000;
-
 base::options::toggle OptionDisableAutoplayNext({
 	.id = kOptionDisableAutoplayNext,
 	.name = "Disable auto-play of the next track",
@@ -95,7 +93,6 @@ struct Instance::Streamed {
 };
 
 struct Instance::ShuffleData {
-	std::vector<std::int64_t> playlist;
 	std::unique_ptr<TgPlayerShuffle, decltype(&tdesktop_player_shuffle_free)>
 		navigation{
 			tdesktop_player_shuffle_new(),
@@ -533,11 +530,13 @@ auto Instance::playlistOtherKey(not_null<const Data*> data) const
 -> std::optional<SliceKey> {
 	if (repeat(data) != RepeatMode::All
 		|| order(data) == OrderMode::Shuffle
-		|| !data->playlistSlice
-		|| (data->playlistSlice->skippedBefore() != 0
-			&& data->playlistSlice->skippedAfter() != 0)
-		|| (data->playlistSlice->skippedBefore() == 0
-			&& data->playlistSlice->skippedAfter() == 0)) {
+		|| !data->playlistSlice) {
+		return {};
+	}
+	const auto atStart = (data->playlistSlice->skippedBefore() == 0);
+	const auto atEnd = (data->playlistSlice->skippedAfter() == 0);
+	const auto edge = tdesktop_player_playlist_opposite_edge(atStart, atEnd);
+	if (!edge) {
 		return {};
 	}
 	const auto contextId = data->current.contextId();
@@ -555,7 +554,7 @@ auto Instance::playlistOtherKey(not_null<const Data*> data) const
 		data->topicRootId,
 		data->monoforumPeerId,
 		data->migrated ? data->migrated->peer->id : 0,
-		(data->playlistSlice->skippedBefore() == 0
+		(edge > 0
 			? ServerMaxMsgId - 1
 			: data->migrated
 			? (1 - ServerMaxMsgId)
@@ -665,7 +664,6 @@ bool Instance::moveInPlaylist(
 			universal.bare,
 			delta,
 			repeatAll,
-			int(raw->playlist.size()),
 			&PlayerShuffleDraw,
 			&target) && byUniversal(MsgId(target));
 	}
@@ -1002,52 +1000,48 @@ void Instance::validateShuffleData(not_null<Data*> data) {
 		raw->savedMusic = savedMusic;
 		raw->nextSliceLifetime.destroy();
 		raw->allLoaded = false;
-		raw->playlist.clear();
-		tdesktop_player_shuffle_reset(raw->navigation.get(), nullptr, 0);
+		tdesktop_player_shuffle_clear(raw->navigation.get());
 	} else if (raw->nextSliceLifetime) {
 		return;
 	} else if (raw->allLoaded) {
 		const auto universal = computeCurrentUniversalId(data);
-		if (!universal
-			|| tdesktop_player_shuffle_matches(
-				raw->navigation.get(),
-				universal.bare)) {
+		if (!universal) {
 			return;
 		}
-		// We started playing some track not from the tracks that are left.
-		// Start the whole playlist thing once again.
-		if (ranges::contains(raw->playlist, universal.bare)) {
-			tdesktop_player_shuffle_reset(
-				raw->navigation.get(),
-				raw->playlist.data(),
-				raw->playlist.size());
-		} else {
+		const auto reload = tdesktop_player_shuffle_recenter(
+			raw->navigation.get(),
+			universal.bare);
+		if (reload == TgPlayerShuffleRecenter::Keep) {
+			return;
+		} else if (reload == TgPlayerShuffleRecenter::Reload) {
 			raw->allLoaded = false;
-			raw->playlist.clear();
-			tdesktop_player_shuffle_reset(raw->navigation.get(), nullptr, 0);
 		}
 	}
+	const auto scheduledCount = (raw->scheduled && data->playlistSlice)
+		? int(data->playlistSlice->size())
+		: 0;
+	const auto load = tdesktop_player_shuffle_plan_load(
+		raw->navigation.get(),
+		raw->scheduled,
+		scheduledCount,
+		ServerMaxMsgId.bare);
 	if (raw->scheduled) {
-		const auto count = data->playlistSlice
-			? int(data->playlistSlice->size())
-			: 0;
-		if (raw->playlist.empty() && count > 0) {
-			raw->playlist.reserve(count);
-			for (auto i = 0; i != count; ++i) {
-				raw->playlist.push_back((*data->playlistSlice)[i].msg.bare);
+		if (load.readScheduled) {
+			auto ids = std::vector<std::int64_t>();
+			ids.reserve(scheduledCount);
+			for (auto i = 0; i != scheduledCount; ++i) {
+				ids.push_back((*data->playlistSlice)[i].msg.bare);
 			}
-			tdesktop_player_shuffle_replace_unplayed(
+			tdesktop_player_shuffle_load_scheduled(
 				raw->navigation.get(),
-				raw->playlist.data(),
-				raw->playlist.size());
+				ids.data(),
+				ids.size());
 			raw->allLoaded = true;
 			data->playlistChanges.fire({});
 		}
 		return;
 	}
-	const auto last = raw->playlist.empty()
-		? MsgId(ServerMaxMsgId - 1)
-		: MsgId(raw->playlist.back());
+	const auto last = MsgId(load.anchor);
 	const auto sharedMediaViewer = raw->savedMusic
 		? SavedMusicMediaViewer
 		: SharedMediaMergedViewer;
@@ -1068,26 +1062,17 @@ void Instance::validateShuffleData(not_null<Data*> data) {
 
 		const auto size = update.size();
 		const auto peer = raw->history->peer->id;
-		const auto previousSize = raw->playlist.size();
-		raw->playlist.reserve(previousSize + size);
+		auto ids = std::vector<TgPlayerPageId>(size);
 		for (auto i = size; i != 0;) {
 			const auto fullId = update[--i];
-			const auto universal = (fullId.peer == peer)
-				? fullId.msg
-				: (fullId.msg - ServerMaxMsgId);
-			if (raw->playlist.empty()
-				|| raw->playlist.back() > universal.bare) {
-				raw->playlist.push_back(universal.bare);
-			}
+			ids[i] = { fullId.msg.bare, fullId.peer == peer };
 		}
-		if (raw->playlist.size() != previousSize) {
-			tdesktop_player_shuffle_append(
+		if (tdesktop_player_shuffle_append_page(
 				raw->navigation.get(),
-				raw->playlist.data() + previousSize,
-				raw->playlist.size() - previousSize);
-		}
-		if (update.skippedBefore() == 0
-			|| raw->playlist.size() >= kShufflePlaylistLimit) {
+				ids.data(),
+				ids.size(),
+				ServerMaxMsgId.bare,
+				update.skippedBefore() == 0)) {
 			raw->allLoaded = true;
 		}
 		data->playlistChanges.fire({});
@@ -1110,10 +1095,6 @@ void Instance::setupShuffleData(not_null<Data*> data) {
 	}) | rpl::filter(
 		rpl::mappers::_1 != MsgId(0)
 	) | rpl::on_next([=](MsgId id) {
-		const auto i = ranges::find(raw->playlist, id.bare);
-		if (i != end(raw->playlist)) {
-			raw->playlist.erase(i);
-		}
 		tdesktop_player_shuffle_remove(raw->navigation.get(), id.bare);
 	}, data->shuffleData->lifetime);
 }

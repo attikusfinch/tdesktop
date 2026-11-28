@@ -331,8 +331,10 @@ PRIVATE
 
     media/player/media_player_button.cpp
     media/player/media_player_button.h
+    media/player/media_player_button_rust.h
     media/player/media_player_dropdown.cpp
     media/player/media_player_dropdown.h
+    media/player/media_player_speed_rust.h
 
     media/media_audio_waveform.cpp
     media/media_audio_waveform.h

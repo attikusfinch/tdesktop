@@ -11,6 +11,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "base/timer.h"
 #include "lang/lang_keys.h"
 #include "media/player/media_player_button.h"
+#include "media/player/media_player_speed_rust.h"
 #include "ui/widgets/menu/menu.h"
 #include "ui/widgets/menu/menu_action.h"
 #include "ui/widgets/continuous_sliders.h"
@@ -29,8 +30,6 @@ namespace {
 constexpr auto kSpeedDebounceTimeout = crl::time(1000);
 constexpr auto kSpeedBoostHoldDelay = crl::time(200);
 constexpr auto kSpeedBoostValue = 2.0;
-constexpr auto kSpeedBoostThrottle = crl::time(200);
-constexpr auto kSpeedBoostSettle = crl::time(120);
 
 [[nodiscard]] float64 SpeedToSliderValue(float64 speed) {
 	return (speed - kSpeedMin) / (kSpeedMax - kSpeedMin);
@@ -40,17 +39,6 @@ constexpr auto kSpeedBoostSettle = crl::time(120);
 	const auto speed = value * (kSpeedMax - kSpeedMin) + kSpeedMin;
 	return base::SafeRound(speed * 10) / 10.;
 }
-
-constexpr auto kSpeedStickedValues
-	= std::array<std::pair<float64, float64>, 7>{{
-		{ 0.8, 0.05 },
-		{ 1.0, 0.05 },
-		{ 1.2, 0.05 },
-		{ 1.5, 0.05 },
-		{ 1.7, 0.05 },
-		{ 2.0, 0.05 },
-		{ 2.2, 0.05 },
-	}};
 
 class SpeedSliderItem final : public Ui::Menu::ItemBase {
 public:
@@ -167,14 +155,8 @@ SpeedSliderItem::SpeedSliderItem(
 	}, lifetime());
 
 	_slider->setAdjustCallback([=](float64 value) {
-		const auto speed = SliderValueToSpeed(value);
-		for (const auto &snap : kSpeedStickedValues) {
-			if (speed > (snap.first - snap.second)
-				&& speed < (snap.first + snap.second)) {
-				return SpeedToSliderValue(snap.first);
-			}
-		}
-		return value;
+		return SpeedRust::tdesktop_player_speed_snap(
+			value, SliderValueToSpeed(value), kSpeedMin, kSpeedMax);
 	});
 }
 
@@ -900,21 +882,29 @@ void SpeedController::handleSpeedBoostEvent(not_null<QEvent*> e) {
 		if (perUnit <= 0.) {
 			return;
 		}
-		const auto speed = std::clamp(
-			_speedBoostSpeed + delta / perUnit,
+		const auto speed = SpeedRust::tdesktop_player_speed_boost_drag(
+			_speedBoostSpeed,
+			delta,
+			perUnit,
 			kSpeedMin,
 			kSpeedMax);
 		_speedBoostSpeed = speed;
 		_speedChanged.fire_copy(speed);
-		if (speed != _speedBoostAppliedSpeed) {
-			if (crl::now() - _speedBoostLastCommit >= kSpeedBoostThrottle) {
-				_speedBoostSettleTimer.cancel();
-				commitSpeedBoost();
-			} else {
-				_speedBoostSettleTimer.callOnce(kSpeedBoostSettle);
-			}
+		const auto applied = _speedBoostAppliedSpeed;
+		const auto elapsed = (speed != applied)
+			? (crl::now() - _speedBoostLastCommit)
+			: 0;
+		const auto settle = SpeedRust::tdesktop_player_speed_boost_settle(
+			speed,
+			applied,
+			elapsed);
+		if (settle > 0) {
+			_speedBoostSettleTimer.callOnce(settle);
 		} else {
 			_speedBoostSettleTimer.cancel();
+			if (settle == 0) {
+				commitSpeedBoost();
+			}
 		}
 	} break;
 	default:
