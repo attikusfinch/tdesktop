@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "inline_bots/inline_bot_result.h"
 
+#include "inline_bots/inline_bot_result_rust.h"
+
 #include "api/api_text_entities.h"
 #include "base/random.h"
 #include "core/file_utilities.h"
@@ -60,30 +62,15 @@ std::shared_ptr<Result> Result::Create(
 		const MTPBotInlineResult &data) {
 	using Type = Result::Type;
 
-	const auto type = [&] {
-		static const auto kStringToTypeMap = base::flat_map<QString, Type>{
-			{ u"photo"_q, Type::Photo },
-			{ u"video"_q, Type::Video },
-			{ u"audio"_q, Type::Audio },
-			{ u"voice"_q, Type::Audio },
-			{ u"sticker"_q, Type::Sticker },
-			{ u"file"_q, Type::File },
-			{ u"gif"_q, Type::Gif },
-			{ u"article"_q, Type::Article },
-			{ u"contact"_q, Type::Contact },
-			{ u"venue"_q, Type::Venue },
-			{ u"geo"_q, Type::Geo },
-			{ u"game"_q, Type::Game },
-		};
-		return data.match([](const auto &data) {
-			const auto &message = data.vsend_message();
-			if (message.type() == mtpc_botInlineMessageWidget) {
-				return Type::Widget;
-			}
-			const auto i = kStringToTypeMap.find(qs(data.vtype()));
-			return (i != kStringToTypeMap.end()) ? i->second : Type::Unknown;
-		});
-	}();
+	const auto type = data.match([](const auto &data) {
+		const auto widget = data.vsend_message().type()
+			== mtpc_botInlineMessageWidget;
+		const auto name = widget ? QByteArray() : qs(data.vtype()).toUtf8();
+		return Type(td_inline_bot_result_type(
+			name.constData(),
+			name.size(),
+			widget));
+	});
 	if (type == Type::Unknown) {
 		return nullptr;
 	}
@@ -157,18 +144,12 @@ std::shared_ptr<Result> Result::Create(
 		return nullptr;
 	}
 
-	// Ensure required media fields for layouts.
-	if (result->_type == Type::Photo) {
-		if (!result->_photo) {
-			return nullptr;
-		}
-	} else if (result->_type == Type::Audio
-		|| result->_type == Type::File
-		|| result->_type == Type::Sticker
-		|| result->_type == Type::Gif) {
-		if (!result->_document) {
-			return nullptr;
-		}
+	const auto mediaAuto = td_inline_bot_media_auto(
+		std::uint8_t(type),
+		result->_photo != nullptr,
+		result->_document != nullptr);
+	if (mediaAuto == Rust::MediaAuto::Reject) {
+		return nullptr;
 	}
 
 	message->match([&](const MTPDbotInlineMessageMediaAuto &data) {
@@ -176,32 +157,33 @@ std::shared_ptr<Result> Result::Create(
 		const auto entities = Api::EntitiesFromMTP(
 			session,
 			data.ventities().value_or_empty());
-		if (result->_type == Type::Photo) {
-			if (result->_photo) {
-				result->sendData = std::make_unique<internal::SendPhoto>(
-					session,
-					result->_photo,
-					message,
-					entities);
-			} else {
-				LOG(("Inline Error: No 'photo' in media-auto, type=photo."));
-			}
-		} else if (result->_type == Type::Game) {
+		switch (mediaAuto) {
+		case Rust::MediaAuto::Photo:
+			result->sendData = std::make_unique<internal::SendPhoto>(
+				session,
+				result->_photo,
+				message,
+				entities);
+			break;
+		case Rust::MediaAuto::Game:
 			result->createGame(session);
 			result->sendData = std::make_unique<internal::SendGame>(
 				session,
 				result->_game);
-		} else {
-			if (result->_document) {
-				result->sendData = std::make_unique<internal::SendFile>(
-					session,
-					result->_document,
-					message,
-					entities);
-			} else {
-				LOG(("Inline Error: No 'document' in media-auto, type=%1."
-					).arg(int(result->_type)));
-			}
+			break;
+		case Rust::MediaAuto::File:
+			result->sendData = std::make_unique<internal::SendFile>(
+				session,
+				result->_document,
+				message,
+				entities);
+			break;
+		case Rust::MediaAuto::Reject:
+			Unexpected("Rejected inline media.");
+		case Rust::MediaAuto::MissingDocument:
+			LOG(("Inline Error: No 'document' in media-auto, type=%1."
+				).arg(int(type)));
+			break;
 		}
 	}, [&](const MTPDbotInlineMessageText &data) {
 		result->sendData = std::make_unique<internal::SendText>(
@@ -320,38 +302,35 @@ std::shared_ptr<Result> Result::Create(
 bool Result::onChoose(Layout::ItemBase *layout) {
 	if (_photo && _type == Type::Photo) {
 		const auto media = _photo->activeMediaView();
-		if (!media || media->image(Data::PhotoSize::Thumbnail)) {
-			return true;
-		} else if (!_photo->loading(Data::PhotoSize::Thumbnail)) {
-			_photo->load(
-				Data::PhotoSize::Thumbnail,
-				Data::FileOrigin());
+		const auto ready = !media || media->image(Data::PhotoSize::Thumbnail);
+		const auto action = td_inline_bot_choose(
+			false,
+			ready,
+			false,
+			!ready && _photo->loading(Data::PhotoSize::Thumbnail));
+		if (action == Rust::Choose::Load) {
+			_photo->load(Data::PhotoSize::Thumbnail, Data::FileOrigin());
 		}
-		return false;
+		return action == Rust::Choose::Send;
 	}
-	if (_document && (
-		_type == Type::Video ||
-		_type == Type::Audio ||
-		_type == Type::Sticker ||
-		_type == Type::File ||
-		_type == Type::Gif)) {
-		if (_type == Type::Gif) {
-			const auto media = _document->activeMediaView();
-			const auto preview = Data::VideoPreviewState(media.get());
-			if (!media || preview.loaded()) {
-				return true;
-			} else if (!preview.usingThumbnail()) {
-				if (preview.loading()) {
-					_document->cancel();
-				} else {
-					DocumentSaveClickHandler::Save(
-						Data::FileOriginSavedGifs(),
-						_document);
-				}
-			}
-			return false;
+	if (_document && _type == Type::Gif) {
+		const auto media = _document->activeMediaView();
+		const auto preview = Data::VideoPreviewState(media.get());
+		const auto ready = !media || preview.loaded();
+		const auto usingThumbnail = !ready && preview.usingThumbnail();
+		const auto action = td_inline_bot_choose(
+			true,
+			ready,
+			usingThumbnail,
+			!ready && !usingThumbnail && preview.loading());
+		if (action == Rust::Choose::Cancel) {
+			_document->cancel();
+		} else if (action == Rust::Choose::Load) {
+			DocumentSaveClickHandler::Save(
+				Data::FileOriginSavedGifs(),
+				_document);
 		}
-		return true;
+		return action == Rust::Choose::Send;
 	}
 	return true;
 }
@@ -477,56 +456,57 @@ MTPVector<MTPDocumentAttribute> Result::adjustAttributes(
 			attributeType,
 			[](const MTPDocumentAttribute &value) { return value.type(); });
 	};
-	const auto exists = [&](mtpTypeId attributeType) {
-		return find(attributeType) != result.cend();
-	};
+	using Flag = MTPDdocumentAttributeAudio::Flag;
+	const auto audio = (_type == Type::Audio)
+		? find(mtpc_documentAttributeAudio)
+		: result.end();
+	const auto audioKind = (audio == result.end())
+		? Rust::AudioAttribute::Missing
+		: (audio->c_documentAttributeAudio().vflags().v & Flag::f_voice)
+		? Rust::AudioAttribute::Voice
+		: Rust::AudioAttribute::Music;
 	const auto mime = qs(mimeType);
-	if (_type == Type::Gif) {
-		if (!exists(mtpc_documentAttributeFilename)) {
-			auto filename = (mime == u"video/mp4"_q
-				? "animation.gif.mp4"
-				: "animation.gif");
-			result.push_back(MTP_documentAttributeFilename(
-				MTP_string(filename)));
-		}
-		if (!exists(mtpc_documentAttributeAnimated)) {
-			result.push_back(MTP_documentAttributeAnimated());
-		}
-	} else if (_type == Type::Audio) {
-		const auto audio = find(mtpc_documentAttributeAudio);
-		if (audio != result.cend()) {
-			using Flag = MTPDdocumentAttributeAudio::Flag;
-			if (mime == u"audio/ogg"_q) {
-				// We always treat audio/ogg as a voice message.
-				// It was that way before we started to get attributes here.
-				const auto &fields = audio->c_documentAttributeAudio();
-				if (!(fields.vflags().v & Flag::f_voice)) {
-					*audio = MTP_documentAttributeAudio(
-						MTP_flags(fields.vflags().v | Flag::f_voice),
-						fields.vduration(),
-						MTP_bytes(fields.vtitle().value_or_empty()),
-						MTP_bytes(fields.vperformer().value_or_empty()),
-						MTP_bytes(fields.vwaveform().value_or_empty()));
-				}
-			}
-
-			const auto &fields = audio->c_documentAttributeAudio();
-			if (!exists(mtpc_documentAttributeFilename)
-				&& !(fields.vflags().v & Flag::f_voice)) {
-				const auto p = Core::MimeTypeForName(mime).globPatterns();
-				auto pattern = p.isEmpty() ? QString() : p.front();
-				const auto extension = pattern.isEmpty()
-					? u".unknown"_q
-					: pattern.replace('*', QString());
-				const auto filename = filedialogDefaultName(
-					u"inline"_q,
-					extension,
-					QString(),
-					true);
-				result.push_back(
-					MTP_documentAttributeFilename(MTP_string(filename)));
-			}
-		}
+	const auto actions = td_inline_bot_adjust_attributes(
+		std::uint8_t(_type),
+		(_type == Type::Gif || audioKind == Rust::AudioAttribute::Music)
+			&& find(mtpc_documentAttributeFilename) != result.end(),
+		_type == Type::Gif
+			&& find(mtpc_documentAttributeAnimated) != result.end(),
+		audioKind,
+		mime == u"video/mp4"_q,
+		mime == u"audio/ogg"_q);
+	if (actions & (Rust::kAnimationFilename | Rust::kAnimationMp4Filename)) {
+		const auto filename = (actions & Rust::kAnimationMp4Filename)
+			? "animation.gif.mp4"
+			: "animation.gif";
+		result.push_back(MTP_documentAttributeFilename(MTP_string(filename)));
+	}
+	if (actions & Rust::kAnimated) {
+		result.push_back(MTP_documentAttributeAnimated());
+	}
+	if (actions & Rust::kMarkVoice) {
+		// We always treat audio/ogg as a voice message.
+		// It was that way before we started to get attributes here.
+		const auto &fields = audio->c_documentAttributeAudio();
+		*audio = MTP_documentAttributeAudio(
+			MTP_flags(fields.vflags().v | Flag::f_voice),
+			fields.vduration(),
+			MTP_bytes(fields.vtitle().value_or_empty()),
+			MTP_bytes(fields.vperformer().value_or_empty()),
+			MTP_bytes(fields.vwaveform().value_or_empty()));
+	}
+	if (actions & Rust::kAudioFilename) {
+		const auto p = Core::MimeTypeForName(mime).globPatterns();
+		auto pattern = p.isEmpty() ? QString() : p.front();
+		const auto extension = pattern.isEmpty()
+			? u".unknown"_q
+			: pattern.replace('*', QString());
+		const auto filename = filedialogDefaultName(
+			u"inline"_q,
+			extension,
+			QString(),
+			true);
+		result.push_back(MTP_documentAttributeFilename(MTP_string(filename)));
 	}
 	return MTP_vector<MTPDocumentAttribute>(std::move(result));
 }

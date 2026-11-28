@@ -7,10 +7,17 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "inline_bots/inline_bot_storage.h"
 
+#include "inline_bots/inline_bot_storage_rust.h"
+
 #include "main/main_session.h"
 #include "storage/storage_account.h"
 
 #include <xxhash.h>
+
+#include <QtCore/QDataStream>
+
+#include <algorithm>
+#include <cstring>
 
 namespace InlineBots {
 namespace {
@@ -40,47 +47,20 @@ bool Storage::write(
 		if (!value) {
 			return true;
 		}
-		i = _lists.emplace(botId).first;
+		i = _lists.emplace(
+			botId,
+			State(Rust::tdesktop_inline_storage_load(nullptr, 0))).first;
 	}
-	auto &list = i->second;
-	const auto hash = KeyHash(key);
-	auto j = list.data.find(hash);
-	if (j == end(list.data)) {
-		if (!value) {
-			return true;
-		}
-		j = list.data.emplace(hash).first;
-	}
-	auto &bykey = j->second;
-	const auto k = ranges::find(bykey, key, &Entry::key);
-	if (k == end(bykey) && !value) {
-		return true;
-	}
-	const auto size = list.totalSize
-		- (k != end(bykey) ? (key.size() + k->value.size()) : 0)
-		+ (value ? (key.size() + value->size()) : 0);
-	if (size > kMaxStorageSize) {
-		return false;
-	}
-	if (k == end(bykey)) {
-		bykey.emplace_back(Entry{ key, *value });
-		++list.keysCount;
-	} else if (value) {
-		k->value = *value;
-	} else {
-		bykey.erase(k);
-		--list.keysCount;
-	}
-	if (bykey.empty()) {
-		list.data.erase(j);
-		if (list.data.empty()) {
-			Assert(size == 0);
-			_lists.erase(i);
-		} else {
-			list.totalSize = size;
-		}
-	} else {
-		list.totalSize = size;
+	const auto input = value ? Rust::ToUtf16(*value) : Rust::Utf16();
+	switch (Rust::tdesktop_inline_storage_write(
+			i->second.get(),
+			KeyHash(key),
+			Rust::ToUtf16(key),
+			value ? &input : nullptr)) {
+	case Rust::StorageChange::Unchanged: return true;
+	case Rust::StorageChange::Rejected: return false;
+	case Rust::StorageChange::Emptied: _lists.erase(i); break;
+	case Rust::StorageChange::Changed: break;
 	}
 	saveToDisk(botId);
 	return true;
@@ -89,20 +69,23 @@ bool Storage::write(
 std::optional<QString> Storage::read(PeerId botId, const QString &key) {
 	readFromDisk(botId);
 	const auto i = _lists.find(botId);
-	if (i == end(_lists)) {
+	auto value = Rust::Utf16();
+	if (i == end(_lists)
+		|| !Rust::tdesktop_inline_storage_read(
+			i->second.get(),
+			KeyHash(key),
+			Rust::ToUtf16(key),
+			&value)) {
 		return std::nullopt;
 	}
-	const auto &list = i->second;
-	const auto j = list.data.find(KeyHash(key));
-	if (j == end(list.data)) {
-		return std::nullopt;
+	if (!value.data) {
+		return QString();
+	} else if (!value.size) {
+		return u""_q;
 	}
-	const auto &bykey = j->second;
-	const auto k = ranges::find(bykey, key, &Entry::key);
-	if (k == end(bykey)) {
-		return std::nullopt;
-	}
-	return k->value;
+	auto result = QString(qsizetype(value.size), Qt::Uninitialized);
+	std::memcpy(result.data(), value.data, value.size * sizeof(char16_t));
+	return result;
 }
 
 void Storage::clear(PeerId botId) {
@@ -111,71 +94,57 @@ void Storage::clear(PeerId botId) {
 	}
 }
 
+void Storage::StateDeleter::operator()(Rust::StorageState *state) const {
+	Rust::tdesktop_inline_storage_drop(state);
+}
+
 void Storage::saveToDisk(PeerId botId) {
 	const auto i = _lists.find(botId);
+	auto bytes = QByteArray();
 	if (i != end(_lists)) {
-		_session->local().writeBotStorage(botId, Serialize(i->second));
-	} else {
-		_session->local().writeBotStorage(botId, QByteArray());
+		Rust::tdesktop_inline_storage_serialize(
+			i->second.get(),
+			&bytes,
+			Rust::SaveBytes);
 	}
+	_session->local().writeBotStorage(botId, bytes);
 }
 
 void Storage::readFromDisk(PeerId botId) {
 	const auto serialized = _session->local().readBotStorage(botId);
-	if (!serialized.isEmpty()) {
-		_lists[botId] = Deserialize(serialized);
+	if (serialized.isEmpty()) {
+		return;
 	}
-}
-
-QByteArray Storage::Serialize(const List &list) {
-	auto result = QByteArray();
-	const auto size = sizeof(quint32)
-		+ (list.keysCount * sizeof(quint32))
-		+ (list.totalSize * sizeof(ushort));
-	result.reserve(size);
-	{
-		QDataStream stream(&result, QIODevice::WriteOnly);
-		auto count = 0;
-		stream.setVersion(QDataStream::Qt_5_1);
-		stream << quint32(list.keysCount);
-		for (const auto &[hash, bykey] : list.data) {
-			for (const auto &entry : bykey) {
-				stream << entry.key << entry.value;
-				++count;
+	auto stream = QDataStream(serialized);
+	stream.setVersion(QDataStream::Qt_5_1);
+	auto count = quint32();
+	stream >> count;
+	auto strings = std::vector<std::pair<QString, QString>>();
+	if (count <= kMaxStorageSize) {
+		strings.reserve(std::min(qsizetype(count), serialized.size() / 8));
+		for (auto i = quint32(); i != count; ++i) {
+			auto &entry = strings.emplace_back();
+			stream >> entry.first >> entry.second;
+			if (stream.status() != QDataStream::Ok) {
+				if (i + 1 < count) {
+					strings.emplace_back();
+				}
+				break;
 			}
 		}
-		Assert(count == list.keysCount);
 	}
-	return result;
-}
-
-Storage::List Storage::Deserialize(const QByteArray &serialized) {
-	QDataStream stream(serialized);
-	stream.setVersion(QDataStream::Qt_5_1);
-
-	auto count = quint32();
-	auto result = List();
-	stream >> count;
-	if (count > kMaxStorageSize) {
-		return {};
+	auto entries = std::vector<Rust::StorageEntry>();
+	entries.reserve(strings.size());
+	for (const auto &[key, value] : strings) {
+		entries.push_back({
+			.hash = KeyHash(key),
+			.key = Rust::ToUtf16(key),
+			.value = Rust::ToUtf16(value),
+		});
 	}
-	for (auto i = 0; i != count; ++i) {
-		auto entry = Entry();
-		stream >> entry.key >> entry.value;
-		const auto hash = KeyHash(entry.key);
-		auto j = result.data.find(hash);
-		if (j == end(result.data)) {
-			j = result.data.emplace(hash).first;
-		}
-		auto &bykey = j->second;
-		const auto k = ranges::find(bykey, entry.key, &Entry::key);
-		if (k == end(bykey)) {
-			bykey.push_back(entry);
-			result.totalSize += entry.key.size() + entry.value.size();
-			++result.keysCount;
-		}
-	}
-	return result;
+	_lists[botId] = State(Rust::tdesktop_inline_storage_load(
+		entries.data(),
+		entries.size()));
 }
 
 } // namespace InlineBots

@@ -21,6 +21,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "history/view/media/history_view_media_common.h"
 #include "history/view/history_view_cursor_state.h"
 #include "history/history_location_manager.h"
+#include "inline_bots/inline_bot_layout_rust.h"
 #include "inline_bots/inline_bot_result.h"
 #include "lang/lang_keys.h"
 #include "lottie/lottie_single_player.h"
@@ -52,23 +53,38 @@ constexpr auto kMaxInlineFrameSide = 4096;
 using ::Media::ValidFrameSize;
 
 [[nodiscard]] QSize ScaleDown(int w, int h, int maxW, int maxH) {
-	if (w * maxH > h * maxW) {
-		if (maxH < h) {
-			w = w * maxH / h;
-			h = maxH;
-		}
-	} else {
-		if (maxW < w) {
-			h = h * maxW / w;
-			w = maxW;
-		}
-	}
-	return { w, h };
+	const auto result = tdesktop_inline_scale_down({ w, h }, { maxW, maxH });
+	return { result.width, result.height };
 }
 
 [[nodiscard]] QSize BoundFrameSize(int w, int h) {
 	const auto side = kMaxInlineFrameSide / style::DevicePixelRatio();
 	return HistoryView::DownscaledSize({ w, h }, { side, side });
+}
+
+[[nodiscard]] QSize MediaFrameSize(
+		int width,
+		int height,
+		int cellWidth,
+		int maxStickerSize) {
+	const auto cellHeight = st::inlineMediaHeight;
+	if (width <= 0 || height <= 0) {
+		return { cellWidth, cellHeight };
+	}
+	const auto bounded = BoundFrameSize(width, height);
+	const auto result = tdesktop_inline_media_frame(
+		{ bounded.width(), bounded.height() },
+		{ cellWidth, cellHeight },
+		maxStickerSize);
+	return BoundFrameSize(result.width, result.height);
+}
+
+[[nodiscard]] int MediaMaxWidth(int width, int height) {
+	const auto bounded = BoundFrameSize(width, height);
+	return tdesktop_inline_media_width(
+		{ bounded.width(), bounded.height() },
+		st::inlineMediaHeight,
+		st::inlineResultsMinWidth);
 }
 
 [[nodiscard]] bool CanPlayInline(not_null<DocumentData*> document) {
@@ -143,9 +159,7 @@ void Gif::initDimensions() {
 	if (w <= 0 || h <= 0) {
 		_maxw = 0;
 	} else {
-		const auto bounded = BoundFrameSize(w, h);
-		w = bounded.width() * st::inlineMediaHeight / bounded.height();
-		_maxw = std::max(w, int32(st::inlineResultsMinWidth));
+		_maxw = MediaMaxWidth(w, h);
 	}
 	_minh = st::inlineMediaHeight + st::inlineResultsSkip;
 }
@@ -327,40 +341,14 @@ void Gif::clickHandlerActiveChanged(const ClickHandlerPtr &p, bool active) {
 }
 
 QSize Gif::countFrameSize() const {
-	bool animating = (_gif && _gif->ready());
-	int32 framew = animating ? _gif->width() : content_width(), frameh = animating ? _gif->height() : content_height(), height = st::inlineMediaHeight;
+	const auto animating = (_gif && _gif->ready());
+	auto framew = animating ? _gif->width() : content_width();
+	auto frameh = animating ? _gif->height() : content_height();
 	if (framew <= 0 || frameh <= 0) {
 		framew = content_width();
 		frameh = content_height();
 	}
-	if (framew <= 0 || frameh <= 0) {
-		return { _width, height };
-	}
-	const auto bounded = BoundFrameSize(framew, frameh);
-	framew = bounded.width();
-	frameh = bounded.height();
-	if (framew * height > frameh * _width) {
-		if (framew < st::maxStickerSize || frameh > height) {
-			if (frameh > height || (framew * height / frameh) <= st::maxStickerSize) {
-				framew = framew * height / frameh;
-				frameh = height;
-			} else {
-				frameh = int32(frameh * st::maxStickerSize) / framew;
-				framew = st::maxStickerSize;
-			}
-		}
-	} else {
-		if (frameh < st::maxStickerSize || framew > _width) {
-			if (framew > _width || (frameh * _width / framew) <= st::maxStickerSize) {
-				frameh = frameh * _width / framew;
-				framew = _width;
-			} else {
-				framew = int32(framew * st::maxStickerSize) / frameh;
-				frameh = st::maxStickerSize;
-			}
-		}
-	}
-	return BoundFrameSize(framew, frameh);
+	return MediaFrameSize(framew, frameh, _width, st::maxStickerSize);
 }
 
 void Gif::validateThumbnail(
@@ -704,9 +692,7 @@ void Photo::initDimensions() {
 	if (w <= 0 || h <= 0) {
 		w = h = 1;
 	}
-	const auto bounded = BoundFrameSize(w, h);
-	w = bounded.width() * st::inlineMediaHeight / bounded.height();
-	_maxw = std::max(w, int32(st::inlineResultsMinWidth));
+	_maxw = MediaMaxWidth(w, h);
 	_minh = st::inlineMediaHeight + st::inlineResultsSkip;
 }
 
@@ -746,7 +732,7 @@ PhotoData *Photo::getShownPhoto() const {
 
 QSize Photo::countFrameSize() const {
 	const auto photo = getShownPhoto();
-	int32 framew = photo->width(), frameh = photo->height(), height = st::inlineMediaHeight;
+	int32 framew = photo->width(), frameh = photo->height();
 	if ((framew <= 0 || frameh <= 0) && _photoMedia) {
 		using PhotoSize = Data::PhotoSize;
 		if (const auto image = _photoMedia->image(PhotoSize::Thumbnail)) {
@@ -760,34 +746,7 @@ QSize Photo::countFrameSize() const {
 			frameh = image->height();
 		}
 	}
-	if (framew <= 0 || frameh <= 0) {
-		return { _width, height };
-	}
-	const auto bounded = BoundFrameSize(framew, frameh);
-	framew = bounded.width();
-	frameh = bounded.height();
-	if (framew * height > frameh * _width) {
-		if (framew < st::maxStickerSize || frameh > height) {
-			if (frameh > height || (framew * height / frameh) <= st::maxStickerSize) {
-				framew = framew * height / frameh;
-				frameh = height;
-			} else {
-				frameh = int32(frameh * st::maxStickerSize) / framew;
-				framew = st::maxStickerSize;
-			}
-		}
-	} else {
-		if (frameh < st::maxStickerSize || framew > _width) {
-			if (framew > _width || (frameh * _width / framew) <= st::maxStickerSize) {
-				frameh = frameh * _width / framew;
-				framew = _width;
-			} else {
-				framew = int32(framew * st::maxStickerSize) / frameh;
-				frameh = st::maxStickerSize;
-			}
-		}
-	}
-	return BoundFrameSize(framew, frameh);
+	return MediaFrameSize(framew, frameh, _width, st::maxStickerSize);
 }
 
 void Photo::validateThumbnail(
@@ -1335,9 +1294,7 @@ void Thumbnail::initDimensions() {
 	if (w <= 0 || h <= 0) {
 		w = h = 1;
 	}
-	const auto bounded = BoundFrameSize(w, h);
-	w = bounded.width() * st::inlineMediaHeight / bounded.height();
-	_maxw = std::max(w, int32(st::inlineResultsMinWidth));
+	_maxw = MediaMaxWidth(w, h);
 	_minh = st::inlineMediaHeight + st::inlineResultsSkip;
 }
 
@@ -1350,22 +1307,7 @@ QSize Thumbnail::countFrameSize() const {
 		w = document->dimensions.width();
 		h = document->dimensions.height();
 	}
-	if (w <= 0 || h <= 0) {
-		return { _width, st::inlineMediaHeight };
-	}
-	const auto bounded = BoundFrameSize(w, h);
-	w = bounded.width();
-	h = bounded.height();
-	// Aspect-fill: scale so the smaller dimension covers the cell.
-	const auto targetHeight = st::inlineMediaHeight;
-	if (w * targetHeight > h * _width) {
-		w = w * targetHeight / h;
-		h = targetHeight;
-	} else {
-		h = h * _width / w;
-		w = _width;
-	}
-	return BoundFrameSize(w, h);
+	return MediaFrameSize(w, h, _width, 0);
 }
 
 void Thumbnail::validateThumbnail(
@@ -1499,19 +1441,16 @@ int Article::textLeft() const {
 }
 
 int Article::countHeight(int textWidth) const {
-	int32 titleHeight = std::min(
-		_title.countHeight(textWidth),
-		2 * st::semiboldFont->height);
-
-	int32 descriptionLines = (_withThumb || _url) ? 2 : 3;
-	int32 descriptionHeight = std::min(
-		_description.countHeight(textWidth),
-		descriptionLines * st::normalFont->height);
-
-	int32 result = titleHeight + descriptionHeight;
-	if (_url) result += st::normalFont->height;
-	if (_withThumb) result = std::max(result, int32(st::inlineThumbSize));
-	return result + st::inlineRowMargin * 2 + st::inlineRowBorder;
+	const auto titleHeight = _title.countHeight(textWidth);
+	const auto descriptionHeight = _description.countHeight(textWidth);
+	return tdesktop_inline_text_row_height(
+		titleHeight,
+		descriptionHeight,
+		st::semiboldFont->height,
+		st::normalFont->height,
+		_url ? 1 : 0,
+		_withThumb ? st::inlineThumbSize : 0,
+		st::inlineRowMargin * 2 + st::inlineRowBorder);
 }
 
 void Article::initDimensions() {
@@ -1728,23 +1667,11 @@ void Game::countFrameSize() {
 			documentSize = BoundFrameSize(
 				documentSize.width(),
 				documentSize.height());
-			auto resizeByHeight1 = (documentSize.width() > documentSize.height()) && (documentSize.height() >= st::inlineThumbSize);
-			auto resizeByHeight2 = (documentSize.height() >= documentSize.width()) && (documentSize.width() < st::inlineThumbSize);
-			if (resizeByHeight1 || resizeByHeight2) {
-				if (documentSize.height() > st::inlineThumbSize) {
-					_frameSize = QSize((documentSize.width() * st::inlineThumbSize) / documentSize.height(), st::inlineThumbSize);
-				}
-			} else {
-				if (documentSize.width() > st::inlineThumbSize) {
-					_frameSize = QSize(st::inlineThumbSize, (documentSize.height() * st::inlineThumbSize) / documentSize.width());
-				}
-			}
-			if (!_frameSize.width()) {
-				_frameSize.setWidth(1);
-			}
-			if (!_frameSize.height()) {
-				_frameSize.setHeight(1);
-			}
+			const auto frame = tdesktop_inline_game_frame(
+				{ documentSize.width(), documentSize.height() },
+				{ _frameSize.width(), _frameSize.height() },
+				st::inlineThumbSize);
+			_frameSize = QSize(frame.width, frame.height);
 			if (_frameSize.isValid()) {
 				_frameSize = BoundFrameSize(
 					_frameSize.width(),
@@ -1755,18 +1682,16 @@ void Game::countFrameSize() {
 }
 
 int Game::countHeight(int textWidth) const {
-	int32 titleHeight = std::min(
-		_title.countHeight(textWidth),
-		2 * st::semiboldFont->height);
-
-	int32 descriptionLines = 2;
-	int32 descriptionHeight = std::min(
-		_description.countHeight(textWidth),
-		descriptionLines * st::normalFont->height);
-
-	int32 result = titleHeight + descriptionHeight;
-	accumulate_max(result, st::inlineThumbSize);
-	return result + st::inlineRowMargin * 2 + st::inlineRowBorder;
+	const auto titleHeight = _title.countHeight(textWidth);
+	const auto descriptionHeight = _description.countHeight(textWidth);
+	return tdesktop_inline_text_row_height(
+		titleHeight,
+		descriptionHeight,
+		st::semiboldFont->height,
+		st::normalFont->height,
+		0,
+		st::inlineThumbSize,
+		st::inlineRowMargin * 2 + st::inlineRowBorder);
 }
 
 void Game::initDimensions() {
