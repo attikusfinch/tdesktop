@@ -9,6 +9,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "calls/group/calls_group_call.h"
 #include "calls/group/calls_group_common.h"
+#include "calls/group/group_members_row_bridge.h"
 #include "data/data_group_call.h"
 #include "data/data_peer.h"
 #include "lang/lang_keys.h"
@@ -23,6 +24,20 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 namespace Calls::Group {
 namespace {
+
+using namespace MembersRowBridge;
+
+constexpr std::uint8_t StateValue(MembersRow::State state) {
+	return static_cast<std::uint8_t>(state);
+}
+
+static_assert(StateValue(MembersRow::State::Active) == 0);
+static_assert(StateValue(MembersRow::State::Inactive) == 1);
+static_assert(StateValue(MembersRow::State::Muted) == 2);
+static_assert(StateValue(MembersRow::State::RaisedHand) == 3);
+static_assert(StateValue(MembersRow::State::Invited) == 4);
+static_assert(StateValue(MembersRow::State::Calling) == 5);
+static_assert(StateValue(MembersRow::State::WithAccess) == 6);
 
 constexpr auto kLevelDuration = 100. + 500. * 0.23;
 constexpr auto kBlobScale = 0.605;
@@ -161,21 +176,31 @@ void MembersRow::updateStateWithAccess() {
 
 void MembersRow::updateState(const Data::GroupCallParticipant &participant) {
 	setVolume(participant.volume);
-	if (!participant.muted
-		|| (participant.sounding && participant.ssrc != 0)
-		|| (participant.additionalSounding
-			&& GetAdditionalAudioSsrc(participant.videoParams) != 0)) {
-		setState(State::Active);
-		setSounding((participant.sounding && participant.ssrc != 0)
-			|| (participant.additionalSounding
-				&& GetAdditionalAudioSsrc(participant.videoParams) != 0));
-		setSpeaking((participant.speaking && participant.ssrc != 0)
-			|| (participant.additionalSpeaking
-				&& GetAdditionalAudioSsrc(participant.videoParams) != 0));
+	const auto audio = [&](bool primary, bool additional) {
+		return tdesktop_group_members_row_audio(
+			primary,
+			participant.ssrc != 0,
+			additional,
+			!(primary && participant.ssrc != 0) && additional
+				&& GetAdditionalAudioSsrc(participant.videoParams) != 0);
+	};
+	const auto sounding = [&] {
+		return audio(participant.sounding, participant.additionalSounding);
+	};
+	const auto state = static_cast<State>(
+		tdesktop_group_members_row_participant(
+			participant.muted,
+			participant.muted && sounding(),
+			participant.canSelfUnmute));
+	if (state == State::Active) {
+		setState(state);
+		// Read each flag at its original point in the update sequence.
+		setSounding(sounding());
+		setSpeaking(audio(participant.speaking, participant.additionalSpeaking));
 		_mutedByMe = participant.mutedByMe;
 		_raisedHandRating = 0;
-	} else if (participant.canSelfUnmute) {
-		setState(State::Inactive);
+	} else if (state == State::Inactive) {
+		setState(state);
 		setSounding(false);
 		setSpeaking(false);
 		_mutedByMe = participant.mutedByMe;
@@ -185,7 +210,8 @@ void MembersRow::updateState(const Data::GroupCallParticipant &participant) {
 		setSpeaking(false);
 		_mutedByMe = participant.mutedByMe;
 		_raisedHandRating = participant.raisedHandRating;
-		setState(_raisedHandRating ? State::RaisedHand : State::Muted);
+		setState(static_cast<State>(
+			tdesktop_group_members_row_blocked(_raisedHandRating != 0)));
 	}
 	refreshStatus();
 }
@@ -201,10 +227,8 @@ void MembersRow::setSpeaking(bool speaking) {
 		_speaking ? 1. : 0.,
 		st::widgetFadeDuration);
 
-	if (!_speaking
-		|| _mutedByMe
-		|| (_state == State::Muted)
-		|| (_state == State::RaisedHand)) {
+	if (!tdesktop_group_members_row_speaker(
+			_speaking, _mutedByMe, StateValue(_state))) {
 		if (_statusIcon) {
 			_statusIcon = nullptr;
 			_delegate->rowUpdateRow(this);
@@ -267,27 +291,25 @@ void MembersRow::setState(State state) {
 	if (_state == state) {
 		return;
 	}
-	const auto wasActive = (_state == State::Active);
-	const auto wasMuted = (_state == State::Muted)
-		|| (_state == State::RaisedHand);
-	const auto wasRaisedHand = (_state == State::RaisedHand);
+	const auto before = tdesktop_group_members_row_indication(
+		StateValue(_state));
 	_state = state;
-	const auto nowActive = (_state == State::Active);
-	const auto nowMuted = (_state == State::Muted)
-		|| (_state == State::RaisedHand);
-	const auto nowRaisedHand = (_state == State::RaisedHand);
-	if (!wasRaisedHand && nowRaisedHand) {
+	const auto after = tdesktop_group_members_row_indication(StateValue(_state));
+	const auto changed = before ^ after;
+	const auto nowActive = (after & kActive) != 0;
+	const auto nowMuted = (after & kMuted) != 0;
+	if ((changed & after & kRaisedHand) != 0) {
 		_raisedHandStatus = true;
 		_delegate->rowScheduleRaisedHandStatusRemove(this);
 	}
-	if (nowActive != wasActive) {
+	if (changed & kActive) {
 		_activeAnimation.start(
 			[=] { _delegate->rowUpdateRow(this); },
 			nowActive ? 0. : 1.,
 			nowActive ? 1. : 0.,
 			st::widgetFadeDuration);
 	}
-	if (nowMuted != wasMuted) {
+	if (changed & kMuted) {
 		_mutedAnimation.start(
 			[=] { _delegate->rowUpdateRow(this); },
 			nowMuted ? 0. : 1.,
@@ -339,24 +361,13 @@ void MembersRow::updateLevel(float level) {
 void MembersRow::updateBlobAnimation(crl::time now) {
 	Expects(_blobsAnimation != nullptr);
 
-	const auto soundingFinishesAt = _blobsAnimation->lastSoundingUpdateTime
-		+ Data::GroupCall::kSoundStatusKeptFor;
-	const auto soundingStartsFinishing = soundingFinishesAt
-		- kBlobsEnterDuration;
-	const auto soundingFinishes = (soundingStartsFinishing < now);
-	if (soundingFinishes) {
-		_blobsAnimation->enter = std::clamp(
-			(soundingFinishesAt - now) / float64(kBlobsEnterDuration),
-			0.,
-			1.);
-	} else if (_blobsAnimation->enter < 1.) {
-		_blobsAnimation->enter = std::clamp(
-			(_blobsAnimation->enter
-				+ ((now - _blobsAnimation->lastTime)
-					/ float64(kBlobsEnterDuration))),
-			0.,
-			1.);
-	}
+	_blobsAnimation->enter = tdesktop_group_members_row_blob_enter(
+		_blobsAnimation->enter,
+		now,
+		_blobsAnimation->lastTime,
+		_blobsAnimation->lastSoundingUpdateTime,
+		Data::GroupCall::kSoundStatusKeptFor,
+		kBlobsEnterDuration);
 	_blobsAnimation->blobs.updateLevel(now - _blobsAnimation->lastTime);
 	_blobsAnimation->lastTime = now;
 }
@@ -512,7 +523,8 @@ void MembersRow::paintComplexUserpic(
 }
 
 int MembersRow::statusIconWidth(bool skipIcon) const {
-	if (!_statusIcon || !_speaking) {
+	if (!tdesktop_group_members_row_status_icon_visible(
+			_statusIcon != nullptr, _speaking)) {
 		return 0;
 	}
 	const auto shown = _statusIcon->shownAnimation.value(
@@ -527,7 +539,11 @@ int MembersRow::statusIconWidth(bool skipIcon) const {
 }
 
 int MembersRow::statusIconHeight() const {
-	return (_statusIcon && _speaking) ? _statusIcon->speaker.height() : 0;
+	return tdesktop_group_members_row_status_icon_visible(
+		_statusIcon != nullptr,
+		_speaking)
+		? _statusIcon->speaker.height()
+		: 0;
 }
 
 void MembersRow::paintStatusIcon(
@@ -644,18 +660,14 @@ void MembersRow::paintComplexStatusText(
 	x += skip;
 	availableWidth -= skip;
 	const auto &font = st::normalFont;
-	const auto useAbout = !_about.isEmpty()
-		&& (_state != State::WithAccess)
-		&& (_state != State::Invited)
-		&& (_state != State::Calling)
-		&& (style != MembersRowStyle::Video)
-		&& ((_state == State::RaisedHand && !_raisedHandStatus)
-			|| (_state != State::RaisedHand && !_speaking));
-	if (!useAbout
-		&& _state != State::Invited
-		&& _state != State::Calling
-		&& _state != State::WithAccess
-		&& !_mutedByMe) {
+	const auto status = tdesktop_group_members_row_status(
+		StateValue(_state),
+		_speaking,
+		_raisedHandStatus,
+		_mutedByMe,
+		!_about.isEmpty(),
+		style == MembersRowStyle::Video);
+	if (status == Status::Standard) {
 		paintStatusIcon(p, x, y, st, font, selected, narrowMode);
 
 		const auto translatedWidth = statusIconWidth(narrowMode);
@@ -683,7 +695,7 @@ void MembersRow::paintComplexStatusText(
 		: _mutedByMe
 		? st::groupCallMemberMutedIcon
 		: st::groupCallMemberNotJoinedStatus);
-	if (!_mutedByMe && useAbout) {
+	if (status == Status::About) {
 		return _about.draw(p, {
 			.position = QPoint(x, y),
 			.outerWidth = outerWidth,
@@ -696,7 +708,7 @@ void MembersRow::paintComplexStatusText(
 			x,
 			y,
 			outerWidth,
-			(_mutedByMe
+			(status == Status::MutedByMe
 				? tr::lng_group_call_muted_by_me_status(tr::now)
 				: _delegate->rowIsMe(peer())
 				? tr::lng_status_connecting(tr::now)
@@ -716,8 +728,7 @@ QSize MembersRow::rightActionSize() const {
 
 bool MembersRow::rightActionDisabled() const {
 	return _delegate->rowIsMe(peer())
-		|| (_state == State::Invited)
-		|| (_state == State::Calling)
+		|| tdesktop_group_members_row_action_unavailable(StateValue(_state))
 		|| !_delegate->rowCanMuteMembers();
 }
 
@@ -743,9 +754,7 @@ void MembersRow::rightActionPaint(
 		size.width(),
 		size.height(),
 		outerWidth);
-	if (_state == State::Invited
-		|| _state == State::Calling
-		|| _state == State::WithAccess) {
+	if (tdesktop_group_members_row_indication(StateValue(_state)) & kNotJoined) {
 		_actionRipple = nullptr;
 	}
 	if (_actionRipple) {
@@ -764,18 +773,17 @@ void MembersRow::rightActionPaint(
 MembersRowDelegate::IconState MembersRow::computeIconState(
 		MembersRowStyle style) const {
 	const auto speaking = _speakingAnimation.value(_speaking ? 1. : 0.);
-	const auto active = _activeAnimation.value(
-		(_state == State::Active) ? 1. : 0.);
-	const auto muted = _mutedAnimation.value(
-		(_state == State::Muted || _state == State::RaisedHand) ? 1. : 0.);
+	const auto flags = tdesktop_group_members_row_indication(StateValue(_state));
+	const auto active = _activeAnimation.value((flags & kActive) ? 1. : 0.);
+	const auto muted = _mutedAnimation.value((flags & kMuted) ? 1. : 0.);
 	return {
 		.speaking = speaking,
 		.active = active,
 		.muted = muted,
 		.mutedByMe = _mutedByMe,
-		.raisedHand = (_state == State::RaisedHand),
-		.invited = (_state == State::Invited),
-		.calling = (_state == State::Calling),
+		.raisedHand = (flags & kRaisedHand) != 0,
+		.invited = (flags & kInvited) != 0,
+		.calling = (flags & kCalling) != 0,
 		.style = style,
 	};
 }
@@ -785,10 +793,12 @@ void MembersRow::showContextMenu() {
 }
 
 void MembersRow::refreshStatus() {
+	const auto caption = tdesktop_group_members_row_caption(
+		_speaking, _raisedHandStatus);
 	setCustomStatus(
-		(_speaking
+		(caption == Caption::Active
 			? tr::lng_group_call_active(tr::now)
-			: _raisedHandStatus
+			: (caption == Caption::RaisedHand)
 			? tr::lng_group_call_raised_hand_status(tr::now)
 			: tr::lng_group_call_inactive(tr::now)),
 		_speaking);

@@ -1,6 +1,7 @@
 pub use iv_table_grid;
 
 mod album_layout;
+mod attach_prepare;
 mod audio_waveform;
 mod auto_download;
 mod birthday;
@@ -50,6 +51,7 @@ mod gifs_list;
 mod global_privacy;
 mod group_call_bar;
 mod group_call_userpics;
+mod group_members_row;
 mod history_emoji_effects;
 mod image_locations;
 mod inline_bot_attach;
@@ -121,6 +123,7 @@ mod statistics_stack_chart;
 mod sticker_grid;
 mod sticker_lists;
 mod sticker_set_box;
+mod stickers_box;
 mod stickers_list_footer;
 mod storage_document_codec;
 mod storage_peer_codec;
