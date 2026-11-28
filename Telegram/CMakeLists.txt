@@ -849,6 +849,7 @@ PRIVATE
     data/data_group_call.h
     data/data_groups.cpp
     data/data_groups.h
+    data/data_groups_bridge.h
     data/data_histories.cpp
     data/data_histories.h
     data/data_history_messages.cpp
@@ -1141,6 +1142,7 @@ PRIVATE
     history/view/controls/history_view_video_cover_uploader.h
     history/view/controls/history_view_voice_record_bar.cpp
     history/view/controls/history_view_voice_record_bar.h
+    history/view/controls/voice_record_bar_bridge.h
     history/view/controls/history_view_webpage_processor.cpp
     history/view/controls/history_view_webpage_processor.h
     history/view/media/history_view_birthday_suggestion.cpp

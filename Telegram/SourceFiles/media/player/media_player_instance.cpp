@@ -49,9 +49,6 @@ auto SingleInstance = (Instance*)nullptr;
 // Preload X message ids before and after current.
 constexpr auto kIdsLimit = 32;
 
-// Preload next messages if we went further from current than that.
-constexpr auto kIdsPreloadAfter = 28;
-
 base::options::toggle OptionDisableAutoplayNext({
 	.id = kOptionDisableAutoplayNext,
 	.name = "Disable auto-play of the next track",
@@ -185,7 +182,9 @@ Instance::Instance()
 	repeatChanges(
 		&_songData
 	) | rpl::on_next([=](RepeatMode mode) {
-		if (mode == RepeatMode::All) {
+		static_assert(int(RepeatMode::All) == 2);
+		const auto action = tdesktop_player_playlist_mode_change(true, int(mode));
+		if (action == TgPlayerPlaylistModeChange::Refresh) {
 			refreshPlaylist(&_songData);
 		}
 	}, _lifetime);
@@ -193,7 +192,9 @@ Instance::Instance()
 	orderChanges(
 		&_songData
 	) | rpl::on_next([=](OrderMode mode) {
-		if (mode == OrderMode::Shuffle) {
+		static_assert(int(OrderMode::Shuffle) == 2);
+		const auto action = tdesktop_player_playlist_mode_change(false, int(mode));
+		if (action == TgPlayerPlaylistModeChange::ValidateShuffle) {
 			validateShuffleData(&_songData);
 		} else {
 			_songData.shuffleData = nullptr;
@@ -406,40 +407,32 @@ void Instance::playlistUpdated(not_null<Data*> data) {
 }
 
 bool Instance::validPlaylist(not_null<const Data*> data) const {
-	if (const auto key = playlistKey(data)) {
-		if (!data->playlistSlice) {
-			return false;
-		}
-		using Key = SliceKey;
-		const auto inSameDomain = [](const Key &a, const Key &b) {
-			return (a.peerId == b.peerId)
-				&& (a.topicRootId == b.topicRootId)
-				&& (a.monoforumPeerId == b.monoforumPeerId)
-				&& (a.migratedPeerId == b.migratedPeerId);
-		};
-		const auto countDistanceInData = [&](const Key &a, const Key &b) {
-			return [&](const SparseIdsMergedSlice &data) {
-				return inSameDomain(a, b)
-					? data.distance(a, b)
-					: std::optional<int>();
-			};
-		};
-
-		if (key == data->playlistRequestedKey) {
-			return true;
-		} else if (!data->playlistSliceKey
-			|| !data->playlistRequestedKey
-			|| *data->playlistRequestedKey != *data->playlistSliceKey) {
-			return false;
-		}
-		auto distance = data->playlistSlice
-			| countDistanceInData(*key, *data->playlistRequestedKey)
-			| func::abs;
-		if (distance) {
-			return (*distance < kIdsPreloadAfter);
-		}
+	const auto key = playlistKey(data);
+	const auto hasSlice = data->playlistSlice.has_value();
+	const auto matchesRequest = key && hasSlice
+		&& (key == data->playlistRequestedKey);
+	const auto sliceMatchesRequest = key && hasSlice && !matchesRequest
+		&& data->playlistSliceKey
+		&& data->playlistRequestedKey
+		&& (*data->playlistRequestedKey == *data->playlistSliceKey);
+	const auto plan = tdesktop_player_playlist_refresh(
+		key.has_value(),
+		hasSlice,
+		matchesRequest,
+		sliceMatchesRequest);
+	if (plan != TgPlayerPlaylistRefresh::CheckDistance) {
+		return (plan == TgPlayerPlaylistRefresh::Keep);
 	}
-	return !data->playlistSlice;
+
+	const auto &requested = *data->playlistRequestedKey;
+	if (key->peerId != requested.peerId
+		|| key->topicRootId != requested.topicRootId
+		|| key->monoforumPeerId != requested.monoforumPeerId
+		|| key->migratedPeerId != requested.migratedPeerId) {
+		return false;
+	}
+	const auto distance = data->playlistSlice->distance(*key, requested);
+	return distance && tdesktop_player_playlist_distance_valid(*distance);
 }
 
 void Instance::validatePlaylist(not_null<Data*> data) {
@@ -447,10 +440,13 @@ void Instance::validatePlaylist(not_null<Data*> data) {
 	if (const auto key = playlistKey(data)) {
 		data->playlistRequestedKey = key;
 
-		const auto sharedMediaViewer = (key->topicRootId
-			== SparseIdsMergedSlice::kScheduledTopicId)
+		const auto viewer = tdesktop_player_playlist_viewer(
+			key->topicRootId.bare,
+			SparseIdsMergedSlice::kScheduledTopicId.bare,
+			SparseIdsMergedSlice::kSavedMusicTopicId.bare);
+		const auto sharedMediaViewer = (viewer == TgPlayerPlaylistViewer::Scheduled)
 			? SharedScheduledMediaViewer
-			: (key->topicRootId == SparseIdsMergedSlice::kSavedMusicTopicId)
+			: (viewer == TgPlayerPlaylistViewer::SavedMusic)
 			? SavedMusicMediaViewer
 			: SharedMediaMergedViewer;
 		sharedMediaViewer(
@@ -549,16 +545,16 @@ auto Instance::playlistOtherKey(not_null<const Data*> data) const
 		return {};
 	}
 
+	const auto anchorAtEnd = (data->playlistSlice->skippedBefore() == 0);
 	return SliceKey(
 		data->history->peer->id,
 		data->topicRootId,
 		data->monoforumPeerId,
 		data->migrated ? data->migrated->peer->id : 0,
-		(edge > 0
-			? ServerMaxMsgId - 1
-			: data->migrated
-			? (1 - ServerMaxMsgId)
-			: 1));
+		MsgId(tdesktop_player_playlist_opposite_anchor(
+			anchorAtEnd,
+			!anchorAtEnd && data->migrated,
+			ServerMaxMsgId.bare)));
 }
 
 HistoryItem *Instance::itemByIndex(not_null<Data*> data, int index) {

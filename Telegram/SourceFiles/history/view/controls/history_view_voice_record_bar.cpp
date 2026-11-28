@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/view/controls/history_view_voice_record_bar.h"
 
+#include "history/view/controls/voice_record_bar_bridge.h"
+
 #include "api/api_send_progress.h"
 #include "base/event_filter.h"
 #include "base/random.h"
@@ -58,6 +60,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <tgcalls/VideoCaptureInterface.h>
 
 namespace HistoryView::Controls {
+namespace VoiceBar = VoiceRecordBarBridge;
 namespace {
 
 constexpr auto kTrimLoopInterval = crl::time(40);
@@ -2244,17 +2247,19 @@ void RecordLock::startLockingAnimation(float64 to) {
 }
 
 void RecordLock::requestPaintProgress(float64 progress) {
-	if (isHidden()
-		|| isLocked()
-		|| _lockEnderAnimation.animating()
-		|| (_progress.current() == progress)) {
-		return;
-	}
-	if (!_progress.current() && (progress > .3)) {
+	switch (VoiceBar::tdesktop_voice_bar_lock(
+			isHidden(),
+			_lockEnderAnimation.animating(),
+			_progress.current(),
+			progress)) {
+	case VoiceBar::Lock::Ignore: return;
+	case VoiceBar::Lock::Animate:
 		startLockingAnimation(progress);
 		return;
+	case VoiceBar::Lock::SetProgress:
+		setProgress(progress);
+		return;
 	}
-	setProgress(progress);
 }
 
 void RecordLock::requestPaintLockToStopProgress(float64 progress) {
@@ -2635,7 +2640,10 @@ void VoiceRecordBar::init() {
 	};
 
 	_lock->setClickedCallback([=] {
-		if (isListenState()) {
+		switch (VoiceBar::tdesktop_voice_bar_lock_click(
+				isListenState(),
+				_lock->isStopState())) {
+		case VoiceBar::LockClick::Resume:
 			applyListenTrimForResume();
 			startRecording();
 			_showListenAnimation.stop();
@@ -2647,14 +2655,12 @@ void VoiceRecordBar::init() {
 				}
 			}, 1., 0., st::universalDuration * 2);
 			setLevelAsSend();
-
 			return;
-		}
-		if (!_lock->isStopState()) {
+		case VoiceBar::LockClick::Pause:
+			stopRecording(StopType::Listen);
 			return;
+		case VoiceBar::LockClick::Ignore: return;
 		}
-
-		stopRecording(StopType::Listen);
 	});
 
 	_paused.value() | rpl::distinct_until_changed(
@@ -2710,23 +2716,30 @@ void VoiceRecordBar::init() {
 	}, lifetime());
 
 	_send->events(
-	) | rpl::filter([=](not_null<QEvent*> e) {
-		return isTypeRecord()
-			&& !isRecording()
-			&& !_showAnimation.animating()
-			&& !_lock->isLocked()
-			&& (e->type() == QEvent::MouseButtonPress
-				|| e->type() == QEvent::MouseButtonRelease);
-	}) | rpl::on_next([=](not_null<QEvent*> e) {
-		if (e->type() == QEvent::MouseButtonPress) {
+	) | rpl::on_next([=](not_null<QEvent*> e) {
+		const auto type = e->type();
+		const auto press = (type == QEvent::MouseButtonPress);
+		if (!press && type != QEvent::MouseButtonRelease) {
+			return;
+		}
+		switch (VoiceBar::tdesktop_voice_bar_hold(
+				isTypeRecord(),
+				isRecording(),
+				_showAnimation.animating(),
+				_lock->isLocked(),
+				press)) {
+		case VoiceBar::Hold::Press:
 			if (_startRecordingFilter && _startRecordingFilter()) {
 				return;
 			}
 			prepareOnSendPress();
 			_startTimer.callOnce(st::universalDuration);
-		} else if (e->type() == QEvent::MouseButtonRelease) {
+			return;
+		case VoiceBar::Hold::Release:
 			checkTipRequired();
 			_startTimer.cancel();
+			return;
+		case VoiceBar::Hold::Ignore: return;
 		}
 	}, lifetime());
 
@@ -3037,14 +3050,14 @@ void VoiceRecordBar::startRecording() {
 	}) | rpl::on_next([=] {
 		auto keyFilterCallback = [=](not_null<QEvent*> e) {
 			using Result = base::EventFilterResult;
-			if (_send->type() != Ui::SendButton::Type::Record
-				&& _send->type() != Ui::SendButton::Type::Round) {
+			if (!isTypeRecord()) {
 				return Result::Continue;
 			}
 			switch(e->type()) {
 			case QEvent::KeyPress: {
-				if (!_discardBox
-					&& isRecordingLocked()
+				if (VoiceBar::tdesktop_voice_bar_confirm_send(
+						bool(_discardBox),
+						isRecordingLocked())
 					&& Ui::ShouldSubmit(
 						static_cast<QKeyEvent*>(e.get()),
 						Core::App().settings().sendSubmitWay())) {
@@ -3092,9 +3105,13 @@ void VoiceRecordBar::recordUpdated(quint16 level, int samples) {
 }
 
 void VoiceRecordBar::stop(bool send) {
-	if (isHidden() && !send) {
+	const auto transition = VoiceBar::tdesktop_voice_bar_stop(
+		isHidden(),
+		send,
+		_pauseInsteadSend);
+	if (transition == VoiceBar::Stop::Ignore) {
 		return;
-	} else if (send && _pauseInsteadSend) {
+	} else if (transition == VoiceBar::Stop::Listen) {
 		_fullRecord = true;
 		stopRecording(StopType::Listen);
 		_lockShowing = false;
@@ -3104,7 +3121,9 @@ void VoiceRecordBar::stop(bool send) {
 	auto disappearanceCallback = [=] {
 		hide();
 
-		const auto type = send ? StopType::Send : StopType::Cancel;
+		const auto type = (transition == VoiceBar::Stop::Send)
+			? StopType::Send
+			: StopType::Cancel;
 		stopRecording(type, ttlBeforeHide);
 	};
 	visibilityAnimate(false, std::move(disappearanceCallback));
@@ -3418,7 +3437,9 @@ rpl::producer<> VoiceRecordBar::cancelRequests() const {
 }
 
 bool VoiceRecordBar::isRecording() const {
-	return _recording.current() && !_paused.current();
+	return VoiceBar::tdesktop_voice_bar_recording(
+		_recording.current(),
+		_paused.current());
 }
 
 bool VoiceRecordBar::isRecordingLocked() const {
@@ -3430,7 +3451,8 @@ bool VoiceRecordBar::isActive() const {
 }
 
 void VoiceRecordBar::hideAnimated() {
-	if (isHidden()) {
+	if (VoiceBar::tdesktop_voice_bar_stop(isHidden(), false, false)
+		== VoiceBar::Stop::Ignore) {
 		return;
 	}
 	_lockShowing = false;
@@ -3574,7 +3596,9 @@ void VoiceRecordBar::installListenStateFilter() {
 				_listen->playPause();
 				return Result::Cancel;
 			}
-			if (isEnter && !_discardBox) {
+			if (VoiceBar::tdesktop_voice_bar_confirm_send(
+					bool(_discardBox),
+					isEnter)) {
 				requestToSendWithOptions({});
 				return Result::Cancel;
 			}
@@ -3595,7 +3619,9 @@ void VoiceRecordBar::installListenStateFilter() {
 void VoiceRecordBar::showDiscardBox(
 		Fn<void()> &&callback,
 		anim::type animated) {
-	if (!isActive() || _showAnimation.animating()) {
+	if (!VoiceBar::tdesktop_voice_bar_confirm_discard(
+			isActive(),
+			_showAnimation.animating())) {
 		return;
 	}
 	auto sure = [=, callback = std::move(callback)](Fn<void()> &&close) {
