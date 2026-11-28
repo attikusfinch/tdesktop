@@ -7,7 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "iv/editor/iv_editor_page_list.h"
 
-#include <algorithm>
+#include "iv/editor/iv_editor_page_list_ffi.h"
 
 namespace Iv::Editor {
 namespace {
@@ -18,131 +18,170 @@ using ListItem = RichPage::ListItem;
 using ListKind = RichPage::ListKind;
 using TaskState = RichPage::TaskState;
 using PreparedOrderedListType = Markdown::PreparedOrderedListType;
-using OrderedListData = RichPage::OrderedListData;
 
-[[nodiscard]] int OrderedListSequenceStart(const Block &block) {
-	return block.orderedList.start.value_or(
-		block.orderedList.reversed ? int(block.listItems.size()) : 1);
+using namespace ListAbi;
+
+static_assert(uint8_t(TaskState::None) == 0);
+static_assert(uint8_t(TaskState::Unchecked) == 1);
+static_assert(uint8_t(TaskState::Checked) == 2);
+static_assert(uint8_t(ListStyle::Ordered) == OrderedStyle);
+static_assert(uint8_t(ListStyle::Bullet) == BulletStyle);
+static_assert(uint8_t(ListStyle::Task) == TaskStyle);
+
+[[nodiscard]] MarkerText Marker(const std::optional<QString> &type) {
+	// Preserve the case of the short HTML markers. Long aliases use Qt's
+	// case folding before the Rust lookup.
+	auto text = MarkerText();
+	if (!type || type->size() > int(sizeof(text.bytes))) {
+		return text;
+	}
+	text.size = uint8_t(type->size());
+	for (auto i = 0; i < text.size; ++i) {
+		const auto ch = type->at(i);
+		text.bytes[i] = uint8_t(
+			(text.size == 1 ? ch : ch.toCaseFolded()).toLatin1());
+	}
+	return text;
 }
 
-[[nodiscard]] int OrderedListSequenceStep(const Block &block) {
-	return block.orderedList.reversed ? -1 : 1;
+[[nodiscard]] std::vector<Row> Rows(const std::vector<ListItem> &items) {
+	auto rows = std::vector<Row>();
+	rows.reserve(items.size());
+	for (const auto &item : items) {
+		rows.push_back({
+			.value = item.number.value.value_or(0),
+			.fields = uint8_t(
+				(item.number.num ? HasRaw : 0)
+				| (item.number.value ? HasValue : 0)
+				| (item.number.type ? HasType : 0)
+				| (item.taskState != TaskState::None ? HasTask : 0)),
+		});
+	}
+	return rows;
 }
 
-[[nodiscard]] bool ListIsTaskList(const Block &block) {
-	return ranges::any_of(block.listItems, [](const ListItem &item) {
-		return (item.taskState != TaskState::None);
-	});
+[[nodiscard]] List View(
+		const std::vector<Row> &rows,
+		bool isList = true,
+		bool ordered = false) {
+	return {
+		.rows = rows.data(),
+		.size = rows.size(),
+		.fields = uint8_t((isList ? IsList : 0) | (ordered ? IsOrdered : 0)),
+	};
 }
 
-[[nodiscard]] bool ClearOrderedListData(ListItem *item) {
-	if (!item) {
+[[nodiscard]] List View(
+		const std::vector<Row> &rows,
+		const Block &block) {
+	auto result = View(
+		rows,
+		block.kind == BlockKind::List,
+		block.listKind == ListKind::Ordered);
+	result.start = block.orderedList.start.value_or(0);
+	result.fields |= (block.orderedList.reversed ? IsReversed : 0)
+		| (block.orderedList.start ? HasStart : 0)
+		| (block.orderedList.type ? HasListType : 0);
+	return result;
+}
+
+bool Normalize(
+		Block *block,
+		uint8_t operation,
+		int from = 0,
+		int till = 0) {
+	if (!block) {
 		return false;
 	}
-	const auto changed = item->number.num.has_value()
-		|| item->number.value.has_value()
-		|| item->number.type.has_value();
-	item->number = {};
-	return changed;
+	auto rows = Rows(block->listItems);
+	const auto changed = tdesktop_iv_lists_normalize(
+		rows.data(),
+		rows.size(),
+		View(rows, *block).fields,
+		operation,
+		from,
+		till);
+	if (changed & ListChanged) {
+		block->orderedList = {};
+	}
+	if (changed & RowsChanged) {
+		for (auto i = size_t(0); i != rows.size(); ++i) {
+			auto &item = block->listItems[i];
+			const auto fields = rows[i].fields;
+			if (!(fields & HasRaw)) {
+				item.number.num.reset();
+			}
+			if (!(fields & HasValue)) {
+				item.number.value.reset();
+			}
+			if (!(fields & HasType)) {
+				item.number.type.reset();
+			}
+			if (!(fields & HasTask)) {
+				item.taskState = TaskState::None;
+			}
+		}
+	}
+	return changed != 0;
 }
 
 } // namespace
 
-[[nodiscard]] bool IsTaskList(const std::vector<ListItem> &items) {
-	return std::any_of(
-		items.begin(),
-		items.end(),
-		[](const ListItem &item) {
-			return item.taskState != TaskState::None;
-		});
+bool IsTaskList(const std::vector<ListItem> &items) {
+	const auto rows = Rows(items);
+	return tdesktop_iv_lists_is_task(View(rows), false);
 }
 
-[[nodiscard]] bool IsTaskList(const ClipboardListItemsData &data) {
-	return data.taskList || IsTaskList(data.items);
+bool IsTaskList(const ClipboardListItemsData &data) {
+	const auto rows = Rows(data.items);
+	return tdesktop_iv_lists_is_task(View(rows), data.taskList);
 }
 
-[[nodiscard]] PreparedOrderedListType ResolvePreparedOrderedListType(
+PreparedOrderedListType ResolvePreparedOrderedListType(
 		const std::optional<QString> &type) {
-	if (!type.has_value()) {
-		return PreparedOrderedListType::Decimal;
+	switch (tdesktop_iv_lists_marker(Marker(type))) {
+	case LowerAlpha: return PreparedOrderedListType::LowerAlpha;
+	case UpperAlpha: return PreparedOrderedListType::UpperAlpha;
+	case LowerRoman: return PreparedOrderedListType::LowerRoman;
+	case UpperRoman: return PreparedOrderedListType::UpperRoman;
+	default: return PreparedOrderedListType::Decimal;
 	}
-	const auto &value = *type;
-	if (value == u"a"_q
-		|| value.compare(u"lower-alpha"_q, Qt::CaseInsensitive) == 0
-		|| value.compare(u"lower-latin"_q, Qt::CaseInsensitive) == 0) {
-		return PreparedOrderedListType::LowerAlpha;
-	} else if (value == u"A"_q
-		|| value.compare(u"upper-alpha"_q, Qt::CaseInsensitive) == 0
-		|| value.compare(u"upper-latin"_q, Qt::CaseInsensitive) == 0) {
-		return PreparedOrderedListType::UpperAlpha;
-	} else if (value == u"i"_q
-		|| value.compare(u"lower-roman"_q, Qt::CaseInsensitive) == 0) {
-		return PreparedOrderedListType::LowerRoman;
-	} else if (value == u"I"_q
-		|| value.compare(u"upper-roman"_q, Qt::CaseInsensitive) == 0) {
-		return PreparedOrderedListType::UpperRoman;
-	}
-	return PreparedOrderedListType::Decimal;
 }
 
-[[nodiscard]] std::optional<QString> StoredOrderedListType(
+std::optional<QString> StoredOrderedListType(
 		PreparedOrderedListType type,
 		bool explicitDecimal) {
+	auto marker = uint8_t(Decimal);
 	switch (type) {
-	case PreparedOrderedListType::LowerAlpha:
-		return u"a"_q;
-	case PreparedOrderedListType::UpperAlpha:
-		return u"A"_q;
-	case PreparedOrderedListType::LowerRoman:
-		return u"i"_q;
-	case PreparedOrderedListType::UpperRoman:
-		return u"I"_q;
-	case PreparedOrderedListType::Decimal:
-		return explicitDecimal ? std::make_optional(u"1"_q) : std::nullopt;
+	case PreparedOrderedListType::LowerAlpha: marker = LowerAlpha; break;
+	case PreparedOrderedListType::UpperAlpha: marker = UpperAlpha; break;
+	case PreparedOrderedListType::LowerRoman: marker = LowerRoman; break;
+	case PreparedOrderedListType::UpperRoman: marker = UpperRoman; break;
+	case PreparedOrderedListType::Decimal: break;
 	}
-	return explicitDecimal ? std::make_optional(u"1"_q) : std::nullopt;
+	const auto stored = tdesktop_iv_lists_stored_marker(marker, explicitDecimal);
+	return stored ? std::make_optional(QString(QLatin1Char(char(stored))))
+		: std::nullopt;
 }
 
-[[nodiscard]] std::optional<int> EffectiveOrderedItemValue(
+std::optional<int> EffectiveOrderedItemValue(
 		const Block &block,
 		int itemIndex) {
-	if (block.kind != BlockKind::List
-		|| block.listKind != ListKind::Ordered
-		|| itemIndex < 0
-		|| itemIndex >= int(block.listItems.size())) {
-		return std::nullopt;
-	}
-	auto next = OrderedListSequenceStart(block);
-	const auto step = OrderedListSequenceStep(block);
-	for (auto i = 0; i <= itemIndex; ++i) {
-		const auto value = block.listItems[i].number.value.value_or(next);
-		if (i == itemIndex) {
-			return value;
-		}
-		next = value + step;
-	}
-	return std::nullopt;
+	const auto rows = Rows(block.listItems);
+	auto value = int32_t(0);
+	return tdesktop_iv_lists_value(View(rows, block), itemIndex, &value)
+		? std::make_optional(int(value))
+		: std::nullopt;
 }
 
-[[nodiscard]] bool OrderedItemsSupportRoman(
-		const Block &block,
-		int from,
-		int till) {
-	auto next = OrderedListSequenceStart(block);
-	const auto step = OrderedListSequenceStep(block);
-	for (auto i = 0; i != till; ++i) {
-		const auto value = block.listItems[i].number.value.value_or(next);
-		if (i >= from && OrderedRomanSupported(value)) {
-			return true;
-		}
-		next = value + step;
-	}
-	return false;
+bool OrderedItemsSupportRoman(const Block &block, int from, int till) {
+	const auto rows = Rows(block.listItems);
+	return tdesktop_iv_lists_supports_roman(View(rows, block), from, till);
 }
 
 void DropOrderedItemNumber(ListItem *item) {
 	if (item) {
-		item->number = RichPage::OrderedListItemData();
+		item->number = {};
 	}
 }
 
@@ -157,77 +196,48 @@ void AdoptListItemMarkers(const Block &list, ListItem *item) {
 		return;
 	}
 	DropOrderedItemNumber(item);
-	const auto task = (list.listKind != ListKind::Ordered)
-		&& IsTaskList(list.listItems);
-	if (!task) {
-		item->taskState = TaskState::None;
-	} else if (item->taskState == TaskState::None) {
-		item->taskState = TaskState::Unchecked;
-	}
+	const auto rows = Rows(list.listItems);
+	item->taskState = TaskState(tdesktop_iv_lists_adopt_task(
+		View(rows, list),
+		uint8_t(item->taskState)));
 }
 
-[[nodiscard]] bool ListsJoinable(const Block &first, const Block &second) {
-	return (first.kind == BlockKind::List)
-		&& (second.kind == BlockKind::List)
-		&& (first.listKind == second.listKind)
-		&& (ListIsTaskList(first) == ListIsTaskList(second));
+bool ListsJoinable(const Block &first, const Block &second) {
+	const auto left = Rows(first.listItems);
+	const auto right = Rows(second.listItems);
+	return tdesktop_iv_lists_join(
+		View(left, first),
+		View(right, second),
+		false,
+		false);
 }
 
-[[nodiscard]] bool ListsJoinSeamlessly(
+bool ListsJoinSeamlessly(
 		const Block &first,
 		const Block &second,
 		bool secondStartExplicit) {
-	if (!ListsJoinable(first, second)
-		|| first.listItems.empty()
-		|| second.listItems.empty()) {
-		return false;
-	} else if (first.listKind != ListKind::Ordered) {
-		return true;
-	} else if (first.orderedList.reversed || second.orderedList.reversed) {
-		return false;
-	} else if (ResolvePreparedOrderedListType(first.orderedList.type)
-		!= ResolvePreparedOrderedListType(second.orderedList.type)) {
-		return false;
+	const auto left = Rows(first.listItems);
+	const auto right = Rows(second.listItems);
+	auto firstView = View(left, first);
+	auto secondView = View(right, second);
+	if (first.listKind == ListKind::Ordered
+		&& second.listKind == ListKind::Ordered) {
+		firstView.marker = Marker(first.orderedList.type);
+		secondView.marker = Marker(second.orderedList.type);
 	}
-	const auto ownNumbering = secondStartExplicit
-		|| second.orderedList.start.has_value()
-		|| ranges::any_of(second.listItems, [](const ListItem &item) {
-			return item.number != RichPage::OrderedListItemData();
-		});
-	if (!ownNumbering) {
-		return true;
-	}
-	const auto last = EffectiveOrderedItemValue(
-		first,
-		int(first.listItems.size()) - 1);
-	const auto next = EffectiveOrderedItemValue(second, 0);
-	return last && next && (*last + 1 == *next);
+	return tdesktop_iv_lists_join(
+		firstView,
+		secondView,
+		true,
+		secondStartExplicit);
 }
 
-[[nodiscard]] TaskState SplitTaskState(TaskState state) {
-	return (state == TaskState::Checked) ? TaskState::Unchecked : state;
+TaskState SplitTaskState(TaskState state) {
+	return TaskState(tdesktop_iv_lists_split_task(uint8_t(state)));
 }
 
-[[nodiscard]] bool ClearOrderedListRawMarkers(
-		Block *block,
-		int from,
-		int till) {
-	if (!block
-		|| block->kind != BlockKind::List
-		|| block->listKind != ListKind::Ordered) {
-		return false;
-	}
-	auto changed = false;
-	from = std::clamp(from, 0, int(block->listItems.size()));
-	till = std::clamp(till, from, int(block->listItems.size()));
-	for (auto i = from; i != till; ++i) {
-		auto &item = block->listItems[i];
-		if (item.number.num.has_value()) {
-			item.number.num = std::nullopt;
-			changed = true;
-		}
-	}
-	return changed;
+bool ClearOrderedListRawMarkers(Block *block, int from, int till) {
+	return Normalize(block, ClearRaw, from, till);
 }
 
 bool ClearOrderedListRawMarkers(Block *block) {
@@ -236,66 +246,27 @@ bool ClearOrderedListRawMarkers(Block *block) {
 		: false;
 }
 
-[[nodiscard]] bool ClearOrderedListItemTypes(Block *block) {
-	if (!block
-		|| block->kind != BlockKind::List
-		|| block->listKind != ListKind::Ordered) {
-		return false;
-	}
-	auto changed = false;
-	for (auto &item : block->listItems) {
-		if (item.number.type.has_value()) {
-			item.number.type = std::nullopt;
-			changed = true;
-		}
-	}
-	return changed;
+bool ClearOrderedListItemTypes(Block *block) {
+	return Normalize(block, ClearTypes);
 }
 
-[[nodiscard]] bool ClearOrderedTaskStates(Block *block) {
-	if (!block || block->kind != BlockKind::List) {
-		return false;
-	}
-	auto changed = false;
-	for (auto &item : block->listItems) {
-		if (item.taskState != TaskState::None) {
-			item.taskState = TaskState::None;
-			changed = true;
-		}
-	}
-	return changed;
+bool ClearOrderedTaskStates(Block *block) {
+	return Normalize(block, ClearTasks);
 }
 
 bool ResetNonOrderedListMetadata(Block *block) {
-	if (!block || block->kind != BlockKind::List) {
-		return false;
-	}
-	auto changed = (block->orderedList != OrderedListData());
-	block->orderedList = {};
-	for (auto &item : block->listItems) {
-		changed = ClearOrderedListData(&item) || changed;
-	}
-	return changed;
+	return Normalize(block, ResetMetadata);
 }
 
 void NormalizeInsertedOrderedListMetadata(Block *block) {
 	if (!block) {
 		return;
 	}
-	for (auto &child : block->blocks) {
-		NormalizeInsertedOrderedListMetadata(&child);
-	}
+	NormalizeInsertedOrderedListMetadata(&block->blocks);
 	for (auto &item : block->listItems) {
-		for (auto &child : item.blocks) {
-			NormalizeInsertedOrderedListMetadata(&child);
-		}
+		NormalizeInsertedOrderedListMetadata(&item.blocks);
 	}
-	if (block->kind != BlockKind::List) {
-		return;
-	}
-	if (block->listKind != ListKind::Ordered) {
-		ResetNonOrderedListMetadata(block);
-	}
+	Normalize(block, NormalizeInserted);
 }
 
 void NormalizeInsertedOrderedListMetadata(std::vector<Block> *blocks) {
@@ -307,32 +278,28 @@ void NormalizeInsertedOrderedListMetadata(std::vector<Block> *blocks) {
 	}
 }
 
-[[nodiscard]] ListStyle CurrentListStyle(const Block &block) {
-	return (block.listKind == ListKind::Ordered)
-		? ListStyle::Ordered
-		: IsTaskList(block.listItems)
-		? ListStyle::Task
-		: ListStyle::Bullet;
+ListStyle CurrentListStyle(const Block &block) {
+	const auto rows = Rows(block.listItems);
+	return ListStyle(tdesktop_iv_lists_style(View(rows, block)));
 }
 
-[[nodiscard]] PreparedOrderedListType EffectiveOrderedListType(
+PreparedOrderedListType EffectiveOrderedListType(
 		const Block &block,
 		const ListItem &item) {
-	return item.number.type.has_value()
-		? ResolvePreparedOrderedListType(item.number.type)
-		: ResolvePreparedOrderedListType(block.orderedList.type);
+	return ResolvePreparedOrderedListType(
+		item.number.type ? item.number.type : block.orderedList.type);
 }
 
-[[nodiscard]] bool ListBlockMatchesClipboardData(
+bool ListBlockMatchesClipboardData(
 		const Block &block,
 		const ClipboardListItemsData &data) {
-	if (block.kind != BlockKind::List
-		|| block.listKind != data.listKind
-		|| IsTaskList(block.listItems) != IsTaskList(data)) {
-		return false;
-	}
-	return (block.listKind != ListKind::Ordered)
-		|| (block.orderedList == data.orderedList);
+	const auto left = Rows(block.listItems);
+	const auto right = Rows(data.items);
+	return tdesktop_iv_lists_clipboard_match(
+		View(left, block),
+		View(right, true, data.listKind == ListKind::Ordered),
+		data.taskList,
+		block.orderedList == data.orderedList);
 }
 
 } // namespace Iv::Editor
