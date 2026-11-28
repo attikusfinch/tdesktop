@@ -1,8 +1,11 @@
 mod buttons;
+mod contacts;
 mod keyboards;
 mod lists;
+mod other_data;
 mod poll_todos;
 mod reactions;
+mod sessions;
 mod tables;
 
 use std::ffi::c_void;

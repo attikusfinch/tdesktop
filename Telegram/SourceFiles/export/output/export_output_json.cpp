@@ -43,6 +43,13 @@ extern "C" void WriteExportJson(
 	*static_cast<QByteArray*>(context) = QByteArray(data, qsizetype(size));
 }
 
+extern "C" void AppendExportJson(
+		void *context,
+		const char *data,
+		std::size_t size) noexcept {
+	static_cast<QByteArray*>(context)->append(data, qsizetype(size));
+}
+
 QByteArray SerializeString(const QByteArray &value) {
 	auto result = QByteArray();
 	details::desktop_export_json_string(
@@ -52,17 +59,16 @@ QByteArray SerializeString(const QByteArray &value) {
 	return result;
 }
 
+QByteArray LocalIsoDate(TimeId date) {
+	return QDateTime::fromSecsSinceEpoch(date).toString(Qt::ISODate).toUtf8();
+}
+
 QByteArray SerializeDate(TimeId date) {
-	return SerializeString(
-		QDateTime::fromSecsSinceEpoch(date).toString(Qt::ISODate).toUtf8());
+	return SerializeString(LocalIsoDate(date));
 }
 
 QByteArray SerializeDateRaw(TimeId date) {
 	return SerializeString(QString::number(date).toUtf8());
-}
-
-QByteArray StringAllowEmpty(const Data::Utf8String &data) {
-	return data.isEmpty() ? data : SerializeString(data);
 }
 
 QByteArray StringAllowNull(const Data::Utf8String &data) {
@@ -2549,39 +2555,43 @@ Result JsonWriter::writeSavedContacts(const Data::ContactsList &data) {
 	block.append(prepareObjectItemStart("about"));
 	block.append(SerializeString(_environment.aboutContacts));
 	block.append(prepareObjectItemStart("list"));
-	block.append(pushNesting(Context::kArray));
-	for (const auto index : Data::SortedContactsIndices(data)) {
+	const auto indices = Data::SortedContactsIndices(data);
+	auto values = std::vector<std::array<QByteArray, 4>>();
+	auto contacts = std::vector<details::JsonSavedContact>();
+	values.reserve(indices.size());
+	contacts.reserve(indices.size());
+	for (const auto index : indices) {
 		const auto &contact = data.list[index];
-		block.append(prepareArrayItemStart());
-
-		if (contact.firstName.isEmpty()
-			&& contact.lastName.isEmpty()
-			&& contact.phoneNumber.isEmpty()) {
-			block.append(SerializeObject(_context, {
-				{ "date", SerializeDate(contact.date) },
-				{ "date_unixtime", SerializeDateRaw(contact.date) },
-			}));
-		} else {
-			block.append(SerializeObject(_context, {
-				{
-					"user_id",
-					(contact.userId
-						? Data::NumberToString(contact.userId.bare)
-						: QByteArray())
-				},
-				{ "first_name", SerializeString(contact.firstName) },
-				{ "last_name", SerializeString(contact.lastName) },
-				{
-					"phone_number",
-					SerializeString(
-						Data::FormatPhoneNumber(contact.phoneNumber))
-				},
-				{ "date", SerializeDate(contact.date) },
-				{ "date_unixtime", SerializeDateRaw(contact.date) },
-			}));
-		}
+		const auto hasDetails = !contact.firstName.isEmpty()
+			|| !contact.lastName.isEmpty()
+			|| !contact.phoneNumber.isEmpty();
+		values.push_back({
+			(hasDetails && contact.userId
+				? Data::NumberToString(contact.userId.bare)
+				: QByteArray()),
+			(hasDetails
+				? Data::FormatPhoneNumber(contact.phoneNumber)
+				: QByteArray()),
+			LocalIsoDate(contact.date),
+			QString::number(contact.date).toUtf8(),
+		});
+		const auto &bytes = values.back();
+		contacts.push_back({
+			BorrowJsonBytes(bytes[0]),
+			BorrowJsonBytes(contact.firstName),
+			BorrowJsonBytes(contact.lastName),
+			BorrowJsonBytes(bytes[1]),
+			BorrowJsonBytes(bytes[2]),
+			BorrowJsonBytes(bytes[3]),
+			std::uint8_t(hasDetails),
+		});
 	}
-	block.append(popNesting());
+	details::desktop_export_json_saved_contacts(
+		contacts.data(),
+		contacts.size(),
+		_context.nesting.size(),
+		AppendExportJson,
+		&block);
 	return _output->writeBlock(block + popNesting());
 }
 
@@ -2593,10 +2603,16 @@ Result JsonWriter::writeFrequentContacts(const Data::ContactsList &data) {
 	block.append(prepareObjectItemStart("about"));
 	block.append(SerializeString(_environment.aboutFrequent));
 	block.append(prepareObjectItemStart("list"));
-	block.append(pushNesting(Context::kArray));
+	const auto count = data.correspondents.size()
+		+ data.inlineBots.size()
+		+ data.phoneCalls.size();
+	auto values = std::vector<std::array<QByteArray, 3>>();
+	auto contacts = std::vector<details::JsonFrequentContact>();
+	values.reserve(count);
+	contacts.reserve(count);
 	const auto writeList = [&](
 			const std::vector<Data::TopPeer> &peers,
-			Data::Utf8String category) {
+			details::JsonBytes category) {
 		for (const auto &top : peers) {
 			const auto type = [&] {
 				if (const auto chat = top.peer.chat()) {
@@ -2612,20 +2628,30 @@ Result JsonWriter::writeFrequentContacts(const Data::ContactsList &data) {
 				}
 				return "user";
 			}();
-			block.append(prepareArrayItemStart());
-			block.append(SerializeObject(_context, {
-				{ "id", Data::NumberToString(Data::PeerToBareId(top.peer.id())) },
-				{ "category", SerializeString(category) },
-				{ "type", SerializeString(type) },
-				{ "name", StringAllowNull(top.peer.name()) },
-				{ "rating", FloatAllowNull(top.rating) },
-			}));
+			values.push_back({
+				Data::NumberToString(Data::PeerToBareId(top.peer.id())),
+				top.peer.name(),
+				FloatAllowNull(top.rating),
+			});
+			const auto &bytes = values.back();
+			contacts.push_back({
+				BorrowJsonBytes(bytes[0]),
+				category,
+				{ type, std::char_traits<char>::length(type) },
+				BorrowJsonBytes(bytes[1]),
+				BorrowJsonBytes(bytes[2]),
+			});
 		}
 	};
-	writeList(data.correspondents, "people");
-	writeList(data.inlineBots, "inline_bots");
-	writeList(data.phoneCalls, "calls");
-	block.append(popNesting());
+	writeList(data.correspondents, { "people", sizeof("people") - 1 });
+	writeList(data.inlineBots, { "inline_bots", sizeof("inline_bots") - 1 });
+	writeList(data.phoneCalls, { "calls", sizeof("calls") - 1 });
+	details::desktop_export_json_frequent_contacts(
+		contacts.data(),
+		contacts.size(),
+		_context.nesting.size(),
+		AppendExportJson,
+		&block);
 	return _output->writeBlock(block + popNesting());
 }
 
@@ -2659,55 +2685,89 @@ Result JsonWriter::writeOtherData(const Data::File &data) {
 		return Result(Result::Type::FatalError, f.fileName());
 	}
 	auto block = prepareObjectItemStart("other_data");
-	Fn<void(const QJsonObject &data)> pushObject;
-	Fn<void(const QJsonArray &data)> pushArray;
-	Fn<void(const QJsonValue &data)> pushValue;
-	pushObject = [&](const QJsonObject &data) {
-		block.append(pushNesting(Context::kObject));
-		for (auto i = data.begin(); i != data.end(); ++i) {
-			if ((*i).type() != QJsonValue::Undefined) {
-				block.append(prepareObjectItemStart(i.key().toUtf8()));
-				pushValue(*i);
-			}
+	constexpr auto kBatchCount = 128;
+	constexpr auto kBatchBytes = 64 * 1024;
+	auto tokens = std::array<details::JsonOtherDataToken, kBatchCount>();
+	auto storage = std::array<std::array<QByteArray, 2>, kBatchCount>();
+	auto state = details::JsonOtherDataState{ _context.nesting.size(), 0, 0 };
+	auto count = std::size_t(0);
+	auto bytes = std::size_t(0);
+	const auto flush = [&] {
+		details::desktop_export_json_other_data_batch(
+			tokens.data(),
+			count,
+			&state,
+			AppendExportJson,
+			&block);
+		for (auto i = std::size_t(0); i != count; ++i) {
+			storage[i] = {};
 		}
-		block.append(popNesting());
+		count = bytes = 0;
 	};
-	pushArray = [&](const QJsonArray &data) {
-		block.append(pushNesting(Context::kArray));
-		for (auto i = data.begin(); i != data.end(); ++i) {
-			if ((*i).type() != QJsonValue::Undefined) {
-				block.append(prepareArrayItemStart());
-				pushValue(*i);
-			}
+	const auto emitToken = [&](
+			std::uint8_t kind,
+			QByteArray *key = nullptr,
+			QByteArray value = {}) {
+		const auto size = std::size_t(value.size())
+			+ (key ? std::size_t(key->size()) : 0);
+		if (count && (count == kBatchCount
+				|| size > kBatchBytes
+				|| bytes > kBatchBytes - size)) {
+			flush();
 		}
-		block.append(popNesting());
+		auto &[keyBytes, valueBytes] = storage[count];
+		keyBytes = key ? std::move(*key) : QByteArray();
+		valueBytes = std::move(value);
+		tokens[count++] = {
+			.key = !key
+				? details::JsonBytes{}
+				: keyBytes.isEmpty()
+				? details::JsonBytes{ "", 0 }
+				: BorrowJsonBytes(keyBytes),
+			.value = BorrowJsonBytes(valueBytes),
+			.kind = kind,
+		};
+		bytes += size;
 	};
-	pushValue = [&](const QJsonValue &data) {
-		switch (data.type()) {
+	const auto visit = [&](
+			const auto &self,
+			const QJsonValue &value,
+			QByteArray *key) -> void {
+		switch (value.type()) {
+		case QJsonValue::Undefined:
+			return;
 		case QJsonValue::Null:
-			block.append("null");
-			return;
+			return emitToken('r', key, "null");
 		case QJsonValue::Bool:
-			block.append(data.toBool() ? "true" : "false");
-			return;
+			return emitToken('r', key, value.toBool() ? "true" : "false");
 		case QJsonValue::Double:
-			block.append(Data::NumberToString(data.toDouble()));
-			return;
+			return emitToken('r', key, Data::NumberToString(value.toDouble()));
 		case QJsonValue::String:
-			block.append(SerializeString(data.toString().toUtf8()));
-			return;
-		case QJsonValue::Array:
-			return pushArray(data.toArray());
-		case QJsonValue::Object:
-			return pushObject(data.toObject());
+			return emitToken('"', key, value.toString().toUtf8());
+		case QJsonValue::Array: {
+			emitToken('[', key);
+			const auto array = value.toArray();
+			for (const auto item : array) {
+				self(self, item, nullptr);
+			}
+			return emitToken(']');
 		}
-		Unexpected("Type of json valuein JsonWriter::writeOtherData.");
+		case QJsonValue::Object: {
+			emitToken('{', key);
+			const auto object = value.toObject();
+			for (auto i = object.begin(); i != object.end(); ++i) {
+				auto itemKey = i.key().toUtf8();
+				self(self, *i, &itemKey);
+			}
+			return emitToken('}');
+		}
+		}
+		Unexpected("Type of JSON value in JsonWriter::writeOtherData.");
 	};
-	if (document.isObject()) {
-		pushObject(document.object());
-	} else {
-		pushArray(document.array());
-	}
+	visit(visit, document.isObject()
+		? QJsonValue(document.object())
+		: QJsonValue(document.array()), nullptr);
+	flush();
 	return _output->writeBlock(block);
 }
 
@@ -2719,31 +2779,36 @@ Result JsonWriter::writeSessions(const Data::SessionsList &data) {
 	block.append(prepareObjectItemStart("about"));
 	block.append(SerializeString(_environment.aboutSessions));
 	block.append(prepareObjectItemStart("list"));
-	block.append(pushNesting(Context::kArray));
+	auto dates = std::vector<std::array<QByteArray, 2>>();
+	auto items = std::vector<details::JsonSession>();
+	dates.reserve(data.list.size());
+	items.reserve(data.list.size());
 	for (const auto &session : data.list) {
-		block.append(prepareArrayItemStart());
-		block.append(SerializeObject(_context, {
-			{ "last_active", SerializeDate(session.lastActive) },
-			{ "last_active_unixtime", SerializeDateRaw(session.lastActive) },
-			{ "last_ip", SerializeString(session.ip) },
-			{ "last_country", SerializeString(session.country) },
-			{ "last_region", SerializeString(session.region) },
-			{
-				"application_name",
-				StringAllowNull(session.applicationName)
-			},
-			{
-				"application_version",
-				StringAllowEmpty(session.applicationVersion)
-			},
-			{ "device_model", SerializeString(session.deviceModel) },
-			{ "platform", SerializeString(session.platform) },
-			{ "system_version", SerializeString(session.systemVersion) },
-			{ "created", SerializeDate(session.created) },
-			{ "created_unixtime", SerializeDateRaw(session.created) },
-		}));
+		const auto &values = dates.emplace_back(std::array{
+			LocalIsoDate(session.lastActive),
+			LocalIsoDate(session.created),
+		});
+		items.push_back({
+			.lastActiveDate = BorrowJsonBytes(values[0]),
+			.ip = BorrowJsonBytes(session.ip),
+			.country = BorrowJsonBytes(session.country),
+			.region = BorrowJsonBytes(session.region),
+			.applicationName = BorrowJsonBytes(session.applicationName),
+			.applicationVersion = BorrowJsonBytes(session.applicationVersion),
+			.deviceModel = BorrowJsonBytes(session.deviceModel),
+			.platform = BorrowJsonBytes(session.platform),
+			.systemVersion = BorrowJsonBytes(session.systemVersion),
+			.createdDate = BorrowJsonBytes(values[1]),
+			.lastActive = session.lastActive,
+			.created = session.created,
+		});
 	}
-	block.append(popNesting());
+	details::desktop_export_json_sessions(
+		items.data(),
+		items.size(),
+		_context.nesting.size(),
+		AppendExportJson,
+		&block);
 	return _output->writeBlock(block + popNesting());
 }
 
@@ -2755,23 +2820,34 @@ Result JsonWriter::writeWebSessions(const Data::SessionsList &data) {
 	block.append(prepareObjectItemStart("about"));
 	block.append(SerializeString(_environment.aboutWebSessions));
 	block.append(prepareObjectItemStart("list"));
-	block.append(pushNesting(Context::kArray));
+	auto dates = std::vector<std::array<QByteArray, 2>>();
+	auto items = std::vector<details::JsonWebSession>();
+	dates.reserve(data.webList.size());
+	items.reserve(data.webList.size());
 	for (const auto &session : data.webList) {
-		block.append(prepareArrayItemStart());
-		block.append(SerializeObject(_context, {
-			{ "last_active", SerializeDate(session.lastActive) },
-			{ "last_active_unixtime", SerializeDateRaw(session.lastActive) },
-			{ "last_ip", SerializeString(session.ip) },
-			{ "last_region", SerializeString(session.region) },
-			{ "bot_username", StringAllowNull(session.botUsername) },
-			{ "domain_name", StringAllowNull(session.domain) },
-			{ "browser", SerializeString(session.browser) },
-			{ "platform", SerializeString(session.platform) },
-			{ "created", SerializeDate(session.created) },
-			{ "created_unixtime", SerializeDateRaw(session.created) },
-		}));
+		const auto &values = dates.emplace_back(std::array{
+			LocalIsoDate(session.lastActive),
+			LocalIsoDate(session.created),
+		});
+		items.push_back({
+			.lastActiveDate = BorrowJsonBytes(values[0]),
+			.ip = BorrowJsonBytes(session.ip),
+			.region = BorrowJsonBytes(session.region),
+			.botUsername = BorrowJsonBytes(session.botUsername),
+			.domain = BorrowJsonBytes(session.domain),
+			.browser = BorrowJsonBytes(session.browser),
+			.platform = BorrowJsonBytes(session.platform),
+			.createdDate = BorrowJsonBytes(values[1]),
+			.lastActive = session.lastActive,
+			.created = session.created,
+		});
 	}
-	block.append(popNesting());
+	details::desktop_export_json_web_sessions(
+		items.data(),
+		items.size(),
+		_context.nesting.size(),
+		AppendExportJson,
+		&block);
 	return _output->writeBlock(block + popNesting());
 }
 
