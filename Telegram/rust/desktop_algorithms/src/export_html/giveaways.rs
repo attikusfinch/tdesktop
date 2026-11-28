@@ -1,13 +1,5 @@
-use super::{append_escaped, borrowed, Bytes, Write};
+use super::{append_close_tag, append_escaped, borrowed, open_div, text_div, Bytes, Write};
 use std::ffi::c_void;
-
-#[repr(C)]
-pub struct GiveawayTags {
-    title: Bytes,
-    title_close: Bytes,
-    body: Bytes,
-    body_close: Bytes,
-}
 
 #[repr(C)]
 pub struct GiveawayStartInput {
@@ -34,35 +26,38 @@ pub struct GiveawayResultsInput {
     winner_count: usize,
 }
 
-struct Sections<'a> {
-    title: &'a [u8],
-    title_close: &'a [u8],
-    body: &'a [u8],
-    body_close: &'a [u8],
+struct Sections {
+    depth: usize,
     output: Vec<u8>,
 }
 
-impl<'a> Sections<'a> {
-    unsafe fn new(tags: &'a GiveawayTags) -> Self {
-        Self {
-            title: unsafe { tags.title.read() },
-            title_close: unsafe { tags.title_close.read() },
-            body: unsafe { tags.body.read() },
-            body_close: unsafe { tags.body_close.read() },
-            output: Vec::new(),
-        }
+impl Sections {
+    fn new(depth: usize) -> Self {
+        let mut output = Vec::new();
+        open_div(&mut output, b"media_wrap clearfix", depth);
+        open_div(&mut output, b"media_giveaway", depth + 1);
+        Self { depth, output }
     }
 
     fn title(&mut self, text: &str) {
-        self.output.extend_from_slice(self.title);
-        self.output.extend_from_slice(text.as_bytes());
-        self.output.extend_from_slice(self.title_close);
+        text_div(
+            &mut self.output,
+            b"section_title bold",
+            text.as_bytes(),
+            self.depth + 2,
+        );
     }
 
     fn body(&mut self, content: impl FnOnce(&mut Vec<u8>)) {
-        self.output.extend_from_slice(self.body);
+        open_div(&mut self.output, b"section_body", self.depth + 2);
         content(&mut self.output);
-        self.output.extend_from_slice(self.body_close);
+        append_close_tag(&mut self.output, b"</div>\n", self.depth + 2);
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        append_close_tag(&mut self.output, b"</div>\n", self.depth + 1);
+        append_close_tag(&mut self.output, b"</div>\n", self.depth);
+        self.output
     }
 }
 
@@ -96,12 +91,12 @@ fn participants(input: &GiveawayStartInput) -> String {
 
 #[no_mangle]
 pub unsafe extern "C" fn tg_export_html_giveaway_start(
-    tags: &GiveawayTags,
+    depth: usize,
     input: &GiveawayStartInput,
     context: *mut c_void,
     write: Write,
 ) {
-    let mut sections = unsafe { Sections::new(tags) };
+    let mut sections = Sections::new(depth);
     let quantity = input.quantity.to_string();
     sections.title(if input.quantity > 1 {
         "Giveaway Prizes"
@@ -164,17 +159,18 @@ pub unsafe extern "C" fn tg_export_html_giveaway_start(
     }
     sections.title("Winners Selection Date");
     sections.body(|output| output.extend_from_slice(unsafe { input.date.read() }));
-    unsafe { write(context, sections.output.as_ptr(), sections.output.len()) };
+    let output = sections.finish();
+    unsafe { write(context, output.as_ptr(), output.len()) };
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn tg_export_html_giveaway_results(
-    tags: &GiveawayTags,
+    depth: usize,
     input: &GiveawayResultsInput,
     context: *mut c_void,
     write: Write,
 ) {
-    let mut sections = unsafe { Sections::new(tags) };
+    let mut sections = Sections::new(depth);
     let multiple = input.winners_count > 1;
     sections.title(if multiple {
         "Winners Selected!"
@@ -234,5 +230,6 @@ pub unsafe extern "C" fn tg_export_html_giveaway_results(
             output.extend_from_slice(b"The winner received their gift link in a private message.");
         }
     });
-    unsafe { write(context, sections.output.as_ptr(), sections.output.len()) };
+    let output = sections.finish();
+    unsafe { write(context, output.as_ptr(), output.len()) };
 }
