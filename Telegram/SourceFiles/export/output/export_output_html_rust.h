@@ -79,15 +79,6 @@ struct TableCell {
 	bool header;
 };
 
-struct TableCellPlan {
-	Bytes tag;
-	Bytes className;
-	std::int32_t colspan;
-	std::int32_t rowspan;
-	std::int32_t sourceColspan;
-	std::int32_t sourceRowspan;
-};
-
 struct GallerySize {
 	std::int32_t width;
 	std::int32_t height;
@@ -894,10 +885,12 @@ using Write = void (*)(void *, const char *, std::size_t);
 // the output synchronously and owns any storage needed after it returns.
 extern "C" {
 
-void tg_export_html_button_attributes(
+void tg_export_html_open_rich_button(
 	const ButtonInput &input,
+	Bytes tag,
+	Bytes href,
 	void *context,
-	void (*write)(void *, const Attribute *, std::size_t));
+	Write write);
 
 void tg_export_html_plan_list(
 	bool ordered,
@@ -907,13 +900,21 @@ void tg_export_html_plan_list(
 	ListPlan *listPlan,
 	ListItemPlan *itemPlans);
 
-const char *tg_export_html_plan_table(
+void tg_export_html_open_table(
 	bool bordered,
 	bool striped,
 	bool compact,
+	std::size_t depth,
+	void *context,
+	Write write);
+
+void tg_export_html_open_table_cells(
 	const TableCell *cells,
 	std::size_t count,
-	TableCellPlan *output);
+	std::size_t depth,
+	std::size_t *sizes,
+	void *context,
+	Write write);
 
 bool tg_export_html_plan_collage(
 	GalleryRect *layout,

@@ -390,6 +390,21 @@ QByteArray HtmlContext::pushTag(
 	return result;
 }
 
+QByteArray HtmlContext::pushRichButton(
+		const QByteArray &tag,
+		const HtmlRust::ButtonInput &input,
+		HtmlRust::Bytes href) {
+	auto result = QByteArray();
+	HtmlRust::tg_export_html_open_rich_button(
+		input,
+		tag,
+		href,
+		&result,
+		WriteHtmlBytes);
+	_tags.push_back({ tag, false });
+	return result;
+}
+
 QByteArray HtmlContext::pushRichFigure(const HtmlRust::RichFigure &figure) {
 	auto result = QByteArray();
 	HtmlRust::tg_export_html_open_rich_figure(
@@ -410,6 +425,23 @@ QByteArray HtmlContext::pushProseBlock(const HtmlRust::ProseBlock &block) {
 		WriteHtmlBytes);
 	_tags.push_back({ QByteArray(tag.data, qsizetype(tag.size)) });
 	return result;
+}
+
+QByteArray HtmlContext::pushRichTable(bool bordered, bool striped, bool compact) {
+	auto result = QByteArray();
+	HtmlRust::tg_export_html_open_table(
+		bordered,
+		striped,
+		compact,
+		_tags.size(),
+		&result,
+		WriteHtmlBytes);
+	_tags.push_back({ "table" });
+	return result;
+}
+
+void HtmlContext::pushRichTableCell(bool header) {
+	_tags.push_back({ QByteArray(header ? "th" : "td") });
 }
 
 QByteArray HtmlContext::popTag() {
@@ -597,12 +629,8 @@ private:
 	[[nodiscard]] QByteArray renderQuote(const Data::RichBlock &block);
 	[[nodiscard]] QByteArray renderDetails(const Data::RichBlock &block);
 	[[nodiscard]] QByteArray renderTable(const Data::RichBlock &block);
-	[[nodiscard]] QByteArray renderTableRow(
-		const Data::RichTableRow &row,
-		const HtmlRust::TableCellPlan *&plans);
-	[[nodiscard]] QByteArray renderTableCell(
-		const Data::RichTableCell &cell,
-		const HtmlRust::TableCellPlan &plan);
+	[[nodiscard]] QByteArray renderTableRow(const Data::RichTableRow &row);
+	[[nodiscard]] QByteArray renderTableCell(const Data::RichTableCell &cell);
 	[[nodiscard]] QByteArray renderFallback(
 		const QByteArray &kind,
 		const QByteArray &label);
@@ -668,12 +696,14 @@ QByteArray RichButtonMetadata(const QByteArray &value) {
 	return QUrl::toPercentEncoding(QString::fromUtf8(value));
 }
 
-std::map<QByteArray, QByteArray> RichButtonAttributes(
+QByteArray OpenRichButton(
+		HtmlContext &context,
 		const Data::InlineButtonAction &action,
 		const std::optional<Data::RichButtonStyle> &style,
-		bool inlineButton) {
+		bool inlineButton,
+		const QByteArray &tag,
+		HtmlRust::Bytes href) {
 	using Type = Data::InlineButtonAction::Type;
-	using Attributes = std::map<QByteArray, QByteArray>;
 
 	const auto type = Data::InlineButtonAction::TypeToString(action);
 	const auto styleName = style
@@ -719,8 +749,7 @@ std::map<QByteArray, QByteArray> RichButtonAttributes(
 	const auto peerSpans = std::vector<HtmlRust::Bytes>(
 		peers.begin(),
 		peers.end());
-	auto result = Attributes();
-	HtmlRust::tg_export_html_button_attributes({
+	return context.pushRichButton(tag, {
 		.type = type,
 		.style = styleName,
 		.value = value,
@@ -737,23 +766,7 @@ std::map<QByteArray, QByteArray> RichButtonAttributes(
 		.hasPeers = action.peerTypes.has_value(),
 		.requiresPassword = action.requiresPassword,
 		.samePeer = action.samePeer,
-	}, &result, [](
-			void *context,
-			const HtmlRust::Attribute *attributes,
-			std::size_t count) {
-		const auto output = static_cast<Attributes*>(context);
-		for (auto i = std::size_t(0); i != count; ++i) {
-			const auto &attribute = attributes[i];
-			output->emplace(
-				QByteArray(
-					attribute.name.data,
-					qsizetype(attribute.name.size)),
-				QByteArray(
-					attribute.value.data,
-					qsizetype(attribute.value.size)));
-		}
-	});
-	return result;
+	}, href);
 }
 
 QByteArray RichPercentValue(int value, int total) {
@@ -2246,27 +2259,21 @@ QByteArray RichHtmlRenderer::renderButton(
 	Expects(button.button != nullptr);
 	const auto &action = button.button->action;
 
-	auto attributes = RichButtonAttributes(
-		action,
-		button.button->style,
-		inlineButton);
-	auto tag = QByteArray("span");
-	const auto nested = _linkActive;
 	const auto url = (action.type == Type::Url)
 		? SafeMessageHref(action.url)
 		: std::optional<QByteArray>();
-	if (!nested && url) {
-		tag = "a";
-		attributes.emplace("href", *url);
-	} else if (!nested && action.type == Type::CopyText) {
-		tag = "button";
-		attributes.emplace("type", "button");
-		attributes.emplace(
-			"onclick",
-			"return ShowTextCopied(decodeURIComponent(this.dataset.copyText))");
-	}
-
-	auto result = _context.pushTag(tag, std::move(attributes));
+	const auto tag = QByteArray((!_linkActive && url)
+		? "a"
+		: (!_linkActive && action.type == Type::CopyText)
+		? "button"
+		: "span");
+	auto result = OpenRichButton(
+		_context,
+		action,
+		button.button->style,
+		inlineButton,
+		tag,
+		url ? HtmlRust::Bytes(*url) : HtmlRust::Bytes());
 	const auto previous = _linkActive;
 	_linkActive = true;
 	const auto guard = gsl::finally([&] { _linkActive = previous; });
@@ -2766,33 +2773,10 @@ QByteArray RichHtmlRenderer::renderDetails(const Data::RichBlock &block) {
 }
 
 QByteArray RichHtmlRenderer::renderTable(const Data::RichBlock &block) {
-	const auto &rows = block.tableRows;
-	auto cells = std::vector<HtmlRust::TableCell>();
-	for (const auto &row : rows) {
-		for (const auto &cell : row.cells) {
-			cells.push_back({
-				.colspan = cell.colspan.value_or(0),
-				.rowspan = cell.rowspan.value_or(0),
-				.alignment = uint8(cell.alignment),
-				.verticalAlignment = uint8(cell.verticalAlignment),
-				.header = cell.header,
-			});
-		}
-	}
-	auto plans = std::vector<HtmlRust::TableCellPlan>(cells.size());
-	const auto tableClass = HtmlRust::tg_export_html_plan_table(
-		block.bordered,
-		block.striped,
-		block.compact,
-		cells.data(),
-		cells.size(),
-		plans.data());
 	auto wrapperAttributes = RichBlockAttributes("rich_table_wrap", "table");
 	wrapperAttributes.emplace("tabindex", "0");
 	auto result = _context.pushTag("div", std::move(wrapperAttributes));
-	result += _context.pushTag("table", {
-		{ "class", tableClass },
-	});
+	result += _context.pushRichTable(block.bordered, block.striped, block.compact);
 	const auto caption = renderText(block.text);
 	if (!caption.isEmpty()) {
 		result += _context.pushTag("caption", {});
@@ -2800,9 +2784,8 @@ QByteArray RichHtmlRenderer::renderTable(const Data::RichBlock &block) {
 		result += _context.popTag();
 	}
 	result += _context.pushTag("tbody", {});
-	const auto *nextPlan = plans.data();
-	for (const auto &row : rows) {
-		result += renderTableRow(row, nextPlan);
+	for (const auto &row : block.tableRows) {
+		result += renderTableRow(row);
 	}
 	result += _context.popTag();
 	result += _context.popTag();
@@ -2810,38 +2793,47 @@ QByteArray RichHtmlRenderer::renderTable(const Data::RichBlock &block) {
 	return result;
 }
 
-QByteArray RichHtmlRenderer::renderTableRow(
-		const Data::RichTableRow &row,
-		const HtmlRust::TableCellPlan *&plans) {
+QByteArray RichHtmlRenderer::renderTableRow(const Data::RichTableRow &row) {
+	constexpr auto kBatchSize = std::size_t(64);
+	auto cells = std::array<HtmlRust::TableCell, kBatchSize>();
+	auto sizes = std::array<std::size_t, kBatchSize>();
 	auto result = _context.pushTag("tr", {});
-	for (const auto &cell : row.cells) {
-		result += renderTableCell(cell, *plans++);
+	const auto depth = std::size_t(_context.indent().size());
+	for (auto offset = std::size_t(0); offset < row.cells.size();) {
+		const auto count = std::min(kBatchSize, row.cells.size() - offset);
+		for (auto i = std::size_t(0); i != count; ++i) {
+			const auto &cell = row.cells[offset + i];
+			cells[i] = {
+				.colspan = cell.colspan.value_or(0),
+				.rowspan = cell.rowspan.value_or(0),
+				.alignment = uint8(cell.alignment),
+				.verticalAlignment = uint8(cell.verticalAlignment),
+				.header = cell.header,
+			};
+		}
+		auto openings = QByteArray();
+		HtmlRust::tg_export_html_open_table_cells(
+			cells.data(),
+			count,
+			depth,
+			sizes.data(),
+			&openings,
+			WriteHtmlBytes);
+		auto next = openings.constData();
+		for (auto i = std::size_t(0); i != count; ++i) {
+			result.append(next, qsizetype(sizes[i]));
+			next += sizes[i];
+			result += renderTableCell(row.cells[offset + i]);
+		}
+		offset += count;
 	}
 	result += _context.popTag();
 	return result;
 }
 
-QByteArray RichHtmlRenderer::renderTableCell(
-		const Data::RichTableCell &cell,
-		const HtmlRust::TableCellPlan &plan) {
-	auto attributes = std::map<QByteArray, QByteArray>{
-		{ "class", QByteArray(plan.className.data, plan.className.size) },
-	};
-	const auto addSpan = [&](const char *name, int value) {
-		if (value) {
-			attributes.emplace(name, Data::NumberToString(value));
-		}
-	};
-	addSpan("colspan", plan.colspan);
-	addSpan("rowspan", plan.rowspan);
-	addSpan("data-source-colspan", plan.sourceColspan);
-	addSpan("data-source-rowspan", plan.sourceRowspan);
-	auto result = _context.pushTag(
-		QByteArray(plan.tag.data, plan.tag.size),
-		std::move(attributes));
-	if (cell.text) {
-		result += renderText(*cell.text);
-	}
+QByteArray RichHtmlRenderer::renderTableCell(const Data::RichTableCell &cell) {
+	_context.pushRichTableCell(cell.header);
+	auto result = cell.text ? renderText(*cell.text) : QByteArray();
 	result += _context.popTag();
 	return result;
 }

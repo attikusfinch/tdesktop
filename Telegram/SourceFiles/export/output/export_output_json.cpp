@@ -2463,8 +2463,10 @@ QByteArray JsonWriter::prepareSectionStart(
 	return block;
 }
 
-QByteArray JsonWriter::prepareArrayItemStart() {
-	const auto guard = gsl::finally([&] { _currentNestingHadItem = true; });
+QByteArray JsonWriter::prepareArrayItemStart(QByteArray &separator) {
+	if (!separator.isEmpty()) {
+		return separator;
+	}
 	auto result = QByteArray();
 	details::desktop_export_json_item_start(
 		nullptr,
@@ -2472,6 +2474,11 @@ QByteArray JsonWriter::prepareArrayItemStart() {
 		_currentNestingHadItem,
 		WriteExportJson,
 		&result);
+	if (_currentNestingHadItem) {
+		separator = result;
+	} else {
+		_currentNestingHadItem = true;
+	}
 	return result;
 }
 
@@ -2644,8 +2651,9 @@ Result JsonWriter::writeProfileMusicSlice(const Data::ProfileMusicSlice &data) {
 	}
 
 	auto block = QByteArray();
+	auto separator = QByteArray();
 	for (const auto &message : data.list) {
-		block.append(prepareArrayItemStart());
+		block.append(prepareArrayItemStart(separator));
 		block.append(SerializeMessage(_context, message, {}, QString()));
 	}
 	return _output->writeBlock(block);
@@ -3024,11 +3032,13 @@ Result JsonWriter::writeDialogSlice(const Data::MessagesSlice &data) {
 	Expects(_output != nullptr);
 
 	auto block = QByteArray();
+	auto separator = QByteArray();
 	for (const auto &message : data.list) {
 		if (Data::SkipMessageByDate(message, _settings)) {
 			continue;
 		}
-		block.append(prepareArrayItemStart() + SerializeMessage(
+		block.append(prepareArrayItemStart(separator));
+		block.append(SerializeMessage(
 			_context,
 			message,
 			data.peers,
