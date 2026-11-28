@@ -10,6 +10,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "base/flat_map.h"
 
 #include <array>
+#include <cstdint>
 
 namespace Data {
 namespace AutoDownload {
@@ -53,41 +54,6 @@ enum class Override : char {
 	ForceDeny  = 2,
 };
 
-class Single {
-public:
-	void setBytesLimit(int64 bytesLimit);
-
-	bool hasValue() const;
-	bool shouldDownload(int64 fileSize) const;
-	int64 bytesLimit() const;
-
-	qint32 serialize() const;
-	bool setFromSerialized(qint32 serialized);
-
-private:
-	int _limit = -1; // FileSize: Right now any file size fits 32 bit.
-
-};
-
-class Set {
-public:
-	void setBytesLimit(Type type, int64 bytesLimit);
-
-	bool hasValue(Type type) const;
-	bool shouldDownload(Type type, int64 fileSize) const;
-	int64 bytesLimit(Type type) const;
-
-	qint32 serialize(Type type) const;
-	bool setFromSerialized(Type type, qint32 serialized);
-
-private:
-	const Single &single(Type type) const;
-	Single &single(Type type);
-
-	std::array<Single, kTypesCount> _data;
-
-};
-
 class Full {
 public:
 	void setBytesLimit(Source source, Type type, int64 bytesLimit);
@@ -109,11 +75,13 @@ public:
 	[[nodiscard]] static Full FullDisabled();
 
 private:
-	[[nodiscard]] const Set &set(Source source) const;
-	[[nodiscard]] Set &set(Source source);
-	[[nodiscard]] const Set &setOrDefault(Source source, Type type) const;
+	friend struct FullAccess;
 
-	std::array<Set, kSourcesCount> _data;
+	std::array<std::int32_t, kSourcesCount * kTypesCount> _limits = [] {
+		auto result = std::array<std::int32_t, kSourcesCount * kTypesCount>();
+		result.fill(-1);
+		return result;
+	}();
 	base::flat_map<PeerId, Override> _peerOverrides;
 
 };
