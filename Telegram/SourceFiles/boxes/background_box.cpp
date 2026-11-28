@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "boxes/background_box.h"
 
+#include "boxes/background_box_bridge.h"
+
 #include "apiwrap.h"
 #include "boxes/background_preview_box.h"
 #include "core/file_utilities.h"
@@ -38,7 +40,15 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 namespace {
 
-constexpr auto kBackgroundsInRow = 3;
+bool CanDeletePaper(const Data::WallPaper &paper, bool channel, uint64 current) {
+	return tdesktop_wallpaper_gallery_can_delete(
+		channel,
+		Data::IsCloudWallPaper(paper),
+		Data::IsDefaultWallPaper(paper),
+		Data::IsLegacy2DefaultWallPaper(paper),
+		Data::IsLegacy3DefaultWallPaper(paper),
+		paper.id() == current);
+}
 
 QImage TakeMiddleSample(QImage original, QSize size) {
 	size *= style::DevicePixelRatio();
@@ -49,15 +59,10 @@ QImage TakeMiddleSample(QImage original, QSize size) {
 		return result;
 	}
 
-	const auto take = (from.width() * size.height()
-		> from.height() * size.width())
-		? QSize(size.width() * from.height() / size.height(), from.height())
-		: QSize(from.width(), size.height() * from.width() / size.width());
+	const auto crop = tdesktop_wallpaper_gallery_crop(
+		from.width(), from.height(), size.width(), size.height());
 	auto result = original.copy(
-		(from.width() - take.width()) / 2,
-		(from.height() - take.height()) / 2,
-		take.width(),
-		take.height()
+		crop.x, crop.y, crop.width, crop.height
 	).scaled(size, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
 	result.setDevicePixelRatio(style::DevicePixelRatio());
 	return result;
@@ -126,8 +131,7 @@ private:
 	void paintPaper(
 		QPainter &p,
 		const Paper &paper,
-		int column,
-		int row) const;
+		std::size_t index) const;
 	void validatePaperThumbnail(const Paper &paper) const;
 
 	[[nodiscard]] bool forChannel() const;
@@ -280,7 +284,7 @@ bool BackgroundBox::hasDefaultForPeer() const {
 	}
 	const auto reset = _inner->resolveResetCustomPaper();
 	Assert(reset.has_value());
-	return (paper->id() == reset->id());
+	return tdesktop_wallpaper_gallery_same_id(paper->id(), reset->id());
 }
 
 bool BackgroundBox::chosenDefaultForPeer(
@@ -291,7 +295,7 @@ bool BackgroundBox::chosenDefaultForPeer(
 
 	const auto reset = _inner->resolveResetCustomPaper();
 	Assert(reset.has_value());
-	return (paper.id() == reset->id());
+	return tdesktop_wallpaper_gallery_same_id(paper.id(), reset->id());
 }
 
 void BackgroundBox::chosen(const Data::WallPaper &paper) {
@@ -453,7 +457,7 @@ auto BackgroundBox::Inner::resolveResetCustomPaper() const
 	}
 	const auto nonCustom = Window::Theme::Background()->paper();
 	const auto themeToken = _forPeer->themeToken();
-	if (forChannel() || themeToken.isEmpty()) {
+	if (!tdesktop_wallpaper_gallery_reset_uses_theme(forChannel(), !themeToken.isEmpty())) {
 		return nonCustom;
 	}
 	const auto &themes = _forPeer->owner().cloudThemes();
@@ -471,32 +475,28 @@ auto BackgroundBox::Inner::resolveResetCustomPaper() const
 }
 
 void BackgroundBox::Inner::pushCustomPapers() {
+	const auto put = [&](const Data::WallPaper &data, bool keepExisting) {
+		auto ids = std::vector<std::uint64_t>();
+		ids.reserve(_papers.size());
+		for (const auto &paper : _papers) {
+			ids.push_back(paper.data.id());
+		}
+		const auto index = tdesktop_wallpaper_gallery_insertion(
+			ids.data(), ids.size(), data.id(), keepExisting);
+		if (index == ids.size()) {
+			_papers.insert(begin(_papers), Paper{ data });
+		} else if (index < ids.size()) {
+			_papers[index].data = _papers[index].data.withParamsFrom(data);
+		}
+	};
 	auto customId = uint64();
 	if (const auto custom = _forPeer ? _forPeer->wallPaper() : nullptr) {
 		customId = custom->id();
-		const auto j = ranges::find(
-			_papers,
-			custom->id(),
-			[](const Paper &paper) { return paper.data.id(); });
-		if (j != end(_papers)) {
-			j->data = j->data.withParamsFrom(*custom);
-		} else {
-			_papers.insert(begin(_papers), Paper{ *custom });
-		}
+		put(*custom, false);
 	}
 	if (const auto reset = resolveResetCustomPaper()) {
 		_insertedResetId = reset->id();
-		const auto j = ranges::find(
-			_papers,
-			_insertedResetId,
-			[](const Paper &paper) { return paper.data.id(); });
-		if (j != end(_papers)) {
-			if (_insertedResetId != customId) {
-				j->data = j->data.withParamsFrom(*reset);
-			}
-		} else {
-			_papers.insert(begin(_papers), Paper{ *reset });
-		}
+		put(*reset, _insertedResetId == customId);
 	}
 }
 
@@ -504,24 +504,37 @@ void BackgroundBox::Inner::sortPapers() {
 	Expects(!forChannel());
 
 	const auto currentCustom = _forPeer ? _forPeer->wallPaper() : nullptr;
-	_currentId = currentCustom
-		? currentCustom->id()
-		: _insertedResetId
-		? _insertedResetId
-		: Window::Theme::Background()->id();
+	_currentId = tdesktop_wallpaper_gallery_current(
+		currentCustom != nullptr,
+		currentCustom ? currentCustom->id() : 0,
+		_insertedResetId,
+		(currentCustom || _insertedResetId)
+			? 0
+			: Window::Theme::Background()->id());
 	const auto dark = Window::Theme::IsNightMode();
-	ranges::stable_sort(_papers, std::greater<>(), [&](const Paper &paper) {
+	auto keys = std::vector<GalleryPaper>();
+	keys.reserve(_papers.size());
+	for (const auto &paper : _papers) {
 		const auto &data = paper.data;
-		return std::make_tuple(
-			_insertedResetId && (_insertedResetId == data.id()),
-			data.id() == _currentId,
-			dark ? data.isDark() : !data.isDark(),
+		keys.push_back({
+			data.id(),
+			data.isDark(),
 			Data::IsDefaultWallPaper(data),
-			!data.isDefault() && !Data::IsLegacy1DefaultWallPaper(data),
-			Data::IsLegacy3DefaultWallPaper(data),
+			data.isDefault(),
+			Data::IsLegacy1DefaultWallPaper(data),
 			Data::IsLegacy2DefaultWallPaper(data),
-			Data::IsLegacy1DefaultWallPaper(data));
-	});
+			Data::IsLegacy3DefaultWallPaper(data),
+		});
+	}
+	auto order = std::vector<std::size_t>(_papers.size());
+	tdesktop_wallpaper_gallery_order(
+		keys.data(), keys.size(), order.data(), _insertedResetId, _currentId, dark);
+	auto sorted = std::vector<Paper>();
+	sorted.reserve(_papers.size());
+	for (const auto index : order) {
+		sorted.push_back(std::move(_papers[index]));
+	}
+	_papers = std::move(sorted);
 	if (!_papers.empty()
 		&& _papers.front().data.id() == _currentId
 		&& !currentCustom
@@ -556,7 +569,7 @@ void BackgroundBox::Inner::updatePapers() {
 			: Type::Light;
 		_papers.reserve(list.size() + 1);
 		const auto nowEmojiId = now ? now->emojiId() : QString();
-		if (!now || !now->emojiId().isEmpty()) {
+		if (tdesktop_wallpaper_gallery_channel_uses_background(now != nullptr, !nowEmojiId.isEmpty())) {
 			_papers.push_back({ Window::Theme::Background()->paper() });
 			_currentId = _papers.back().data.id();
 		} else {
@@ -575,11 +588,13 @@ void BackgroundBox::Inner::updatePapers() {
 	} else {
 		_papers = _session->data().wallpapers(
 		) | ranges::views::filter([&](const Data::WallPaper &paper) {
-			return (!paper.isPattern() || !paper.backgroundColors().empty())
-				&& (!_forPeer
-					|| (!Data::IsDefaultWallPaper(paper)
-						&& (Data::IsCloudWallPaper(paper)
-							|| Data::IsCustomWallPaper(paper))));
+			return tdesktop_wallpaper_gallery_visible(
+				paper.isPattern(),
+				!paper.backgroundColors().empty(),
+				_forPeer != nullptr,
+				Data::IsDefaultWallPaper(paper),
+				Data::IsCloudWallPaper(paper),
+				Data::IsCustomWallPaper(paper));
 		}) | ranges::views::transform([](const Data::WallPaper &paper) {
 			return Paper{ paper };
 		}) | ranges::to_vector;
@@ -590,18 +605,17 @@ void BackgroundBox::Inner::updatePapers() {
 }
 
 void BackgroundBox::Inner::resizeToContentAndPreload() {
-	const auto count = _papers.size();
-	const auto rows = (count / kBackgroundsInRow)
-		+ (count % kBackgroundsInRow ? 1 : 0);
-
 	resize(
 		st::boxWideWidth,
-		(rows * (st::backgroundSize.height() + st::backgroundPadding)
-			+ st::backgroundPadding));
+		tdesktop_wallpaper_gallery_height(
+			_papers.size(),
+			st::backgroundSize.height(),
+			st::backgroundPadding));
 
-	const auto preload = kBackgroundsInRow * 3;
+	const auto preload = tdesktop_wallpaper_gallery_preload(_papers.size());
 	for (const auto &paper : _papers | ranges::views::take(preload)) {
-		if (!paper.data.localThumbnail() && !paper.dataMedia) {
+		if (tdesktop_wallpaper_gallery_needs_media(
+				bool(paper.data.localThumbnail()), bool(paper.dataMedia))) {
 			if (const auto document = paper.data.document()) {
 				paper.dataMedia = document->createMediaView();
 				paper.dataMedia->thumbnailWanted(paper.data.fileOrigin());
@@ -621,22 +635,13 @@ void BackgroundBox::Inner::paintEvent(QPaintEvent *e) {
 		p.drawText(QRect(0, 0, width(), st::noContactsHeight), tr::lng_contacts_loading(tr::now), style::al_center);
 		return;
 	}
-	auto row = 0;
-	auto column = 0;
-	for (const auto &paper : _papers) {
-		const auto increment = gsl::finally([&] {
-			++column;
-			if (column == kBackgroundsInRow) {
-				column = 0;
-				++row;
-			}
-		});
-		if ((st::backgroundSize.height() + st::backgroundPadding) * (row + 1) <= r.top()) {
-			continue;
-		} else if ((st::backgroundSize.height() + st::backgroundPadding) * row >= r.top() + r.height()) {
-			break;
-		}
-		paintPaper(p, paper, column, row);
+	const auto visible = tdesktop_wallpaper_gallery_paint_range(
+		_papers.size(),
+		r.top(),
+		r.height(),
+		st::backgroundSize.height() + st::backgroundPadding);
+	for (auto index = visible.first; index < visible.end; ++index) {
+		paintPaper(p, _papers[index], index);
 	}
 }
 
@@ -691,10 +696,12 @@ bool BackgroundBox::Inner::forChannel() const {
 void BackgroundBox::Inner::paintPaper(
 		QPainter &p,
 		const Paper &paper,
-		int column,
-		int row) const {
-	const auto x = st::backgroundPadding + column * (st::backgroundSize.width() + st::backgroundPadding);
-	const auto y = st::backgroundPadding + row * (st::backgroundSize.height() + st::backgroundPadding);
+		std::size_t index) const {
+	const auto [x, y] = tdesktop_wallpaper_gallery_cell(
+		index,
+		st::backgroundSize.width(),
+		st::backgroundSize.height(),
+		st::backgroundPadding);
 	validatePaperThumbnail(paper);
 	if (!paper.thumbnail.isNull()) {
 		p.drawPixmap(x, y, paper.thumbnail);
@@ -705,11 +712,7 @@ void BackgroundBox::Inner::paintPaper(
 		const auto checkLeft = x + st::backgroundSize.width() - st::overviewCheckSkip - st::overviewCheck.size;
 		const auto checkTop = y + st::backgroundSize.height() - st::overviewCheckSkip - st::overviewCheck.size;
 		_check->paint(p, checkLeft, checkTop, width());
-	} else if (!forChannel()
-		&& Data::IsCloudWallPaper(paper.data)
-		&& !Data::IsDefaultWallPaper(paper.data)
-		&& !Data::IsLegacy2DefaultWallPaper(paper.data)
-		&& !Data::IsLegacy3DefaultWallPaper(paper.data)
+	} else if (CanDeletePaper(paper.data, forChannel(), _currentId)
 		&& !v::is_null(over)
 		&& (&paper == &_papers[getSelectionIndex(over)])) {
 		const auto deleteSelected = v::is<DeleteSelected>(over);
@@ -729,32 +732,18 @@ void BackgroundBox::Inner::mouseMoveEvent(QMouseEvent *e) {
 		const auto width = st::backgroundSize.width();
 		const auto height = st::backgroundSize.height();
 		const auto skip = st::backgroundPadding;
-		const auto row = int((y - skip) / (height + skip));
-		const auto column = int((x - skip) / (width + skip));
-		const auto result = row * kBackgroundsInRow + column;
-		if (y - row * (height + skip) > skip + height) {
-			return Selection();
-		} else if (x - column * (width + skip) > skip + width) {
-			return Selection();
-		} else if (result >= _papers.size()) {
+		const auto result = tdesktop_wallpaper_gallery_hit(
+			_papers.size(), x, y, width, height, skip);
+		if (result < 0) {
 			return Selection();
 		}
 		const auto &data = _papers[result].data;
-		const auto deleteLeft = (column + 1) * (width + skip)
-			- st::stickerPanDeleteIconBg.width();
-		const auto deleteBottom = row * (height + skip) + skip
-			+ st::stickerPanDeleteIconBg.height();
-		const auto inDelete = !forChannel()
-			&& (x >= deleteLeft)
-			&& (y < deleteBottom)
-			&& Data::IsCloudWallPaper(data)
-			&& !Data::IsDefaultWallPaper(data)
-			&& !Data::IsLegacy2DefaultWallPaper(data)
-			&& !Data::IsLegacy3DefaultWallPaper(data)
-			&& (_currentId != data.id());
-		return (result >= _papers.size())
-			? Selection()
-			: inDelete
+		const auto inDelete = tdesktop_wallpaper_gallery_delete_area(
+			x, y, width, height, skip,
+			st::stickerPanDeleteIconBg.width(),
+			st::stickerPanDeleteIconBg.height())
+			&& CanDeletePaper(data, forChannel(), _currentId);
+		return inDelete
 			? Selection(DeleteSelected{ result })
 			: Selection(Selected{ result });
 	}();
@@ -772,16 +761,10 @@ void BackgroundBox::Inner::repaintPaper(int index) {
 	if (index < 0 || index >= _papers.size()) {
 		return;
 	}
-	const auto row = (index / kBackgroundsInRow);
-	const auto column = (index % kBackgroundsInRow);
 	const auto width = st::backgroundSize.width();
 	const auto height = st::backgroundSize.height();
-	const auto skip = st::backgroundPadding;
-	update(
-		(width + skip) * column + skip,
-		(height + skip) * row + skip,
-		width,
-		height);
+	const auto cell = tdesktop_wallpaper_gallery_cell(index, width, height, st::backgroundPadding);
+	update(cell.x, cell.y, width, height);
 }
 
 void BackgroundBox::Inner::mousePressEvent(QMouseEvent *e) {
@@ -825,12 +808,11 @@ void BackgroundBox::Inner::visibleTopBottomUpdated(
 		int visibleTop,
 		int visibleBottom) {
 	for (auto i = 0, count = int(_papers.size()); i != count; ++i) {
-		const auto row = (i / kBackgroundsInRow);
 		const auto height = st::backgroundSize.height();
-		const auto skip = st::backgroundPadding;
-		const auto top = skip + row * (height + skip);
-		const auto bottom = top + height;
-		if ((bottom <= visibleTop || top >= visibleBottom)
+		const auto cell = tdesktop_wallpaper_gallery_cell(
+			i, st::backgroundSize.width(), height, st::backgroundPadding);
+		if (tdesktop_wallpaper_gallery_release_media(
+				cell.y, height, visibleTop, visibleBottom)
 			&& !_papers[i].thumbnail.isNull()) {
 			_papers[i].dataMedia = nullptr;
 		}
