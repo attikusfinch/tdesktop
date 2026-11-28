@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "data/data_saved_music.h"
 
+#include "data/data_saved_music_rust.h"
+
 #include "api/api_hash.h"
 #include "apiwrap.h"
 #include "base/unixtime.h"
@@ -28,6 +30,55 @@ constexpr auto kReloadIdsEvery = 30 * crl::time(1000);
 [[nodiscard]] not_null<DocumentData*> ItemDocument(
 		not_null<HistoryItem*> item) {
 	return item->media()->document();
+}
+
+using ItemList = std::vector<not_null<HistoryItem*>>;
+
+[[nodiscard]] std::uintptr_t Token(const void *pointer) {
+	return reinterpret_cast<std::uintptr_t>(pointer);
+}
+
+[[nodiscard]] auto ItemTokens(const ItemList &list) {
+	auto result = std::vector<std::uintptr_t>();
+	result.reserve(list.size());
+	for (const auto item : list) {
+		result.push_back(Token(item.get()));
+	}
+	return result;
+}
+
+void ApplyTokens(ItemList &list, const std::vector<std::uintptr_t> &tokens) {
+	list.clear();
+	list.reserve(tokens.size());
+	for (const auto token : tokens) {
+		list.emplace_back(reinterpret_cast<HistoryItem*>(token));
+	}
+}
+
+void EditItems(
+		ItemList &list,
+		not_null<HistoryItem*> item,
+		bool prepend,
+		int &total) {
+	auto tokens = ItemTokens(list);
+	if (prepend) {
+		tokens.push_back(0);
+	}
+	tokens.resize(tdesktop_saved_music_edit(
+		tokens.data(), list.size(), Token(item.get()), prepend, &total));
+	ApplyTokens(list, tokens);
+}
+
+[[nodiscard]] std::size_t FindDocument(
+		const ItemList &list,
+		not_null<DocumentData*> document) {
+	auto tokens = std::vector<std::uintptr_t>();
+	tokens.reserve(list.size());
+	for (const auto item : list) {
+		tokens.push_back(Token(ItemDocument(item).get()));
+	}
+	return tdesktop_saved_music_find(
+		tokens.data(), tokens.size(), Token(document.get()));
 }
 
 } // namespace
@@ -74,14 +125,18 @@ void SavedMusic::loadIds() {
 			&& (crl::now() - _lastReceived < kReloadIdsEvery))) {
 		return;
 	}
+	const auto hash = Api::CountHash(_myIds
+		| ranges::views::transform([](auto id) { return DocumentId(id); }));
 	_loadIdsRequest = _owner->session().api().request(
-		MTPaccount_GetSavedMusicIds(MTP_long(Api::CountHash(_myIds)))
+		MTPaccount_GetSavedMusicIds(MTP_long(hash))
 	).done([=](const MTPaccount_SavedMusicIds &result) {
 		_loadIdsRequest = 0;
 		_lastReceived = crl::now();
 		result.match([&](const MTPDaccount_savedMusicIds &data) {
 			_myIds = data.vids().v
-				| ranges::views::transform(&MTPlong::v)
+				| ranges::views::transform([](const MTPlong &id) {
+					return std::uint64_t(id.v);
+				})
 				| ranges::to_vector;
 		}, [](const MTPDaccount_savedMusicIdsNotModified &) {
 		});
@@ -92,7 +147,8 @@ void SavedMusic::loadIds() {
 }
 
 bool SavedMusic::has(not_null<DocumentData*> document) const {
-	return ranges::contains(_myIds, document->id);
+	return tdesktop_saved_music_has_id(
+		_myIds.data(), _myIds.size(), document->id);
 }
 
 void SavedMusic::save(
@@ -100,22 +156,15 @@ void SavedMusic::save(
 		Data::FileOrigin origin) {
 	const auto peerId = _owner->session().userPeerId();
 	auto &entry = _entries[peerId];
-	if (entry.list.empty() && !entry.loaded) {
+	if (tdesktop_saved_music_load_before_save(
+			entry.list.size(), entry.loaded)) {
 		loadMore(peerId);
 	}
 	if (has(document)) {
 		return;
 	}
 	const auto item = musicIdToMsg(peerId, entry, document);
-	const auto previousSize = entry.list.size();
-	entry.list.erase(
-		ranges::remove(entry.list, item),
-		end(entry.list));
-	const auto removed = int(previousSize - entry.list.size());
-	entry.list.insert(begin(entry.list), item);
-	if (entry.total >= 0) {
-		entry.total = std::max(entry.total + 1 - removed, 0);
-	}
+	EditItems(entry.list, item, true, entry.total);
 	_myIds.insert(begin(_myIds), document->id);
 
 	const auto send = [=](auto resend) -> void {
@@ -147,18 +196,12 @@ void SavedMusic::remove(not_null<DocumentData*> document) {
 	const auto i = entry.musicIdToMsg.find(document);
 	if (i != end(entry.musicIdToMsg)) {
 		const auto item = not_null(i->second.get());
-		const auto previousSize = entry.list.size();
-		entry.list.erase(
-			ranges::remove(entry.list, item),
-			end(entry.list));
-		const auto removed = int(previousSize - entry.list.size());
+		EditItems(entry.list, item, false, entry.total);
 		entry.musicIdFromMsgId.remove(item->id);
-		if (entry.total > 0) {
-			entry.total = std::max(entry.total - removed, 0);
-		}
 		entry.musicIdToMsg.erase(i);
 	}
-	_myIds.erase(ranges::remove(_myIds, document->id), end(_myIds));
+	_myIds.resize(tdesktop_saved_music_remove_id(
+		_myIds.data(), _myIds.size(), document->id));
 	_owner->session().api().request(MTPaccount_SaveMusic(
 		MTP_flags(MTPaccount_SaveMusic::Flag::f_unsave),
 		document->mtpInput(),
@@ -170,20 +213,17 @@ void SavedMusic::remove(not_null<DocumentData*> document) {
 void SavedMusic::reorder(int oldPosition, int newPosition) {
 	const auto peerId = _owner->session().userPeerId();
 	auto &entry = _entries[peerId];
-	if (oldPosition < 0 || newPosition < 0
-		|| oldPosition >= entry.list.size()
-		|| newPosition >= entry.list.size()
-		|| oldPosition == newPosition) {
+	auto tokens = ItemTokens(entry.list);
+	auto after = std::uintptr_t();
+	if (!tdesktop_saved_music_reorder(
+			tokens.data(), tokens.size(), oldPosition, newPosition, &after)) {
 		return;
 	}
 
-	const auto item = entry.list[oldPosition];
-	const auto document = ItemDocument(item);
-
-	base::reorder(entry.list, oldPosition, newPosition);
-
-	const auto afterDocument = (newPosition > 0)
-		? ItemDocument(entry.list[newPosition - 1]).get()
+	const auto document = ItemDocument(entry.list[oldPosition]);
+	ApplyTokens(entry.list, tokens);
+	const auto afterDocument = after
+		? ItemDocument(not_null(reinterpret_cast<HistoryItem*>(after))).get()
 		: nullptr;
 
 	_owner->session().api().request(MTPaccount_SaveMusic(
@@ -211,12 +251,16 @@ void SavedMusic::apply(not_null<UserData*> user, const MTPDocument *last) {
 		return;
 	}
 	const auto document = _owner->processDocument(*last);
-	const auto i = ranges::find(entry.list, document, ItemDocument);
-	if (i != end(entry.list)) {
-		if (i == begin(entry.list)) {
+	const auto index = FindDocument(entry.list, document);
+	if (index != entry.list.size()) {
+		if (!index) {
 			return;
 		}
-		ranges::rotate(begin(entry.list), i, i + 1);
+		auto tokens = ItemTokens(entry.list);
+		auto after = std::uintptr_t();
+		tdesktop_saved_music_reorder(
+			tokens.data(), tokens.size(), int(index), 0, &after);
+		ApplyTokens(entry.list, tokens);
 		_changed.fire_copy(peerId);
 		loadMore(peerId, true);
 		return;
@@ -225,7 +269,8 @@ void SavedMusic::apply(not_null<UserData*> user, const MTPDocument *last) {
 		begin(entry.list),
 		musicIdToMsg(peerId, entry, document));
 	_changed.fire_copy(peerId);
-	if (entry.loaded) {
+	if (const auto current = _entries.find(peerId);
+		current != end(_entries) && current->second.loaded) {
 		loadMore(peerId, true);
 	}
 }
@@ -235,7 +280,7 @@ bool SavedMusic::countKnown(PeerId peerId) const {
 		return true;
 	}
 	const auto entry = lookupEntry(peerId);
-	return entry && entry->total >= 0;
+	return entry && tdesktop_saved_music_count_known(entry->total);
 }
 
 int SavedMusic::count(PeerId peerId) const {
@@ -243,7 +288,7 @@ int SavedMusic::count(PeerId peerId) const {
 		return 0;
 	}
 	const auto entry = lookupEntry(peerId);
-	return entry ? std::max(entry->total, 0) : 0;
+	return entry ? tdesktop_saved_music_count(entry->total) : 0;
 }
 
 bool SavedMusic::fullyLoaded(PeerId peerId) const {
@@ -275,11 +320,13 @@ void SavedMusic::loadMore(PeerId peerId, bool reload) {
 	}
 
 	auto &entry = _entries[peerId];
-	if (!entry.reloading && reload) {
+	if (tdesktop_saved_music_cancel_page(reload, entry.reloading)) {
 		_owner->session().api().request(
 			base::take(entry.requestId)).cancel();
 	}
-	if ((!reload && entry.loaded) || entry.requestId) {
+	const auto offset = tdesktop_saved_music_page_offset(
+		reload, entry.loaded, entry.requestId != 0, entry.list.size());
+	if (offset < 0) {
 		return;
 	}
 	const auto user = _owner->peer(peerId)->asUser();
@@ -288,7 +335,7 @@ void SavedMusic::loadMore(PeerId peerId, bool reload) {
 	entry.reloading = reload;
 	entry.requestId = _owner->session().api().request(MTPusers_GetSavedMusic(
 		user->inputUser(),
-		MTP_int(reload ? 0 : entry.list.size()),
+		MTP_int(offset),
 		MTP_int(kPerPage),
 		MTP_long(reload ? firstPageHash(entry) : 0)
 	)).done([=](const MTPusers_SavedMusic &result) {
@@ -298,20 +345,20 @@ void SavedMusic::loadMore(PeerId peerId, bool reload) {
 		result.match([&](const MTPDusers_savedMusicNotModified &) {
 		}, [&](const MTPDusers_savedMusic &data) {
 			const auto list = data.vdocuments().v;
-			const auto count = int(list.size());
-			entry.total = std::max(count, data.vcount().v);
+			entry.total = tdesktop_saved_music_page_total(
+				data.vcount().v, list.size());
 			if (reloaded) {
 				entry.list.clear();
 			}
 			for (const auto &item : list) {
 				const auto document = _owner->processDocument(item);
-				if (!ranges::contains(entry.list, document, ItemDocument)) {
+				if (FindDocument(entry.list, document) == entry.list.size()) {
 					entry.list.push_back(
 						musicIdToMsg(peerId, entry, document));
 				}
 			}
-			entry.loaded = list.empty()
-				|| (entry.total == entry.list.size());
+			entry.loaded = tdesktop_saved_music_page_loaded(
+				entry.total, list.size(), entry.list.size());
 		});
 		_changed.fire_copy(peerId);
 	}).fail([=](const MTP::Error &error) {
@@ -377,30 +424,22 @@ rpl::producer<SavedMusicSlice> SavedMusicList(
 			}
 			const auto &loaded = savedMusic->list(peerId);
 			const auto count = savedMusic->count(peerId);
-			auto i = aroundId
-				? ranges::find(loaded, not_null(aroundId))
-				: begin(loaded);
-			if (i == end(loaded)) {
-				i = begin(loaded);
+			auto window = SavedMusicWindow();
+			{
+				const auto tokens = ItemTokens(loaded);
+				tdesktop_saved_music_window(
+					tokens.data(), tokens.size(), Token(aroundId),
+					count, limit, &window);
 			}
-			const auto hasAfter = int(i - begin(loaded));
-			const auto hasBefore = int(end(loaded) - i);
-			if (hasBefore < limit) {
+			if (window.loadMore) {
 				savedMusic->loadMore(peerId);
 			}
-			const auto takeAfter = std::min(hasAfter, limit);
-			const auto takeBefore = std::min(hasBefore, limit);
-			auto ids = std::vector<not_null<HistoryItem*>>();
-			ids.reserve(takeAfter + takeBefore);
-			for (auto j = i - takeAfter; j != i + takeBefore; ++j) {
-				ids.push_back(*j);
-			}
-			const auto added = int(ids.size());
+			const auto first = begin(loaded) + window.start;
 			state->slice = SavedMusicSlice(
-				std::move(ids),
+				ItemList(first, first + window.length),
 				count,
-				count - (hasAfter - takeAfter) - added,
-				hasAfter - takeAfter);
+				window.skippedBefore,
+				window.skippedAfter);
 			consumer.put_next_copy(state->slice);
 		};
 		const auto schedule = [=] {

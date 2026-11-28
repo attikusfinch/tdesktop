@@ -729,6 +729,7 @@ PRIVATE
     data/components/recent_shared_media_gifts.h
     data/components/scheduled_messages.cpp
     data/components/scheduled_messages.h
+    data/components/scheduled_messages_rust.h
     data/components/sponsored_messages.cpp
     data/components/sponsored_messages.h
     data/components/top_peers.cpp
@@ -866,6 +867,7 @@ PRIVATE
     data/data_saved_messages.h
     data/data_saved_music.cpp
     data/data_saved_music.h
+    data/data_saved_music_rust.h
     data/data_saved_sublist.cpp
     data/data_saved_sublist.h
     data/data_search_controller.cpp

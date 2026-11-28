@@ -10,6 +10,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_abstract_sparse_ids.h"
 #include "history/history_item.h"
 
+#include <cstdint>
+
 class PeerData;
 
 namespace Data {
@@ -68,7 +70,7 @@ private:
 
 	const not_null<Session*> _owner;
 
-	std::vector<DocumentId> _myIds;
+	std::vector<std::uint64_t> _myIds;
 	crl::time _lastReceived = 0;
 	mtpRequestId _loadIdsRequest = 0;
 

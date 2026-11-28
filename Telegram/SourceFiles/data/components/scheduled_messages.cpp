@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "data/components/scheduled_messages.h"
 
+#include "data/components/scheduled_messages_rust.h"
+
 #include "api/api_hash.h"
 #include "api/api_text_entities.h"
 #include "apiwrap.h"
@@ -28,17 +30,13 @@ constexpr auto kRequestTimeLimit = 60 * crl::time(1000);
 [[nodiscard]] MsgId RemoteToLocalMsgId(MsgId id) {
 	Expects(IsServerMsgId(id));
 
-	return ServerMaxMsgId + id + 1;
+	return ScheduledRust::td_scheduled_convert_id(id.bare, ServerMaxMsgId.bare, 1);
 }
 
 [[nodiscard]] MsgId LocalToRemoteMsgId(MsgId id) {
 	Expects(IsScheduledMsgId(id));
 
-	return (id - ServerMaxMsgId - 1);
-}
-
-[[nodiscard]] bool TooEarlyForRequest(crl::time received) {
-	return (received > 0) && (received + kRequestTimeLimit > crl::now());
+	return ScheduledRust::td_scheduled_convert_id(id.bare, ServerMaxMsgId.bare, 0);
 }
 
 [[nodiscard]] bool HasScheduledDate(not_null<HistoryItem*> item) {
@@ -147,8 +145,12 @@ void ScheduledMessages::clearOldRequests() {
 	while (true) {
 		const auto i = ranges::find_if(_requests, [&](const auto &value) {
 			const auto &request = value.second;
-			return !request.requestId
-				&& (request.lastReceived + kRequestTimeLimit <= now);
+			return ScheduledRust::td_scheduled_request_due(
+				request.requestId != 0,
+				request.lastReceived,
+				now,
+				kRequestTimeLimit,
+				1) != 0;
 		});
 		if (i == end(_requests)) {
 			break;
@@ -314,9 +316,12 @@ void ScheduledMessages::apply(const MTPDupdateNewScheduledMessage &update) {
 	if (!history) {
 		return;
 	}
-	auto &list = _data[history];
-	append(history, list, message);
-	sort(list);
+	_data.try_emplace(history);
+	append(history, message);
+	const auto i = _data.find(history);
+	if (i != end(_data)) {
+		sort(i->second);
+	}
 	_updates.fire_copy(history);
 }
 
@@ -333,27 +338,15 @@ void ScheduledMessages::checkEntitiesAndUpdate(const MTPDmessage &data) {
 		return;
 	}
 
-	const auto i = _data.find(history);
-	if (i == end(_data)) {
-		return;
-	}
-
-	const auto &itemMap = i->second.itemById;
-	const auto j = itemMap.find(data.vid().v);
-	if (j == end(itemMap)) {
-		return;
-	}
-
-	const auto existing = j->second;
-	if (!HasScheduledDate(existing)) {
-		// Destroy a local message, that should be in history.
-		existing->updateSentContent(data);
-		existing->updateReplyMarkup(
-			HistoryMessageMarkupData(data.vreply_markup()));
-		existing->updateForwardedInfo(data.vfwd_from());
+	const auto id = MsgId(data.vid().v);
+	const auto existing = lookupServerItem(history, id);
+	if (existing && !HasScheduledDate(existing)
+		&& refreshSentContent(history, id, existing, data)) {
+		// Destroy a local message that should be in history.
 		_session->data().requestItemTextRefresh(existing);
-
-		_session->data().destroyMessageWithCacheCleanup(existing);
+		if (lookupServerItem(history, id) == existing) {
+			_session->data().destroyMessageWithCacheCleanup(existing);
+		}
 	}
 }
 
@@ -367,27 +360,30 @@ void ScheduledMessages::apply(
 	if (!history) {
 		return;
 	}
-	auto i = _data.find(history);
-	if (i == end(_data)) {
+	if (!_data.contains(history)) {
 		return;
 	}
 	const auto sent = update.vsent_messages();
 	const auto &ids = update.vmessages().v;
-	auto items = std::vector<not_null<HistoryItem*>>();
-	items.reserve(ids.size());
+	auto candidates = std::vector<std::pair<MsgId, HistoryItem*>>();
+	candidates.reserve(ids.size());
 	for (auto k = 0, count = int(ids.size()); k != count; ++k) {
-		const auto id = ids[k].v;
-		const auto &list = i->second;
-		const auto j = list.itemById.find(id);
-		if (j != end(list.itemById)) {
+		const auto id = MsgId(ids[k].v);
+		if (const auto item = lookupServerItem(history, id)) {
+			candidates.emplace_back(id, item);
 			if (sent && k < sent->v.size()) {
-				const auto &sentId = sent->v[k];
 				_session->data().sentFromScheduled({
-					.item = j->second,
-					.sentId = sentId.v,
+					.item = item,
+					.sentId = sent->v[k].v,
 				});
 			}
-			items.push_back(j->second);
+		}
+	}
+	auto items = std::vector<not_null<HistoryItem*>>();
+	items.reserve(candidates.size());
+	for (const auto &[id, identity] : candidates) {
+		if (const auto item = lookupServerItem(history, id); item == identity) {
+			items.push_back(item);
 		}
 	}
 	_session->data().destroyMessagesWithCacheCleanup(items);
@@ -397,17 +393,21 @@ void ScheduledMessages::apply(
 void ScheduledMessages::apply(
 		const MTPDupdateMessageID &update,
 		not_null<HistoryItem*> local) {
-	const auto id = update.vid().v;
-	const auto i = _data.find(local->history());
-	Assert(i != end(_data));
+	const auto id = MsgId(update.vid().v);
+	const auto history = local->history();
+	const auto i = _data.find(history);
+	if (i == end(_data) || !local->isSending()) {
+		return;
+	}
 	auto &list = i->second;
-	const auto j = list.itemById.find(id);
-	if (j != end(list.itemById) || !IsServerMsgId(id)) {
+	if (list.itemById.contains(id) || !IsServerMsgId(id)) {
 		_session->data().destroyMessageWithCacheCleanup(local);
 	} else {
 		Assert(!list.itemById.contains(local->id));
-		local->setRealId(localMessageId(id));
+		// setRealId publishes the ID change synchronously. A listener may
+		// remove the item, so install the association before publishing it.
 		list.itemById.emplace(id, local);
+		local->setRealId(localMessageId(id));
 	}
 }
 
@@ -492,7 +492,12 @@ void ScheduledMessages::request(not_null<History*> history) {
 		return;
 	}
 	auto &request = _requests[history];
-	if (request.requestId || TooEarlyForRequest(request.lastReceived)) {
+	if (!ScheduledRust::td_scheduled_request_due(
+			request.requestId != 0,
+			request.lastReceived,
+			crl::now(),
+			kRequestTimeLimit,
+			0)) {
 		return;
 	}
 	const auto i = _data.find(history);
@@ -524,31 +529,50 @@ void ScheduledMessages::parse(
 		_session->data().processChats(data.vchats());
 
 		const auto &messages = data.vmessages().v;
-		if (messages.isEmpty()) {
-			clearNotSending(history);
+		if (!messages.isEmpty()) {
+			_data.try_emplace(history);
+		}
+		auto received = std::vector<std::uintptr_t>();
+		received.reserve(messages.size());
+		for (const auto &message : messages) {
+			if (const auto item = append(history, message)) {
+				received.push_back(reinterpret_cast<std::uintptr_t>(item));
+			}
+		}
+		const auto i = _data.find(history);
+		if (i == end(_data)) {
 			return;
 		}
-		auto received = base::flat_set<not_null<HistoryItem*>>();
+		const auto &items = i->second.items;
+		auto records = std::vector<ScheduledRust::SnapshotItem>();
+		records.reserve(items.size());
+		for (const auto &item : items) {
+			records.push_back({
+				reinterpret_cast<std::uintptr_t>(item.get()),
+				std::uint8_t(item->isSending()),
+				std::uint8_t(item->hasFailed()),
+			});
+		}
+		auto remove = std::vector<std::uint8_t>(records.size());
+		ScheduledRust::td_scheduled_snapshot_removals(
+			records.data(),
+			records.size(),
+			received.data(),
+			received.size(),
+			messages.isEmpty(),
+			remove.data());
 		auto clear = base::flat_set<not_null<HistoryItem*>>();
-		auto &list = _data.emplace(history, List()).first->second;
-		for (const auto &message : messages) {
-			if (const auto item = append(history, list, message)) {
-				received.emplace(item);
+		for (auto k = size_t(0); k != remove.size(); ++k) {
+			if (remove[k]) {
+				clear.emplace(items[k].get());
 			}
 		}
-		for (const auto &owned : list.items) {
-			const auto item = owned.get();
-			if (!item->isSending() && !received.contains(item)) {
-				clear.emplace(item);
-			}
-		}
-		updated(history, received, clear);
+		updated(history, !received.empty(), clear);
 	});
 }
 
 HistoryItem *ScheduledMessages::append(
 		not_null<History*> history,
-		List &list,
 		const MTPMessage &message) {
 	if (message.type() != mtpc_message) {
 		LOG(("API Error: Bad type in scheduled messages."));
@@ -560,62 +584,83 @@ HistoryItem *ScheduledMessages::append(
 		return nullptr;
 	}
 	const auto id = data.vid().v;
-	const auto i = list.itemById.find(id);
-	if (i != end(list.itemById)) {
-		const auto existing = i->second;
-		message.match([&](const MTPDmessage &data) {
-			// Scheduled messages never have an edit date,
-			// so if we receive a flag about it,
-			// probably this message was edited.
-			if (data.is_edit_hide()) {
-				existing->applyEdition(HistoryMessageEdition(_session, data));
-			} else {
-				existing->updateSentContent(data);
-				existing->updateReplyMarkup(
-					HistoryMessageMarkupData(data.vreply_markup()));
-				existing->updateForwardedInfo(data.vfwd_from());
-			}
-			existing->updateDate(data.vdate().v);
-			history->owner().requestItemTextRefresh(existing);
-		}, [&](const auto &data) {});
-		return existing;
+	if (const auto existing = lookupServerItem(history, id)) {
+		// Scheduled messages never have an edit date. edit_hide signals
+		// that the server likely sent an edition.
+		if (data.is_edit_hide()) {
+			existing->applyEdition(HistoryMessageEdition(_session, data));
+		} else if (!refreshSentContent(history, id, existing, data)) {
+			return nullptr;
+		}
+		if (lookupServerItem(history, id) != existing) {
+			return nullptr;
+		}
+		existing->updateDate(data.vdate().v);
+		if (lookupServerItem(history, id) != existing) {
+			return nullptr;
+		}
+		history->owner().requestItemTextRefresh(existing);
+		return lookupServerItem(history, id) == existing ? existing : nullptr;
 	}
 
 	if (!IsServerMsgId(id)) {
 		LOG(("API Error: Bad id in scheduled messages: %1.").arg(id));
 		return nullptr;
 	}
+	const auto localId = localMessageId(id);
+	const auto fullId = FullMsgId(history->peer->id, localId);
 	const auto item = _session->data().addNewMessage(
-		localMessageId(id),
+		localId,
 		PrepareMessage(message),
 		MessageFlags(), // localFlags
 		NewMessageType::Existing);
-	if (!item || item->history() != history || !item->isScheduled()) {
+	if (!item
+		|| _session->data().message(fullId) != item
+		|| item->history() != history
+		|| !item->isScheduled()) {
 		LOG(("API Error: Bad data received in scheduled messages."));
 		return nullptr;
 	}
-	list.items.emplace_back(item);
-	list.itemById.emplace(id, item);
-	return item;
+	auto &list = _data[history];
+	const auto [entry, inserted] = list.itemById.emplace(id, item);
+	if (inserted) {
+		list.items.emplace_back(item);
+	}
+	return entry->second;
 }
 
-void ScheduledMessages::clearNotSending(not_null<History*> history) {
+bool ScheduledMessages::refreshSentContent(
+		not_null<History*> history,
+		MsgId id,
+		not_null<HistoryItem*> item,
+		const MTPDmessage &data) {
+	item->updateSentContent(data);
+	if (lookupServerItem(history, id) != item.get()) {
+		return false;
+	}
+	item->updateReplyMarkup(HistoryMessageMarkupData(data.vreply_markup()));
+	if (lookupServerItem(history, id) != item.get()) {
+		return false;
+	}
+	item->updateForwardedInfo(data.vfwd_from());
+	return lookupServerItem(history, id) == item.get();
+}
+
+HistoryItem *ScheduledMessages::lookupServerItem(
+		not_null<History*> history,
+		MsgId id) const {
 	const auto i = _data.find(history);
 	if (i == end(_data)) {
-		return;
+		return nullptr;
 	}
-	auto clear = base::flat_set<not_null<HistoryItem*>>();
-	for (const auto &owned : i->second.items) {
-		if (!owned->isSending() && !owned->hasFailed()) {
-			clear.emplace(owned.get());
-		}
-	}
-	updated(history, {}, clear);
+	const auto &map = i->second.itemById;
+	const auto j = map.find(id);
+	return (j == end(map)) ? nullptr : j->second.get();
 }
 
 void ScheduledMessages::updated(
 		not_null<History*> history,
-		const base::flat_set<not_null<HistoryItem*>> &added,
+		bool added,
 		const base::flat_set<not_null<HistoryItem*>> &clear) {
 	_session->data().destroyMessagesWithCacheCleanup(
 		std::vector<not_null<HistoryItem*>>(
@@ -625,26 +670,46 @@ void ScheduledMessages::updated(
 	if (i != end(_data)) {
 		sort(i->second);
 	}
-	if (!added.empty() || !clear.empty()) {
+	if (added || !clear.empty()) {
 		_updates.fire_copy(history);
 	}
 }
 
 void ScheduledMessages::sort(List &list) {
-	ranges::sort(list.items, ranges::less(), &HistoryItem::position);
+	if (list.items.size() < 2) {
+		return;
+	}
+	auto positions = std::vector<ScheduledRust::Position>();
+	positions.reserve(list.items.size());
+	for (const auto &item : list.items) {
+		positions.push_back({ item->id.bare, item->date(), positions.size() });
+	}
+	ScheduledRust::td_scheduled_sort(positions.data(), positions.size());
+	auto sorted = std::vector<OwnedItem>();
+	sorted.reserve(positions.size());
+	for (const auto &position : positions) {
+		sorted.push_back(std::move(list.items[position.index]));
+	}
+	list.items.swap(sorted);
 }
 
 void ScheduledMessages::remove(not_null<const HistoryItem*> item) {
 	const auto history = item->history();
 	const auto i = _data.find(history);
-	Assert(i != end(_data));
-	auto &list = i->second;
-
-	if (!item->isSending() && !item->hasFailed()) {
-		list.itemById.remove(lookupId(item));
+	if (i == end(_data)) {
+		return;
 	}
+	auto &list = i->second;
 	const auto k = ranges::find(list.items, item, &OwnedItem::get);
-	Assert(k != list.items.end());
+	if (k == list.items.end()) {
+		return;
+	}
+	if (!item->isSending() && !item->hasFailed()) {
+		const auto j = list.itemById.find(lookupId(item));
+		if (j != end(list.itemById) && j->second == item) {
+			list.itemById.erase(j);
+		}
+	}
 	k->release();
 	list.items.erase(k);
 
