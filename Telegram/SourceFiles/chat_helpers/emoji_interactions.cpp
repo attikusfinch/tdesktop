@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "chat_helpers/emoji_interactions.h"
 
+#include "chat_helpers/emoji_interactions_bridge.h"
+
 #include "apiwrap.h"
 #include "base/random.h"
 #include "chat_helpers/stickers_emoji_pack.h"
@@ -30,13 +32,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace ChatHelpers {
 namespace {
 
-constexpr auto kMinDelay = crl::time(200);
-constexpr auto kAccumulateDelay = crl::time(1000);
-constexpr auto kAccumulateSeenRequests = kAccumulateDelay;
-constexpr auto kAcceptSeenSinceRequest = 3 * crl::time(1000);
-constexpr auto kMaxDelay = 2 * crl::time(1000);
+using namespace EmojiInteractionsBridge;
+
 constexpr auto kTimeNever = std::numeric_limits<crl::time>::max();
-constexpr auto kJsonVersion = 1;
 
 } // namespace
 
@@ -102,10 +100,11 @@ void EmojiInteractions::startOutgoing(
 	}
 	const auto last = !animations.empty() ? &animations.back() : nullptr;
 	const auto listSize = int(list.size());
-	const auto chooseDifferent = (last && listSize > 1);
-	const auto index = chooseDifferent
-		? base::RandomIndex(listSize - 1)
-		: base::RandomIndex(listSize);
+	const auto count = tdesktop_emoji_interactions_choice_count(
+		listSize,
+		last != nullptr);
+	const auto chooseDifferent = (count != listSize);
+	const auto index = base::RandomIndex(count);
 	const auto selected = (begin(list) + index)->second;
 	const auto document = (chooseDifferent && selected == last->document)
 		? (begin(list) + index + 1)->second
@@ -190,12 +189,13 @@ void EmojiInteractions::startIncoming(
 	const auto now = crl::now();
 	for (const auto &single : bunch.interactions) {
 		const auto at = now + crl::time(base::SafeRound(single.time * 1000));
-		if (!animations.empty() && animations.back().scheduledAt >= at) {
-			continue;
-		}
-		const auto listSize = int(list.size());
-		const auto index = (single.index - 1);
-		if (index >= 0 && index < listSize) {
+		const auto index = tdesktop_emoji_interactions_incoming_index(
+			single.index,
+			int(list.size()),
+			at,
+			!animations.empty(),
+			animations.empty() ? 0 : animations.back().scheduledAt);
+		if (index >= 0) {
 			const auto document = (begin(list) + index)->second;
 			const auto media = document->createMediaView();
 			media->checkStickerLarge();
@@ -225,7 +225,9 @@ void EmojiInteractions::seenOutgoing(
 		if (const auto emoji = pack.chooseInteractionEmoji(emoticon)) {
 			if (const auto j = i->second.find(emoji); j != end(i->second)) {
 				const auto last = j->second.lastDoneReceivedAt;
-				if (!last || last + kAcceptSeenSinceRequest > crl::now()) {
+				if (!last || !tdesktop_emoji_interactions_sent_expired(
+						last,
+						crl::now())) {
 					_seen.fire({ peer, emoticon });
 				}
 			}
@@ -253,7 +255,8 @@ auto EmojiInteractions::checkAnimations(
 		auto &animations = i->second;
 		// Erase too old requests.
 		const auto j = ranges::find_if(animations, [&](const Animation &a) {
-			return !a.startedAt && (a.scheduledAt + kMaxDelay <= now);
+			return tdesktop_emoji_interactions_stale(
+				a.scheduledAt, a.startedAt, now);
 		});
 		if (j == begin(animations)) {
 			i = map.erase(i);
@@ -265,11 +268,17 @@ auto EmojiInteractions::checkAnimations(
 		for (auto &animation : animations) {
 			if (animation.startedAt) {
 				lastStartedAt = animation.startedAt;
-			} else if (!animation.media->loaded()) {
+				continue;
+			}
+			if (!animation.media->loaded()) {
 				animation.media->checkStickerLarge();
 				waitingForDownload = true;
 				break;
-			} else if (!lastStartedAt || lastStartedAt + kMinDelay <= now) {
+			}
+			const auto at = tdesktop_emoji_interactions_play_at(
+				lastStartedAt,
+				now);
+			if (at == now) {
 				animation.startedAt = now;
 				_playRequests.fire({
 					animation.emoticon,
@@ -278,11 +287,10 @@ auto EmojiInteractions::checkAnimations(
 					animation.scheduledAt,
 					animation.incoming,
 				});
-				break;
 			} else {
-				nearest = std::min(nearest, lastStartedAt + kMinDelay);
-				break;
+				nearest = std::min(nearest, at);
 			}
+			break;
 		}
 		++i;
 	}
@@ -299,20 +307,26 @@ void EmojiInteractions::sendAccumulatedOutgoing(
 	Expects(!animations.empty());
 
 	const auto firstStartedAt = animations.front().startedAt;
-	const auto intervalEnd = firstStartedAt + kAccumulateDelay;
+	const auto intervalEnd = tdesktop_emoji_interactions_batch_end(
+		firstStartedAt);
 	if (intervalEnd > now) {
 		return;
 	}
 	const auto from = begin(animations);
 	const auto till = ranges::find_if(animations, [&](const auto &animation) {
-		return !animation.startedAt || (animation.startedAt >= intervalEnd);
+		return !tdesktop_emoji_interactions_in_batch(
+			animation.startedAt, intervalEnd);
 	});
 	auto bunch = EmojiInteractionsBunch();
 	bunch.interactions.reserve(till - from);
 	for (const auto &animation : ranges::make_subrange(from, till)) {
+		const auto single = tdesktop_emoji_interactions_batch_entry(
+			animation.index,
+			animation.startedAt,
+			firstStartedAt);
 		bunch.interactions.push_back({
-			.index = animation.index + 1,
-			.time = (animation.startedAt - firstStartedAt) / 1000.,
+			.index = single.index,
+			.time = single.time,
 		});
 	}
 	if (bunch.interactions.empty()) {
@@ -333,7 +347,8 @@ void EmojiInteractions::sendAccumulatedOutgoing(
 		if (sent.lastRequestId == requestId) {
 			sent.lastDoneReceivedAt = crl::now();
 			if (!_checkTimer.isActive()) {
-				_checkTimer.callOnce(kAcceptSeenSinceRequest);
+				_checkTimer.callOnce(
+					tdesktop_emoji_interactions_sent_delay());
 			}
 		}
 	}).send();
@@ -348,8 +363,8 @@ void EmojiInteractions::clearAccumulatedIncoming(
 
 	const auto from = begin(animations);
 	const auto till = ranges::find_if(animations, [&](const auto &animation) {
-		return !animation.startedAt
-			|| (animation.startedAt + kMinDelay) > now;
+		return !tdesktop_emoji_interactions_expired_incoming(
+			animation.startedAt, now);
 	});
 	animations.erase(from, till);
 }
@@ -363,7 +378,9 @@ auto EmojiInteractions::checkAccumulated(crl::time now) -> CheckResult {
 			i = _outgoing.erase(i);
 			continue;
 		} else if (const auto firstStartedAt = animations.front().startedAt) {
-			nearest = std::min(nearest, firstStartedAt + kAccumulateDelay);
+			nearest = std::min(
+				nearest,
+				tdesktop_emoji_interactions_batch_end(firstStartedAt));
 			Assert(nearest > now);
 		}
 		++i;
@@ -376,7 +393,9 @@ auto EmojiInteractions::checkAccumulated(crl::time now) -> CheckResult {
 			continue;
 		} else {
 			// Doesn't really matter when, just clear them finally.
-			nearest = std::min(nearest, now + kAccumulateDelay);
+			nearest = std::min(
+				nearest,
+				tdesktop_emoji_interactions_batch_end(now));
 		}
 		++i;
 	}
@@ -388,7 +407,9 @@ auto EmojiInteractions::checkAccumulated(crl::time now) -> CheckResult {
 			continue;
 		} else {
 			// Doesn't really matter when, just clear them finally.
-			nearest = std::min(nearest, now + kAccumulateDelay);
+			nearest = std::min(
+				nearest,
+				tdesktop_emoji_interactions_batch_end(now));
 		}
 		++i;
 	}
@@ -408,11 +429,14 @@ void EmojiInteractions::check(crl::time now) {
 	const auto result = Combine(result1, result2);
 	if (result.nextCheckAt < kTimeNever) {
 		Assert(result.nextCheckAt > now);
-		_checkTimer.callOnce(result.nextCheckAt - now);
-	} else if (!_playStarted.empty()) {
-		_checkTimer.callOnce(kAccumulateSeenRequests);
-	} else if (!_playsSent.empty()) {
-		_checkTimer.callOnce(kAcceptSeenSinceRequest);
+	}
+	const auto delay = tdesktop_emoji_interactions_delay(
+		result.nextCheckAt,
+		now,
+		!_playStarted.empty(),
+		!_playsSent.empty());
+	if (result.nextCheckAt < kTimeNever || delay) {
+		_checkTimer.callOnce(delay);
 	}
 	setWaitingForDownload(result.waitingForDownload);
 }
@@ -421,7 +445,7 @@ void EmojiInteractions::checkSeenRequests(crl::time now) {
 	for (auto i = begin(_playStarted); i != end(_playStarted);) {
 		auto &animations = i->second;
 		for (auto j = begin(animations); j != end(animations);) {
-			if (j->second + kAccumulateSeenRequests <= now) {
+			if (tdesktop_emoji_interactions_seen_expired(j->second, now)) {
 				j = animations.erase(j);
 			} else {
 				++j;
@@ -440,7 +464,7 @@ void EmojiInteractions::checkSentRequests(crl::time now) {
 		auto &animations = i->second;
 		for (auto j = begin(animations); j != end(animations);) {
 			const auto last = j->second.lastDoneReceivedAt;
-			if (last && last + kAcceptSeenSinceRequest <= now) {
+			if (tdesktop_emoji_interactions_sent_expired(last, now)) {
 				j = animations.erase(j);
 			} else {
 				++j;
@@ -474,7 +498,8 @@ void EmojiInteractions::playStarted(not_null<PeerData*> peer, QString emoji) {
 	auto &map = _playStarted[peer];
 	const auto i = map.find(emoji);
 	const auto now = crl::now();
-	if (i != end(map) && now - i->second < kAccumulateSeenRequests) {
+	if (i != end(map)
+		&& tdesktop_emoji_interactions_seen_repeated(i->second, now)) {
 		return;
 	}
 	_session->api().request(MTPmessages_SetTyping(
@@ -485,7 +510,7 @@ void EmojiInteractions::playStarted(not_null<PeerData*> peer, QString emoji) {
 	)).send();
 	map[emoji] = now;
 	if (!_checkTimer.isActive()) {
-		_checkTimer.callOnce(kAccumulateSeenRequests);
+		_checkTimer.callOnce(tdesktop_emoji_interactions_seen_delay());
 	}
 }
 
@@ -498,7 +523,7 @@ EmojiInteractionsBunch EmojiInteractions::Parse(const QByteArray &json) {
 	}
 	const auto root = document.object();
 	const auto version = root.value("v").toInt();
-	if (version != kJsonVersion) {
+	if (version != tdesktop_emoji_interactions_json_version()) {
 		LOG(("API Error: Bad interactions version: %1").arg(version));
 		return {};
 	}
@@ -511,15 +536,16 @@ EmojiInteractionsBunch EmojiInteractions::Parse(const QByteArray &json) {
 	for (const auto interaction : actions) {
 		const auto object = interaction.toObject();
 		const auto index = object.value("i").toInt();
-		if (index < 1 || index > 10) {
+		if (!tdesktop_emoji_interactions_valid_index(index)) {
 			LOG(("API Error: Bad interaction index: %1").arg(index));
 			return {};
 		}
 		const auto time = object.value("t").toDouble();
-		if (time < 0.
-			|| time > 1.
-			|| (!result.interactions.empty()
-				&& time <= result.interactions.back().time)) {
+		const auto hasLast = !result.interactions.empty();
+		if (!tdesktop_emoji_interactions_valid_time(
+				time,
+				hasLast,
+				hasLast ? result.interactions.back().time : 0.)) {
 			LOG(("API Error: Bad interaction time: %1").arg(time));
 			continue;
 		}
@@ -538,7 +564,7 @@ QByteArray EmojiInteractions::ToJson(const EmojiInteractionsBunch &bunch) {
 		});
 	}
 	return QJsonDocument(QJsonObject{
-		{ "v", kJsonVersion },
+		{ "v", tdesktop_emoji_interactions_json_version() },
 		{ "a", std::move(list) },
 	}).toJson(QJsonDocument::Compact);
 }

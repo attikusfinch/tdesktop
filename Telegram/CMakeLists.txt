@@ -364,6 +364,7 @@ PRIVATE
     boxes/auto_download_box.h
     boxes/background_box.cpp
     boxes/background_box.h
+    boxes/background_box_bridge.h
     boxes/background_preview_box.cpp
     boxes/background_preview_box.h
     boxes/background_preview_box_bridge.h
@@ -588,6 +589,7 @@ PRIVATE
     chat_helpers/bot_keyboard.h
     chat_helpers/emoji_interactions.cpp
     chat_helpers/emoji_interactions.h
+    chat_helpers/emoji_interactions_bridge.h
     chat_helpers/emoji_keywords.cpp
     chat_helpers/emoji_keywords.h
     chat_helpers/emoji_keywords_rust.h
