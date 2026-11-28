@@ -1,4 +1,4 @@
-use super::{borrowed, Bytes, Write};
+use super::{append_close_tag, borrowed, open_div, text_div, Bytes, Write};
 use std::ffi::c_void;
 
 #[repr(C)]
@@ -9,11 +9,12 @@ pub struct PollRow {
 }
 
 #[repr(C)]
-pub struct PollRowTags {
-    answer_open: Bytes,
-    answer_close: Bytes,
-    total_open: Bytes,
-    total_close: Bytes,
+pub struct PollCard {
+    title: Bytes,
+    note: Bytes,
+    depth: usize,
+    total_votes: i32,
+    show_total: bool,
 }
 
 fn append_votes(output: &mut Vec<u8>, votes: i32) {
@@ -26,21 +27,30 @@ fn append_votes(output: &mut Vec<u8>, votes: i32) {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn tg_export_html_poll_rows(
+pub unsafe extern "C" fn tg_export_html_poll_card(
     rows: *const PollRow,
     count: usize,
-    tags: &PollRowTags,
-    total_votes: i32,
+    card: &PollCard,
     context: *mut c_void,
     write: Write,
 ) {
     let rows = unsafe { borrowed(rows, count) };
-    let answer_open = unsafe { tags.answer_open.read() };
-    let answer_close = unsafe { tags.answer_close.read() };
-    let total_open = unsafe { tags.total_open.read() };
     let mut output = Vec::new();
+    let depth = card.depth;
+    let body_depth = depth + 2;
+    open_div(&mut output, b"media_wrap clearfix", depth);
+    open_div(&mut output, b"media_poll", depth + 1);
+    open_div(&mut output, b"question bold", body_depth);
+    output.extend_from_slice(unsafe { card.title.read() });
+    append_close_tag(&mut output, b"</div>\n", body_depth);
+    text_div(
+        &mut output,
+        b"details",
+        unsafe { card.note.read() },
+        body_depth,
+    );
     for row in rows {
-        output.extend_from_slice(answer_open);
+        open_div(&mut output, b"answer", body_depth);
         output.extend_from_slice(b"- ");
         output.extend_from_slice(unsafe { row.text.read() });
         if row.votes != 0 {
@@ -51,12 +61,14 @@ pub unsafe extern "C" fn tg_export_html_poll_rows(
             }
             output.extend_from_slice(b"</span>");
         }
-        output.extend_from_slice(answer_close);
+        append_close_tag(&mut output, b"</div>\n", body_depth);
     }
-    if !total_open.is_empty() {
-        output.extend_from_slice(total_open);
-        append_votes(&mut output, total_votes);
-        output.extend_from_slice(unsafe { tags.total_close.read() });
+    if card.show_total {
+        open_div(&mut output, b"total details\t", body_depth);
+        append_votes(&mut output, card.total_votes);
+        append_close_tag(&mut output, b"</div>\n", body_depth);
     }
+    append_close_tag(&mut output, b"</div>\n", depth + 1);
+    append_close_tag(&mut output, b"</div>\n", depth);
     unsafe { write(context, output.as_ptr(), output.len()) };
 }

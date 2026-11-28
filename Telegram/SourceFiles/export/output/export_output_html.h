@@ -26,6 +26,7 @@ struct EmbedPostInput;
 struct ListInput;
 struct ListItemInput;
 struct ProseBlock;
+struct RichLinkMarkup;
 struct RichFigure;
 } // namespace HtmlRust
 
@@ -39,6 +40,7 @@ public:
 	[[nodiscard]] QByteArray pushPageShell(const QByteArray &base);
 	[[nodiscard]] QByteArray pushProseBlock(const HtmlRust::ProseBlock &block);
 	[[nodiscard]] QByteArray pushRichFigure(const HtmlRust::RichFigure &figure);
+	[[nodiscard]] QByteArray pushRichLink(const HtmlRust::RichLinkMarkup &input);
 	[[nodiscard]] QByteArray pushRichButton(
 		const QByteArray &tag,
 		const HtmlRust::ButtonInput &input,

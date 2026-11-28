@@ -37,6 +37,7 @@ mod rich_dates;
 mod rich_emoji;
 mod rich_figures;
 mod rich_leaves;
+mod rich_links;
 mod service_rows;
 mod sessions;
 mod tables;
