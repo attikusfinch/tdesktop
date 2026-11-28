@@ -208,6 +208,7 @@ PRIVATE
     editor/editor_audio_menu.h
     editor/editor_crop.cpp
     editor/editor_crop.h
+    editor/editor_crop_rust.h
     editor/editor_enhance.cpp
     editor/editor_enhance.h
     editor/editor_enhance_indicator.cpp
@@ -225,6 +226,8 @@ PRIVATE
     editor/photo_editor_inner_common.h
     editor/editor_round_record_button.cpp
     editor/editor_round_record_button.h
+    editor/editor_shape_rust.h
+    editor/editor_strokes_rust.h
     editor/scene/scene.cpp
     editor/scene/scene.h
     editor/scene/scene_item_animated.cpp

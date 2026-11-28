@@ -7,6 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
+#include "editor/editor_strokes_rust.h"
 #include "editor/photo_editor_inner_common.h"
 #include "ui/painter.h"
 
@@ -56,33 +57,25 @@ protected:
 		const QPainterPath &,
 		Qt::ItemSelectionMode) const override;
 private:
-	struct StrokePoint {
-		QPointF pos;
-		float64 pressure = 1.0;
-		int64 time = 0;
-	};
-
 	void preparePixmap();
 	void releasePixmap();
 	void computeContentRect(const QPointF &p);
 	void addStrokePoint(const QPointF &point, int64 time);
 	void drawIncrementalStroke();
 	void drawArrowHead();
-	std::vector<StrokePoint> smoothStroke(
-		const std::vector<StrokePoint> &points) const;
 	void renderSegment(
-		const std::vector<StrokePoint> &points,
-		int startIdx);
+		const std::vector<Strokes::Sample> &points,
+		int startIdx,
+		float64 avgPressure);
 	[[nodiscard]] float64 strokeWidth(float64 pressure) const;
 	[[nodiscard]] QColor strokeColor() const;
 	[[nodiscard]] float64 arrowHeadLength() const;
 
 	bool _drawing = false;
 	bool _dragging = false;
-	std::vector<StrokePoint> _currentStroke;
+	std::vector<Strokes::Sample> _currentStroke;
 	int _lastRenderedIndex = 0;
 	float64 _zoom = 1.0;
-	int64 _lastPointTime = 0;
 
 	std::unique_ptr<PainterHighQualityEnabler> _hq;
 	std::unique_ptr<Painter> _p;

@@ -17,13 +17,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace Editor {
 namespace {
 
-constexpr auto kMinPointDistanceBase = 2.0;
-constexpr auto kMaxPointDistance = 15.0;
-constexpr auto kSmoothingStrength = 0.5;
 constexpr auto kSegmentOverlap = 3;
 constexpr auto kOriginStartJumpRatio = 0.25;
-constexpr auto kHalfStrength = kSmoothingStrength / 2.0;
-constexpr auto kInvStrength = 1.0 - kSmoothingStrength;
 
 [[nodiscard]] float64 PointDistance(const QPointF &a, const QPointF &b) {
 	const auto dx = a.x() - b.x();
@@ -33,6 +28,10 @@ constexpr auto kInvStrength = 1.0 - kSmoothingStrength;
 
 [[nodiscard]] bool IsValidPoint(const QPointF &point) {
 	return std::isfinite(point.x()) && std::isfinite(point.y());
+}
+
+[[nodiscard]] QPointF ToPoint(const Strokes::Point &point) {
+	return QPointF(point.x, point.y);
 }
 
 } // namespace
@@ -102,54 +101,18 @@ void ItemCanvas::computeContentRect(const QPointF &p) {
 		return;
 	}
 	const auto canvas = drawableRect();
-	const auto contentLeft = std::max(canvas.left(), _contentRect.x());
-	const auto contentTop = std::max(canvas.top(), _contentRect.y());
-	const auto contentRight = contentLeft + _contentRect.width();
-	const auto contentBottom = contentTop + _contentRect.height();
+	auto result = Strokes::Bounds();
+	Strokes::tg_editor_stroke_expand_bounds(
+		{ canvas.left(), canvas.top(), canvas.right(), canvas.bottom() },
+		{ _contentRect.x(), _contentRect.y(),
+			_contentRect.width(), _contentRect.height() },
+		{ _brushMargins.left(), _brushMargins.top(),
+			_brushMargins.right(), _brushMargins.bottom() },
+		{ p.x(), p.y() },
+		&result);
 	_contentRect = QRectF(
-		QPointF(
-			std::clamp(
-				p.x() - _brushMargins.left(),
-				canvas.left(),
-				contentLeft),
-			std::clamp(
-				p.y() - _brushMargins.top(),
-				canvas.top(),
-				contentTop)),
-		QPointF(
-			std::clamp(
-				p.x() + _brushMargins.right(),
-				std::min(contentRight, canvas.right()),
-				canvas.right()),
-			std::clamp(
-				p.y() + _brushMargins.bottom(),
-				std::min(contentBottom, canvas.bottom()),
-				canvas.bottom())));
-}
-
-std::vector<ItemCanvas::StrokePoint> ItemCanvas::smoothStroke(
-		const std::vector<StrokePoint> &points) const {
-	if (points.size() < 4) {
-		return points;
-	}
-	auto result = std::vector<StrokePoint>();
-	result.reserve(points.size());
-	result.push_back(points[0]);
-	result.push_back(points[1]);
-	for (auto i = 2; i < int(points.size()) - 1; ++i) {
-		const auto &prev = points[i - 1].pos;
-		const auto &curr = points[i].pos;
-		const auto &next = points[i + 1].pos;
-		const auto smoothed = curr * kInvStrength
-			+ (prev + next) * kHalfStrength;
-		result.push_back({
-			.pos = smoothed,
-			.pressure = points[i].pressure,
-			.time = points[i].time,
-		});
-	}
-	result.push_back(points.back());
-	return result;
+		QPointF(result.left, result.top),
+		QPointF(result.right, result.bottom));
 }
 
 float64 ItemCanvas::strokeWidth(float64 pressure) const {
@@ -179,23 +142,24 @@ float64 ItemCanvas::arrowHeadLength() const {
 }
 
 void ItemCanvas::renderSegment(
-		const std::vector<StrokePoint> &points,
-		int startIdx) {
+		const std::vector<Strokes::Sample> &points,
+		int startIdx,
+		float64 avgPressure) {
 	if (points.size() < 2 || startIdx >= int(points.size()) - 1) {
 		return;
 	}
-	if (!IsValidPoint(points.back().pos)) {
+	if (!IsValidPoint(ToPoint(points.back().position))) {
 		return;
 	}
 	auto path = QPainterPath();
 	const auto effectiveStart = std::max(0, startIdx);
-	if (!IsValidPoint(points[effectiveStart].pos)) {
+	if (!IsValidPoint(ToPoint(points[effectiveStart].position))) {
 		return;
 	}
-	path.moveTo(points[effectiveStart].pos);
+	path.moveTo(ToPoint(points[effectiveStart].position));
 	for (auto i = effectiveStart; i < int(points.size()) - 1; ++i) {
-		const auto &p0 = points[i].pos;
-		const auto &p1 = points[i + 1].pos;
+		const auto p0 = ToPoint(points[i].position);
+		const auto p1 = ToPoint(points[i + 1].position);
 		if (!IsValidPoint(p0) || !IsValidPoint(p1)) {
 			return;
 		}
@@ -209,17 +173,7 @@ void ItemCanvas::renderSegment(
 			path.quadTo(p0, ctrl);
 		}
 	}
-	path.lineTo(points.back().pos);
-	const auto count = points.size() - std::max(0, startIdx);
-	const auto avgPressure = count > 0
-		? std::accumulate(
-			points.begin() + std::max(0, startIdx),
-			points.end(),
-			0.0,
-			[](float64 sum, const StrokePoint &p) {
-				return sum + p.pressure;
-			}) / count
-		: 1.0;
+	path.lineTo(ToPoint(points.back().position));
 	const auto width = strokeWidth(avgPressure);
 	auto stroker = QPainterPathStroker();
 	stroker.setWidth(width);
@@ -245,20 +199,20 @@ void ItemCanvas::drawIncrementalStroke() {
 	const auto startIdx = std::max(
 		0,
 		_lastRenderedIndex - kSegmentOverlap);
-	auto segment = std::vector<StrokePoint>(
+	auto segment = std::vector<Strokes::Sample>(
 		_currentStroke.begin() + startIdx,
 		_currentStroke.end());
 	if (segment.size() < 2) {
 		return;
 	}
-	if (segment.size() >= 4) {
-		for (auto i = 0; i < 2; ++i) {
-			segment = smoothStroke(segment);
-		}
-	}
-	renderSegment(
-		segment,
-		std::min(kSegmentOverlap, int(segment.size()) - 1));
+	const auto renderStart = std::min(
+		kSegmentOverlap,
+		int(segment.size()) - 1);
+	const auto avgPressure = Strokes::tg_editor_stroke_smooth(
+		segment.data(),
+		segment.size(),
+		renderStart);
+	renderSegment(segment, renderStart, avgPressure);
 	_lastRenderedIndex = std::max(
 		0,
 		int(_currentStroke.size()) - kSegmentOverlap);
@@ -271,12 +225,12 @@ void ItemCanvas::drawArrowHead() {
 	if (_currentStroke.size() < 2) {
 		return;
 	}
-	const auto tip = _currentStroke.back().pos;
+	const auto tip = ToPoint(_currentStroke.back().position);
 	const auto minDistance = _brushData.size
 		* st::photoEditorArrowHeadMinDistanceFactor;
-	auto base = _currentStroke.front().pos;
+	auto base = ToPoint(_currentStroke.front().position);
 	for (auto i = int(_currentStroke.size()) - 2; i >= 0; --i) {
-		const auto &p = _currentStroke[i].pos;
+		const auto p = ToPoint(_currentStroke[i].position);
 		if (PointDistance(tip, p) >= minDistance) {
 			base = p;
 			break;
@@ -321,62 +275,48 @@ void ItemCanvas::addStrokePoint(const QPointF &point, int64 time) {
 	if (!IsValidPoint(point)) {
 		return;
 	}
+	const auto sample = Strokes::Sample{
+		.position = { point.x(), point.y() },
+		.pressure = 1.0,
+		.time = time,
+	};
 	if ((_currentStroke.size() == 1)
-		&& (_currentStroke.front().pos == QPointF())
+		&& (ToPoint(_currentStroke.front().position) == QPointF())
 		&& (point != QPointF())) {
 		if (const auto currentScene = scene()) {
 			const auto size = currentScene->sceneRect().size();
 			const auto maxStartJump = std::max(size.width(), size.height())
 				* kOriginStartJumpRatio;
-			if (PointDistance(_currentStroke.front().pos, point)
+			if (PointDistance(ToPoint(_currentStroke.front().position), point)
 				> maxStartJump) {
-				_currentStroke.front() = {
-					.pos = point,
-					.pressure = 1.0,
-					.time = time,
-				};
-				_lastPointTime = time;
+				_currentStroke.front() = sample;
 				_contentRect = QRectF(point, point) + _brushMargins;
 				return;
 			}
 		}
 	}
 	if (!_currentStroke.empty()) {
-		const auto distance = PointDistance(
-			point,
-			_currentStroke.back().pos);
-		const auto minDistance = (_zoom > 1.0)
-			? (kMinPointDistanceBase / _zoom)
-			: (kMinPointDistanceBase * _zoom);
-		if (distance < minDistance) {
+		const auto last = _currentStroke.back();
+		const auto steps = Strokes::tg_editor_stroke_steps(
+			last.position,
+			sample.position,
+			_zoom);
+		if (!steps) {
 			return;
 		}
-		const auto maxDistance = (_zoom > 1.0)
-			? (kMaxPointDistance / _zoom)
-			: kMaxPointDistance;
-		if (distance > maxDistance) {
-			const auto steps = int(std::ceil(distance / maxDistance));
-			const auto lastPos = _currentStroke.back().pos;
-			const auto lastPressure = _currentStroke.back().pressure;
-			for (auto i = 1; i < steps; ++i) {
-				const auto t = float64(i) / steps;
-				const auto interpolated = lastPos * (1.0 - t) + point * t;
-				const auto interpTime = _lastPointTime
-					+ int64((time - _lastPointTime) * t);
-				_currentStroke.push_back({
-					.pos = interpolated,
-					.pressure = lastPressure,
-					.time = interpTime,
-				});
-			}
+		if (steps > 1) {
+			const auto offset = _currentStroke.size();
+			_currentStroke.resize(offset + steps);
+			Strokes::tg_editor_stroke_resample(
+				last,
+				sample,
+				_currentStroke.data() + offset,
+				steps);
+			computeContentRect(point);
+			return;
 		}
 	}
-	_currentStroke.push_back({
-		.pos = point,
-		.pressure = 1.0,
-		.time = time,
-	});
-	_lastPointTime = time;
+	_currentStroke.push_back(sample);
 	computeContentRect(point);
 }
 
@@ -392,7 +332,6 @@ void ItemCanvas::handleMousePressEvent(
 	_contentRect = QRectF();
 	_currentStroke.clear();
 	_lastRenderedIndex = 0;
-	_lastPointTime = 0;
 	const auto now = crl::now();
 	addStrokePoint(_lastPoint, now);
 	_contentRect = QRectF(_lastPoint, _lastPoint) + _brushMargins;
@@ -451,7 +390,6 @@ void ItemCanvas::handleMouseReleaseEvent(
 	}
 	_currentStroke.clear();
 	_lastRenderedIndex = 0;
-	_lastPointTime = 0;
 	_currentPath = QPainterPath();
 	releasePixmap();
 	update();
@@ -500,7 +438,6 @@ void ItemCanvas::cancelDrawing() {
 	_dragging = false;
 	_currentStroke.clear();
 	_lastRenderedIndex = 0;
-	_lastPointTime = 0;
 	_currentPath = QPainterPath();
 	_contentRect = QRectF();
 	releasePixmap();
