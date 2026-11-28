@@ -957,15 +957,100 @@ QByteArray RichBlockKindToString(Data::RichBlock::Kind kind) {
 	Unexpected("Kind in RichBlock::Kind.");
 }
 
+QByteArray SerializeRichEmbed(
+		RichSerializeContext &context,
+		const Data::RichBlock &data) {
+	auto photo = std::vector<RichJsonField>();
+	if (data.posterPhotoId) {
+		AppendRichPhotoMetadata(
+			photo,
+			FindRichPhoto(context, *data.posterPhotoId),
+			"poster_photo",
+			"poster_photo_skip_reason",
+			"poster_photo_file_size",
+			"poster_photo_width",
+			"poster_photo_height");
+	}
+	const auto photoFields = photo
+		| ranges::views::transform(BorrowRichJsonField)
+		| ranges::to_vector;
+	const auto caption = SerializeRichCaption(context, data.caption);
+	const auto embed = details::JsonEmbed{
+		.url = BorrowOptionalJsonBytes(data.optionalUrl),
+		.html = BorrowOptionalJsonBytes(data.html),
+		.caption = BorrowJsonBytes(caption),
+		.photoFields = photoFields.data(),
+		.photoFieldCount = photoFields.size(),
+		.posterPhotoId = data.posterPhotoId.value_or(0),
+		.width = data.width.value_or(0),
+		.height = data.height.value_or(0),
+		.hasPosterPhoto = data.posterPhotoId.has_value(),
+		.hasWidth = data.width.has_value(),
+		.hasHeight = data.height.has_value(),
+		.fullWidth = data.fullWidth,
+		.allowScrolling = data.allowScrolling,
+	};
+	auto result = QByteArray();
+	details::desktop_export_json_embed(
+		&embed,
+		context.json.nesting.size() - 1,
+		WriteExportJson,
+		&result);
+	return result;
+}
+
+QByteArray SerializeRichEmbedPost(
+		RichSerializeContext &context,
+		const Data::RichBlock &data) {
+	auto photo = std::vector<RichJsonField>();
+	AppendRichPhotoMetadata(
+		photo,
+		FindRichPhoto(context, data.authorPhotoId),
+		"author_photo",
+		"author_photo_skip_reason",
+		"author_photo_file_size",
+		"author_photo_width",
+		"author_photo_height");
+	const auto photoFields = photo
+		| ranges::views::transform(BorrowRichJsonField)
+		| ranges::to_vector;
+	const auto date = LocalIsoDate(data.date);
+	const auto unixtime = QString::number(data.date).toUtf8();
+	const auto blocks = SerializeRichBlocks(context, data.blocks);
+	const auto caption = SerializeRichCaption(context, data.caption);
+	const auto post = details::JsonEmbedPost{
+		.url = BorrowJsonBytes(data.url),
+		.author = BorrowJsonBytes(data.author),
+		.date = BorrowJsonBytes(date),
+		.unixtime = BorrowJsonBytes(unixtime),
+		.blocks = BorrowJsonBytes(blocks),
+		.caption = BorrowJsonBytes(caption),
+		.photoFields = photoFields.data(),
+		.photoFieldCount = photoFields.size(),
+		.webpageId = data.webpageId,
+		.authorPhotoId = data.authorPhotoId,
+	};
+	auto result = QByteArray();
+	details::desktop_export_json_embed_post(
+		&post,
+		context.json.nesting.size() - 1,
+		WriteExportJson,
+		&result);
+	return result;
+}
+
 QByteArray SerializeRichBlock(
 		RichSerializeContext &context,
 		const Data::RichBlock &data) {
 	using Kind = Data::RichBlock::Kind;
 	using ListKind = Data::RichListKind;
 	using QuoteContent = Data::RichQuoteContent;
-	auto values = std::vector<RichJsonField>{
-		{ "type", SerializeString(RichBlockKindToString(data.kind)) },
-	};
+	auto values = std::vector<RichJsonField>();
+	if (data.kind != Kind::Embed && data.kind != Kind::EmbedPost) {
+		values.emplace_back(
+			"type",
+			SerializeString(RichBlockKindToString(data.kind)));
+	}
 	{
 		context.json.nesting.push_back(Context::kObject);
 		const auto guard = gsl::finally([&] {
@@ -1117,75 +1202,9 @@ QByteArray SerializeRichBlock(
 				SerializeRichBlock(context, data.blocks.front()));
 			break;
 		case Kind::Embed:
-			if (data.optionalUrl) {
-				values.emplace_back(
-					"url",
-					SerializeString(*data.optionalUrl));
-			}
-			if (data.html) {
-				values.emplace_back("html", SerializeString(*data.html));
-			}
-			if (data.posterPhotoId) {
-				values.emplace_back(
-					"poster_photo_id",
-					SerializeRichNumberString(*data.posterPhotoId));
-				AppendRichPhotoMetadata(
-					values,
-					FindRichPhoto(context, *data.posterPhotoId),
-					"poster_photo",
-					"poster_photo_skip_reason",
-					"poster_photo_file_size",
-					"poster_photo_width",
-					"poster_photo_height");
-			}
-			if (data.width) {
-				values.emplace_back(
-					"width",
-					Data::NumberToString(*data.width));
-			}
-			if (data.height) {
-				values.emplace_back(
-					"height",
-					Data::NumberToString(*data.height));
-			}
-			values.emplace_back(
-				"full_width",
-				SerializeRichBool(data.fullWidth));
-			values.emplace_back(
-				"allow_scrolling",
-				SerializeRichBool(data.allowScrolling));
-			values.emplace_back(
-				"caption",
-				SerializeRichCaption(context, data.caption));
-			break;
+			return SerializeRichEmbed(context, data);
 		case Kind::EmbedPost:
-			values.emplace_back("url", SerializeString(data.url));
-			values.emplace_back(
-				"webpage_id",
-				SerializeRichNumberString(data.webpageId));
-			values.emplace_back(
-				"author_photo_id",
-				SerializeRichNumberString(data.authorPhotoId));
-			AppendRichPhotoMetadata(
-				values,
-				FindRichPhoto(context, data.authorPhotoId),
-				"author_photo",
-				"author_photo_skip_reason",
-				"author_photo_file_size",
-				"author_photo_width",
-				"author_photo_height");
-			values.emplace_back("author", SerializeString(data.author));
-			values.emplace_back("date", SerializeDate(data.date));
-			values.emplace_back(
-				"date_unixtime",
-				SerializeDateRaw(data.date));
-			values.emplace_back(
-				"blocks",
-				SerializeRichBlocks(context, data.blocks));
-			values.emplace_back(
-				"caption",
-				SerializeRichCaption(context, data.caption));
-			break;
+			return SerializeRichEmbedPost(context, data);
 		case Kind::Collage:
 		case Kind::Slideshow:
 			values.emplace_back(

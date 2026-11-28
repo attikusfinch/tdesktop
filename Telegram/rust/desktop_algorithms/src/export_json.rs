@@ -2,6 +2,7 @@ mod articles;
 mod buttons;
 mod contacts;
 mod documents;
+mod embeds;
 mod giveaways;
 mod keyboards;
 mod lists;
