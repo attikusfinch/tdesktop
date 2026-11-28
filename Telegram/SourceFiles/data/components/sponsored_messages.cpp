@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "data/components/sponsored_messages.h"
 
+#include "data/components/sponsored_messages_bridge.h"
+
 #include "api/api_peer_search.h" // SponsoredSearchResult
 #include "api/api_text_entities.h"
 #include "apiwrap.h"
@@ -30,12 +32,45 @@ namespace Data {
 namespace {
 
 constexpr auto kMs = crl::time(1000);
-constexpr auto kRequestTimeLimit = 5 * 60 * crl::time(1000);
+using ListState = SponsoredMessages::State;
+static_assert(int(ListState::AppendToEnd) == int(SponsoredPlacement::Append));
+static_assert(int(ListState::InjectToMiddle) == int(SponsoredPlacement::Inject));
+static_assert(int(ListState::AppendToTopBar) == int(SponsoredPlacement::TopBar));
 
 const auto kFlaggedPreload = ((MediaPreload*)quintptr(0x01));
 
 [[nodiscard]] bool TooEarlyForRequest(crl::time received) {
-	return (received > 0) && (received + kRequestTimeLimit > crl::now());
+	return tdesktop_sponsored_request_fresh(
+		received,
+		(received > 0) ? crl::now() : 0);
+}
+
+[[nodiscard]] bool RequestBlocked(mtpRequestId pending, crl::time received) {
+	return tdesktop_sponsored_request_blocked(
+		pending != 0,
+		received,
+		(!pending && received > 0) ? crl::now() : 0);
+}
+
+template <typename Entries, typename Predicate>
+[[nodiscard]] auto FindEntry(Entries &entries, Predicate matches) {
+	const auto test = [&](size_t index) {
+		return matches(entries[index]);
+	};
+	const auto index = tdesktop_sponsored_find(
+		entries.size(),
+		&test,
+		[](const void *context, size_t index) {
+			return (*static_cast<const decltype(test)*>(context))(index);
+		});
+	return entries.begin() + index;
+}
+
+template <typename Entries>
+[[nodiscard]] auto FirstUnshown(Entries &entries) {
+	return FindEntry(entries, [](const auto &entry) {
+		return entry.item == nullptr;
+	});
 }
 
 template <typename Fields>
@@ -88,8 +123,10 @@ void SponsoredMessages::clearOldRequests() {
 		while (true) {
 			const auto i = ranges::find_if(requests, [&](const auto &value) {
 				const auto &request = value.second;
-				return !request.requestId
-					&& (request.lastReceived + kRequestTimeLimit <= now);
+				return tdesktop_sponsored_request_expired(
+					request.requestId != 0,
+					request.lastReceived,
+					now);
 			});
 			if (i == end(requests)) {
 				break;
@@ -111,20 +148,23 @@ SponsoredMessages::AppendResult SponsoredMessages::append(
 		return SponsoredMessages::AppendResult::None;
 	}
 	auto &list = it->second;
-	if (list.showedAll
-		|| !TooEarlyForRequest(list.received)
-		|| list.postsBetween) {
+	if (!tdesktop_sponsored_append_allowed(
+			list.showedAll,
+			list.postsBetween,
+			!list.showedAll && TooEarlyForRequest(list.received))) {
 		return SponsoredMessages::AppendResult::None;
 	}
 
-	const auto entryIt = ranges::find_if(list.entries, [](const Entry &e) {
-		return e.item == nullptr;
-	});
-	if (entryIt == end(list.entries)) {
+	const auto entryIt = FirstUnshown(list.entries);
+	const auto found = (entryIt != end(list.entries));
+	const auto action = tdesktop_sponsored_append_action(
+		found,
+		found && entryIt->preload);
+	if (action == SponsoredAppend::Exhausted) {
 		list.showedAll = true;
-		return SponsoredMessages::AppendResult::None;
-	} else if (entryIt->preload) {
-		return SponsoredMessages::AppendResult::MediaLoading;
+		return AppendResult::None;
+	} else if (action == SponsoredAppend::Loading) {
+		return AppendResult::MediaLoading;
 	}
 	entryIt->item.reset(history->addSponsoredMessage(
 		entryIt->itemFullId.msg,
@@ -147,14 +187,15 @@ void SponsoredMessages::inject(
 		return;
 	}
 	auto &list = it->second;
-	if (!list.postsBetween || (list.entries.size() == list.injectedCount)) {
+	if (!tdesktop_sponsored_inject_allowed(
+			list.postsBetween,
+			list.entries.size(),
+			list.injectedCount)) {
 		return;
 	}
 
 	while (true) {
-		const auto entryIt = ranges::find_if(list.entries, [](const auto &e) {
-			return e.item == nullptr;
-		});
+		const auto entryIt = FirstUnshown(list.entries);
 		if (entryIt == end(list.entries)) {
 			list.showedAll = true;
 			return;
@@ -173,9 +214,6 @@ void SponsoredMessages::inject(
 			return;
 		}
 
-		auto summaryBetween = 0;
-		auto summaryHeight = 0;
-
 		using BlockPtr = std::unique_ptr<HistoryBlock>;
 		using ViewPtr = std::unique_ptr<HistoryView::Element>;
 		auto blockIt = ranges::find(
@@ -189,34 +227,39 @@ void SponsoredMessages::inject(
 			return (*blockIt)->messages;
 		};
 		auto lastViewIt = ranges::find(messages(), lastView, &ViewPtr::get);
-		auto appendAtLeastToEnd = false;
-		while ((summaryBetween < list.postsBetween)
-			|| (summaryHeight < betweenHeight)) {
-			lastViewIt++;
+		auto advance = [&](std::int32_t *height) {
+			++lastViewIt;
 			if (lastViewIt == end(messages())) {
-				blockIt++;
-				if (blockIt != end(history->blocks)) {
-					lastViewIt = begin(messages());
-				} else {
-					if (!list.injectedCount) {
-						appendAtLeastToEnd = true;
-						break;
-					}
-					return;
+				++blockIt;
+				if (blockIt == end(history->blocks)) {
+					return false;
 				}
+				lastViewIt = begin(messages());
 			}
-			summaryBetween++;
-			const auto viewHeight = (*lastViewIt)->height();
-			summaryHeight += viewHeight
-				? viewHeight
-				: (*lastViewIt)->resizeGetHeight(fallbackWidth);
+			const auto view = lastViewIt->get();
+			const auto current = view->height();
+			*height = current ? current : view->resizeGetHeight(fallbackWidth);
+			return true;
+		};
+		// Measure only the views visited by the placement walk. Resizing a
+		// view can call back into history, so read the list fields in the walk.
+		const auto position = tdesktop_sponsored_position(
+			&list.postsBetween,
+			betweenHeight,
+			&list.injectedCount,
+			&advance,
+			[](void *context, std::int32_t *height) {
+				return (*static_cast<decltype(advance)*>(context))(height);
+			});
+		if (position == SponsoredPosition::Unavailable) {
+			return;
 		}
 		// SponsoredMessages::Details can be requested within
 		// the constructor of HistoryItem, so itemFullId is used as a key.
 		entryIt->itemFullId = FullMsgId(
 			history->peer->id,
 			_session->data().nextLocalMessageId());
-		if (appendAtLeastToEnd) {
+		if (position == SponsoredPosition::End) {
 			entryIt->item.reset(history->addSponsoredMessage(
 				entryIt->itemFullId.msg,
 				entryIt->sponsored.from,
@@ -251,9 +294,7 @@ auto SponsoredMessages::injectState(not_null<History*> history)
 	if (!list.postsBetween) {
 		return std::nullopt;
 	}
-	const auto entryIt = ranges::find_if(list.entries, [](const Entry &e) {
-		return e.item == nullptr;
-	});
+	const auto entryIt = FirstUnshown(list.entries);
 	if (entryIt == end(list.entries)) {
 		if (!list.entries.empty()) {
 			list.showedAll = true;
@@ -280,9 +321,7 @@ HistoryItem *SponsoredMessages::injectItem(
 	if (!list.postsBetween) {
 		return nullptr;
 	}
-	const auto entryIt = ranges::find_if(list.entries, [](const Entry &e) {
-		return e.item == nullptr;
-	});
+	const auto entryIt = FirstUnshown(list.entries);
 	if (entryIt == end(list.entries)) {
 		return nullptr;
 	}
@@ -329,7 +368,7 @@ void SponsoredMessages::request(not_null<History*> history, Fn<void()> done) {
 		return;
 	}
 	auto &request = _requests[history];
-	if (request.requestId || TooEarlyForRequest(request.lastReceived)) {
+	if (RequestBlocked(request.requestId, request.lastReceived)) {
 		return;
 	}
 	{
@@ -340,7 +379,7 @@ void SponsoredMessages::request(not_null<History*> history, Fn<void()> done) {
 			const auto proj = [](const Entry &e) {
 				return e.item != nullptr;
 			};
-			if (ranges::any_of(list.entries, proj)) {
+			if (FindEntry(list.entries, proj) != end(list.entries)) {
 				return;
 			}
 		}
@@ -373,9 +412,10 @@ void SponsoredMessages::requestForVideo(
 	auto &request = _requestsForVideo[peer];
 	if (TooEarlyForRequest(request.lastReceived)) {
 		auto prepared = prepareForVideo(peer);
-		if (prepared.list.empty()
-			|| prepared.state.itemIndex < prepared.list.size()
-			|| prepared.state.leftTillShow > 0) {
+		if (tdesktop_sponsored_video_cached(
+				prepared.list.size(),
+				static_cast<size_t>(prepared.state.itemIndex),
+				prepared.state.leftTillShow)) {
 			done(std::move(prepared));
 			return;
 		}
@@ -392,7 +432,7 @@ void SponsoredMessages::requestForVideo(
 			const auto proj = [](const Entry &e) {
 				return e.item != nullptr;
 			};
-			if (ranges::any_of(list.entries, proj)) {
+			if (FindEntry(list.entries, proj) != end(list.entries)) {
 				return;
 			}
 		}
@@ -439,7 +479,7 @@ void SponsoredMessages::parse(
 	request.lastReceived = crl::now();
 	request.requestId = 0;
 	if (!_clearTimer.isActive()) {
-		_clearTimer.callOnce(kRequestTimeLimit * 2);
+		_clearTimer.callOnce(tdesktop_sponsored_request_interval() * 2);
 	}
 
 	list.match([&](const MTPDmessages_sponsoredMessages &data) {
@@ -450,14 +490,13 @@ void SponsoredMessages::parse(
 		auto &list = _data.emplace(history).first->second;
 		list.entries.clear();
 		list.received = crl::now();
-		if (const auto postsBetween = data.vposts_between()) {
+		const auto postsBetween = data.vposts_between();
+		if (postsBetween) {
 			list.postsBetween = postsBetween->v;
-			list.state = State::InjectToMiddle;
-		} else {
-			list.state = history->peer->isChannel()
-				? State::AppendToEnd
-				: State::AppendToTopBar;
 		}
+		list.state = static_cast<State>(tdesktop_sponsored_placement(
+			bool(postsBetween),
+			!postsBetween && history->peer->isChannel()));
 		for (const auto &message : messages) {
 			append([=] {
 				return &_data[history].entries;
@@ -474,7 +513,7 @@ void SponsoredMessages::parseForVideo(
 	request.lastReceived = crl::now();
 	request.requestId = 0;
 	if (!_clearTimer.isActive()) {
-		_clearTimer.callOnce(kRequestTimeLimit * 2);
+		_clearTimer.callOnce(tdesktop_sponsored_request_interval() * 2);
 	}
 
 	list.match([&](const MTPDmessages_sponsoredMessages &data) {
@@ -544,7 +583,7 @@ rpl::producer<> SponsoredMessages::itemRemoved(const FullMsgId &fullId) {
 		return rpl::never<>();
 	}
 	auto &list = it->second;
-	const auto entryIt = ranges::find_if(list.entries, [&](const Entry &e) {
+	const auto entryIt = FindEntry(list.entries, [&](const Entry &e) {
 		return e.itemFullId == fullId;
 	});
 	if (entryIt == end(list.entries)) {
@@ -650,7 +689,9 @@ void SponsoredMessages::append(
 
 	const auto preloaded = [=] {
 		const auto list = entries();
-		const auto j = ranges::find(*list, itemId, &Entry::itemFullId);
+		const auto j = FindEntry(*list, [&](const Entry &entry) {
+			return entry.itemFullId == itemId;
+		});
 		if (j == end(*list)) {
 			return;
 		}
@@ -710,7 +751,7 @@ const SponsoredMessages::Entry *SponsoredMessages::find(
 		return nullptr;
 	}
 	const auto &list = it->second;
-	const auto entryIt = ranges::find_if(list.entries, [&](const Entry &e) {
+	const auto entryIt = FindEntry(list.entries, [&](const Entry &e) {
 		return e.itemFullId == fullId;
 	});
 	if (entryIt == end(list.entries)) {
@@ -729,7 +770,7 @@ void SponsoredMessages::view(const FullMsgId &fullId) {
 
 void SponsoredMessages::view(const QByteArray &randomId) {
 	auto &request = _viewRequests[randomId];
-	if (request.requestId || TooEarlyForRequest(request.lastReceived)) {
+	if (RequestBlocked(request.requestId, request.lastReceived)) {
 		return;
 	}
 	request.requestId = _session->api().request(
@@ -792,10 +833,11 @@ void SponsoredMessages::clicked(
 		bool isMedia,
 		bool isFullscreen) {
 	using Flag = MTPmessages_ClickSponsoredMessage::Flag;
+	const auto flags = tdesktop_sponsored_click_flags(isMedia, isFullscreen);
 	_session->api().request(MTPmessages_ClickSponsoredMessage(
 		MTP_flags(Flag(0)
-			| (isMedia ? Flag::f_media : Flag(0))
-			| (isFullscreen ? Flag::f_fullscreen : Flag(0))),
+			| ((flags & 1) ? Flag::f_media : Flag(0))
+			| ((flags & 2) ? Flag::f_fullscreen : Flag(0))),
 		MTP_bytes(randomId)
 	)).send();
 }
@@ -839,7 +881,11 @@ SponsoredReportAction SponsoredMessages::createReportCallback(
 	const auto state = std::make_shared<State>();
 
 	return { .callback = [=](Result::Id optionId, Fn<void(Result)> done) {
-		if (optionId == Result::Id("-1")) {
+		const auto option = tdesktop_sponsored_report_option(
+			optionId.size(),
+			optionId.size() ? optionId.at(0) : 0,
+			(optionId.size() > 1) ? optionId.at(1) : 0);
+		if (option == SponsoredReportOption::Erase) {
 			erase();
 			return;
 		}
@@ -870,7 +916,7 @@ SponsoredReportAction SponsoredMessages::createReportCallback(
 				return { .result = Result::FinalStep::Hidden };
 			}, [&](const TLReported &data) -> Result {
 				erase();
-				if (optionId == Result::Id("1")) { // I don't like it.
+				if (option == SponsoredReportOption::Silence) {
 					return { .result = Result::FinalStep::Silence };
 				}
 				return { .result = Result::FinalStep::Reported };
@@ -901,14 +947,13 @@ bool SponsoredMessages::hasUnshownFor(not_null<History*> history) const {
 		return false;
 	}
 	const auto &list = it->second;
-	if (list.showedAll
-		|| !TooEarlyForRequest(list.received)
-		|| list.postsBetween) {
+	if (!tdesktop_sponsored_append_allowed(
+			list.showedAll,
+			list.postsBetween,
+			!list.showedAll && TooEarlyForRequest(list.received))) {
 		return false;
 	}
-	return ranges::any_of(list.entries, [](const Entry &entry) {
-		return (entry.item == nullptr);
-	});
+	return FirstUnshown(list.entries) != end(list.entries);
 }
 
 } // namespace Data

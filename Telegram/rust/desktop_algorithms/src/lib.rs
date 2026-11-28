@@ -122,6 +122,7 @@ mod shared_media;
 mod shortcut_messages;
 mod sparse_builder;
 mod sparse_ids;
+mod sponsored_messages;
 mod statistics_chart_data;
 mod statistics_chart_rulers;
 mod statistics_footer;
