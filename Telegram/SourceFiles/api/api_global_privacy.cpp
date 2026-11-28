@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "api/api_global_privacy.h"
 
+#include "api/api_global_privacy_bridge.h"
+
 #include "apiwrap.h"
 #include "data/components/promo_suggestions.h"
 #include "data/data_user.h"
@@ -14,23 +16,74 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "main/main_session.h"
 
 namespace Api {
+namespace {
+
+using namespace GlobalPrivacyBridge;
+using Flag = MTPDglobalPrivacySettings::Flag;
+using GiftFlag = MTPDdisallowedGiftsSettings::Flag;
+
+static_assert(std::uint32_t(Flag::f_archive_and_mute_new_noncontact_peers)
+	== (1U << 0));
+static_assert(std::uint32_t(Flag::f_keep_archived_unmuted)
+	== (1U << 1));
+static_assert(std::uint32_t(Flag::f_keep_archived_folders)
+	== (1U << 2));
+static_assert(std::uint32_t(Flag::f_hide_read_marks)
+	== (1U << 3));
+static_assert(std::uint32_t(Flag::f_new_noncontact_peers_require_premium)
+	== (1U << 4));
+static_assert(std::uint32_t(Flag::f_noncontact_peers_paid_stars)
+	== (1U << 5));
+static_assert(std::uint32_t(Flag::f_disallowed_gifts)
+	== (1U << 6));
+static_assert(std::uint32_t(Flag::f_display_gifts_button)
+	== (1U << 7));
+static_assert(std::uint32_t(GiftFlag::f_disallow_unlimited_stargifts)
+	== (1U << 0));
+static_assert(std::uint32_t(GiftFlag::f_disallow_limited_stargifts)
+	== (1U << 1));
+static_assert(std::uint32_t(GiftFlag::f_disallow_unique_stargifts)
+	== (1U << 2));
+static_assert(std::uint32_t(GiftFlag::f_disallow_premium_gifts)
+	== (1U << 3));
+static_assert(std::uint32_t(GiftFlag::f_disallow_stargifts_from_channels)
+	== (1U << 4));
+static_assert(std::uint8_t(UnarchiveOnNewMessage::None) == 0);
+static_assert(std::uint8_t(UnarchiveOnNewMessage::NotInFoldersUnmuted) == 1);
+static_assert(std::uint8_t(UnarchiveOnNewMessage::AnyUnmuted) == 2);
+static_assert(std::uint8_t(DisallowedGiftType::Limited) == 1);
+static_assert(std::uint8_t(DisallowedGiftType::Unlimited) == 2);
+static_assert(std::uint8_t(DisallowedGiftType::Unique) == 4);
+static_assert(std::uint8_t(DisallowedGiftType::FromChannels) == 8);
+static_assert(std::uint8_t(DisallowedGiftType::Premium) == 16);
+static_assert(std::uint8_t(DisallowedGiftType::SendHide) == 32);
+static_assert(UserId::kShift == 0);
+static_assert(ChatId::kShift == 1);
+static_assert(ChannelId::kShift == 2);
+
+[[nodiscard]] PeerId PaidPeerId(PaidPeer kind, std::uint64_t id = 0) {
+	return PeerId(PeerIdHelper(
+		td_global_privacy_paid_peer(std::uint8_t(kind), id)));
+}
+
+} // namespace
 
 PeerId ParsePaidReactionShownPeer(
 		not_null<Main::Session*> session,
 		const MTPPaidReactionPrivacy &value) {
 	return value.match([&](const MTPDpaidReactionPrivacyDefault &) {
-		return session->userPeerId();
+		return PaidPeerId(PaidPeer::Self, session->userPeerId().value);
 	}, [](const MTPDpaidReactionPrivacyAnonymous &) {
-		return PeerId();
+		return PaidPeerId(PaidPeer::Anonymous);
 	}, [&](const MTPDpaidReactionPrivacyPeer &data) {
 		return data.vpeer().match([&](const MTPDinputPeerSelf &) {
-			return session->userPeerId();
+			return PaidPeerId(PaidPeer::Self, session->userPeerId().value);
 		}, [](const MTPDinputPeerUser &data) {
-			return peerFromUser(data.vuser_id());
+			return PaidPeerId(PaidPeer::User, data.vuser_id().v);
 		}, [](const MTPDinputPeerChat &data) {
-			return peerFromChat(data.vchat_id());
+			return PaidPeerId(PaidPeer::Chat, data.vchat_id().v);
 		}, [](const MTPDinputPeerChannel &data) {
-			return peerFromChannel(data.vchannel_id());
+			return PaidPeerId(PaidPeer::Channel, data.vchannel_id().v);
 		}, [](const MTPDinputPeerUserFromMessage &data) -> PeerId {
 			Unexpected("From message peer in ParsePaidReactionShownPeer.");
 		}, [](const MTPDinputPeerChannelFromMessage &data) -> PeerId {
@@ -221,54 +274,28 @@ void GlobalPrivacy::update(
 		bool newRequirePremium,
 		int newChargeStars,
 		DisallowedGiftTypes disallowedGiftTypes) {
-	using Flag = MTPDglobalPrivacySettings::Flag;
-	using DisallowedFlag = MTPDdisallowedGiftsSettings::Flag;
-
 	_api.request(_requestId).cancel();
 	const auto newRequirePremiumAllowed = _session->premium()
 		|| _session->appConfig().newRequirePremiumFree();
-	const auto showGiftIcon
-		= (disallowedGiftTypes & DisallowedGiftType::SendHide);
-	const auto flags = Flag()
-		| (archiveAndMute
-			? Flag::f_archive_and_mute_new_noncontact_peers
-			: Flag())
-		| (unarchiveOnNewMessage == UnarchiveOnNewMessage::None
-			? Flag::f_keep_archived_unmuted
-			: Flag())
-		| (unarchiveOnNewMessage != UnarchiveOnNewMessage::AnyUnmuted
-			? Flag::f_keep_archived_folders
-			: Flag())
-		| (hideReadTime ? Flag::f_hide_read_marks : Flag())
-		| ((newRequirePremium && newRequirePremiumAllowed)
-			? Flag::f_new_noncontact_peers_require_premium
-			: Flag())
-		| Flag::f_noncontact_peers_paid_stars
-		| (showGiftIcon ? Flag::f_display_gifts_button : Flag())
-		| Flag::f_disallowed_gifts;
-	const auto disallowedFlags = DisallowedFlag()
-		| ((disallowedGiftTypes & DisallowedGiftType::Premium)
-			? DisallowedFlag::f_disallow_premium_gifts
-			: DisallowedFlag())
-		| ((disallowedGiftTypes & DisallowedGiftType::Unlimited)
-			? DisallowedFlag::f_disallow_unlimited_stargifts
-			: DisallowedFlag())
-		| ((disallowedGiftTypes & DisallowedGiftType::Limited)
-			? DisallowedFlag::f_disallow_limited_stargifts
-			: DisallowedFlag())
-		| ((disallowedGiftTypes & DisallowedGiftType::Unique)
-			? DisallowedFlag::f_disallow_unique_stargifts
-			: DisallowedFlag())
-		| ((disallowedGiftTypes & DisallowedGiftType::FromChannels)
-			? DisallowedFlag::f_disallow_stargifts_from_channels
-			: DisallowedFlag());
+	const auto requested = GlobalPrivacyBridge::Settings{
+		newChargeStars,
+		std::uint8_t(unarchiveOnNewMessage),
+		disallowedGiftTypes.value(),
+		archiveAndMute,
+		hideReadTime,
+		newRequirePremium,
+	};
+	const auto wire = td_global_privacy_encode(
+		requested,
+		newRequirePremiumAllowed);
 	const auto typesWas = _disallowedGiftTypes.current();
 	const auto typesChanged = (typesWas != disallowedGiftTypes);
 	_requestId = _api.request(MTPaccount_SetGlobalPrivacySettings(
 		MTP_globalPrivacySettings(
-			MTP_flags(flags),
+			MTP_flags(base::flags<Flag>::from_raw(wire.settings)),
 			MTP_long(newChargeStars),
-			MTP_disallowedGiftsSettings(MTP_flags(disallowedFlags)))
+			MTP_disallowedGiftsSettings(
+				MTP_flags(base::flags<GiftFlag>::from_raw(wire.gifts))))
 	)).done([=](const MTPGlobalPrivacySettings &result) {
 		_requestId = 0;
 		apply(result);
@@ -278,13 +305,14 @@ void GlobalPrivacy::update(
 	}).fail([=](const MTP::Error &error) {
 		_requestId = 0;
 		if (error.type() == u"PREMIUM_ACCOUNT_REQUIRED"_q) {
+			const auto retry = td_global_privacy_premium_retry(requested);
 			update(
-				archiveAndMute,
-				unarchiveOnNewMessage,
-				hideReadTime,
-				false,
-				0,
-				DisallowedGiftTypes());
+				retry.archive,
+				UnarchiveOnNewMessage(retry.unarchive),
+				retry.hideReadTime,
+				retry.requirePremium,
+				retry.chargeStars,
+				DisallowedGiftTypes::from_raw(retry.gifts));
 		}
 	}).send();
 	_archiveAndMute = archiveAndMute;
@@ -297,41 +325,18 @@ void GlobalPrivacy::update(
 
 void GlobalPrivacy::apply(const MTPGlobalPrivacySettings &settings) {
 	const auto &data = settings.data();
-	_archiveAndMute = data.is_archive_and_mute_new_noncontact_peers();
-	_unarchiveOnNewMessage = data.is_keep_archived_unmuted()
-		? UnarchiveOnNewMessage::None
-		: data.is_keep_archived_folders()
-		? UnarchiveOnNewMessage::NotInFoldersUnmuted
-		: UnarchiveOnNewMessage::AnyUnmuted;
-	_hideReadTime = data.is_hide_read_marks();
-	_newRequirePremium = data.is_new_noncontact_peers_require_premium();
+	const auto flags = std::uint32_t(data.vflags().v.value());
+	const auto decoded = td_global_privacy_decode(flags);
+	_archiveAndMute = decoded.archive;
+	_unarchiveOnNewMessage = UnarchiveOnNewMessage(decoded.unarchive);
+	_hideReadTime = decoded.hideReadTime;
+	_newRequirePremium = decoded.requirePremium;
 	_newChargeStars = data.vnoncontact_peers_paid_stars().value_or_empty();
-	if (const auto gifts = data.vdisallowed_gifts()) {
-		const auto &disallow = gifts->data();
-		_disallowedGiftTypes = DisallowedGiftType()
-			| (disallow.is_disallow_unlimited_stargifts()
-				? DisallowedGiftType::Unlimited
-				: DisallowedGiftType())
-			| (disallow.is_disallow_limited_stargifts()
-				? DisallowedGiftType::Limited
-				: DisallowedGiftType())
-			| (disallow.is_disallow_unique_stargifts()
-				? DisallowedGiftType::Unique
-				: DisallowedGiftType())
-			| (disallow.is_disallow_premium_gifts()
-				? DisallowedGiftType::Premium
-				: DisallowedGiftType())
-			| (disallow.is_disallow_stargifts_from_channels()
-				? DisallowedGiftType::FromChannels
-				: DisallowedGiftType())
-			| (data.is_display_gifts_button()
-				? DisallowedGiftType::SendHide
-				: DisallowedGiftType());
-	} else {
-		_disallowedGiftTypes = data.is_display_gifts_button()
-			? DisallowedGiftType::SendHide
-			: DisallowedGiftType();
-	}
+	const auto gifts = data.vdisallowed_gifts();
+	_disallowedGiftTypes = DisallowedGiftTypes::from_raw(
+		td_global_privacy_decode_gifts(
+			flags,
+			gifts ? std::uint32_t(gifts->data().vflags().v.value()) : 0));
 }
 
 } // namespace Api
