@@ -336,6 +336,35 @@ struct JsonSuggestedPostApproval {
 	std::uint8_t rejected;
 };
 
+struct JsonEmbed {
+	JsonBytes url;
+	JsonBytes html;
+	JsonBytes caption;
+	const JsonRichField *photoFields;
+	std::size_t photoFieldCount;
+	std::uint64_t posterPhotoId;
+	std::int32_t width;
+	std::int32_t height;
+	std::uint8_t hasPosterPhoto;
+	std::uint8_t hasWidth;
+	std::uint8_t hasHeight;
+	std::uint8_t fullWidth;
+	std::uint8_t allowScrolling;
+};
+
+struct JsonEmbedPost {
+	JsonBytes url;
+	JsonBytes author;
+	JsonBytes date;
+	JsonBytes unixtime;
+	JsonBytes blocks;
+	JsonBytes caption;
+	const JsonRichField *photoFields;
+	std::size_t photoFieldCount;
+	std::uint64_t webpageId;
+	std::uint64_t authorPhotoId;
+};
+
 struct JsonRichNode {
 	JsonBytes text;
 	JsonBytes additional;
@@ -555,6 +584,17 @@ void desktop_export_json_suggested_post_success(
 void desktop_export_json_suggested_post_refund(
 	std::uint8_t payerInitiated,
 	JsonWriteFields write,
+	void *context) noexcept;
+void desktop_export_json_embed(
+	const JsonEmbed *embed,
+	std::size_t depth,
+	JsonWrite write,
+	void *context) noexcept;
+
+void desktop_export_json_embed_post(
+	const JsonEmbedPost *post,
+	std::size_t depth,
+	JsonWrite write,
 	void *context) noexcept;
 void desktop_export_json_item_start(
 	const JsonBytes *key,

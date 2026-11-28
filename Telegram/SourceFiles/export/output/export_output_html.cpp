@@ -43,8 +43,6 @@ constexpr auto kPhotoMinWidth = 80;
 constexpr auto kPhotoMinHeight = 80;
 constexpr auto kStickerMaxWidth = 384;
 constexpr auto kStickerMaxHeight = 384;
-constexpr auto kStickerMinWidth = 80;
-constexpr auto kStickerMinHeight = 80;
 constexpr auto kStoryThumbWidth = 45;
 constexpr auto kStoryThumbHeight = 80;
 constexpr auto kGroupWidthMax = 430;
@@ -134,28 +132,35 @@ QByteArray RichFileDescription(const Data::File *file) {
 auto CalculateThumbSize(
 		int maxWidth,
 		int maxHeight,
-		int minWidth,
-		int minHeight,
 		bool expandForRetina = false) {
 	return [=](QSize largeSize) {
-		const auto multiplier = (expandForRetina ? 2 : 1);
-		const auto checkWidth = largeSize.width() * multiplier;
-		const auto checkHeight = largeSize.height() * multiplier;
-		const auto smallSize = (checkWidth > maxWidth
-			|| checkHeight > maxHeight)
-			? largeSize.scaled(
-				maxWidth,
-				maxHeight,
-				Qt::KeepAspectRatio)
-			: largeSize;
-		const auto retinaSize = QSize(
-			smallSize.width() & ~0x01,
-			smallSize.height() & ~0x01);
-		return (retinaSize.width() < kPhotoMinWidth
-			|| retinaSize.height() < kPhotoMinHeight)
-			? QSize()
-			: retinaSize;
+		const auto result = HtmlRust::tg_export_html_thumbnail_size(
+			{ largeSize.width(), largeSize.height() },
+			{ maxWidth, maxHeight },
+			{ kPhotoMinWidth, kPhotoMinHeight },
+			expandForRetina,
+			[](
+					HtmlRust::ThumbnailSize size,
+					HtmlRust::ThumbnailSize maximum) {
+				const auto scaled = QSize(size.width, size.height).scaled(
+					maximum.width,
+					maximum.height,
+					Qt::KeepAspectRatio);
+				return HtmlRust::ThumbnailSize{
+					scaled.width(),
+					scaled.height(),
+				};
+			});
+		return QSize(result.width, result.height);
 	};
+}
+
+QByteArray ThumbnailSizeStyle(QSize size) {
+	return "width: "
+		+ Data::NumberToString(size.width() / 2)
+		+ "px; height: "
+		+ Data::NumberToString(size.height() / 2)
+		+ "px";
 }
 
 void WriteHtmlBytes(void *context, const char *data, std::size_t size) {
@@ -1793,50 +1798,54 @@ QByteArray RichHtmlRenderer::renderSlideshow(const Data::RichBlock &block) {
 	return result;
 }
 
+QByteArray CopyEmbedBytes(HtmlRust::Bytes bytes) {
+	return QByteArray(bytes.data, qsizetype(bytes.size));
+}
+
+void WriteEmbedAttributes(
+		void *context,
+		const HtmlRust::Attribute *attributes,
+		std::size_t count) {
+	const auto output = static_cast<std::map<QByteArray, QByteArray>*>(
+		context);
+	for (auto i = std::size_t(0); i != count; ++i) {
+		output->emplace(
+			CopyEmbedBytes(attributes[i].name),
+			CopyEmbedBytes(attributes[i].value));
+	}
+}
+
 QByteArray RichHtmlRenderer::renderEmbed(
 		const Data::RichBlock &block) {
-	const auto hasPoster = block.posterPhotoId.has_value();
-	const auto hasMeta = hasPoster
-		&& block.optionalUrl
-		&& !block.optionalUrl->isEmpty();
-	auto attributes = RichBlockAttributes(
-		"rich_media_item rich_embed",
-		"embed");
-	attributes.emplace(
-		"data-full-width",
-		RichBoolAttribute(block.fullWidth));
-	attributes.emplace(
-		"data-allow-scrolling",
-		RichBoolAttribute(block.allowScrolling));
-	attributes.emplace("data-rich-has-meta", RichBoolAttribute(hasMeta));
-	if (block.posterPhotoId) {
-		attributes.emplace(
-			"data-poster-photo-id",
-			Data::NumberToString(*block.posterPhotoId));
-	}
-	if (block.width) {
-		attributes.emplace(
-			"data-source-width",
-			Data::NumberToString(*block.width));
-	}
-	if (block.height) {
-		attributes.emplace(
-			"data-source-height",
-			Data::NumberToString(*block.height));
-	}
+	auto attributes = std::map<QByteArray, QByteArray>();
+	auto plan = HtmlRust::EmbedPlan();
+	HtmlRust::tg_export_html_plan_embed({
+		.url = block.optionalUrl
+			? HtmlRust::Bytes(*block.optionalUrl)
+			: HtmlRust::Bytes(),
+		.posterPhotoId = block.posterPhotoId.value_or(0),
+		.width = block.width.value_or(0),
+		.height = block.height.value_or(0),
+		.hasUrl = block.optionalUrl.has_value(),
+		.hasPoster = block.posterPhotoId.has_value(),
+		.hasWidth = block.width.has_value(),
+		.hasHeight = block.height.has_value(),
+		.fullWidth = block.fullWidth,
+		.allowScrolling = block.allowScrolling,
+	}, plan, &attributes, WriteEmbedAttributes);
 	auto result = _context.pushTag("figure", std::move(attributes));
-	if (hasPoster) {
+	if (plan.poster) {
 		result += _media.photo(findPhoto(*block.posterPhotoId));
-		if (block.optionalUrl) {
+		if (plan.source) {
 			result += renderSourceMeta(
 				*block.optionalUrl,
 				RichSourceMetaKind::Source);
 		}
 	} else {
 		auto media = MediaData();
-		media.title = "Embed";
-		media.classes = "media_file";
-		if (block.optionalUrl) {
+		media.title = CopyEmbedBytes(plan.card.title);
+		media.classes = CopyEmbedBytes(plan.card.classes);
+		if (plan.cardUrl) {
 			media.status = *block.optionalUrl;
 			if (const auto href = SafeHttpHref(*block.optionalUrl)) {
 				media.link = QString::fromUtf8(*href);
@@ -1852,37 +1861,29 @@ QByteArray RichHtmlRenderer::renderEmbed(
 QByteArray RichHtmlRenderer::renderEmbedPost(
 		const Data::RichBlock &block) {
 	const auto photo = findPhoto(block.authorPhotoId);
-	const auto hasMeta = !block.url.isEmpty();
-	auto attributes = RichBlockAttributes("rich_embed_post", "embed-post");
-	attributes.emplace(
-		"data-webpage-id",
-		Data::NumberToString(block.webpageId));
-	attributes.emplace(
-		"data-author-photo-id",
-		Data::NumberToString(block.authorPhotoId));
-	attributes.emplace("data-date", Data::NumberToString(block.date));
-	attributes.emplace("data-rich-has-meta", RichBoolAttribute(hasMeta));
-	attributes.emplace(
-		"data-rich-has-items",
-		RichBoolAttribute(!block.blocks.empty()));
-	attributes.emplace(
-		"data-rich-items-end-media",
-		RichBoolAttribute(
-			tailState(block.blocks) == RichTailState::Media));
+	auto attributes = std::map<QByteArray, QByteArray>();
+	auto card = HtmlRust::EmbedCard();
+	HtmlRust::tg_export_html_plan_embed_post({
+		.author = block.author,
+		.url = block.url,
+		.webpageId = block.webpageId,
+		.authorPhotoId = block.authorPhotoId,
+		.date = block.date,
+		.hasItems = !block.blocks.empty(),
+		.itemsEndMedia = (tailState(block.blocks) == RichTailState::Media),
+	}, card, &attributes, WriteEmbedAttributes);
 	auto result = _context.pushTag("section", std::move(attributes));
 	result += _context.pushTag("div", {
 		{ "class", "rich_embed_post_author" },
 	});
 	auto media = MediaData();
-	media.title = block.author.isEmpty()
-		? QByteArray("Embed post")
-		: block.author;
+	media.title = CopyEmbedBytes(card.title);
 	media.description = RichFileDescription(
 		photo ? &photo->image.file : nullptr);
 	media.status = block.date
 		? Data::FormatDateTime(block.date)
 		: QByteArray();
-	media.classes = "media_contact";
+	media.classes = CopyEmbedBytes(card.classes);
 	result += _media.photoCard(media, photo);
 	result += _context.popTag();
 	result += renderSourceMeta(block.url, RichSourceMetaKind::EmbedPost);
@@ -4693,9 +4694,7 @@ QByteArray HtmlWriter::Wrap::pushStickerMedia(
 		data.file.relativePath,
 		CalculateThumbSize(
 			kStickerMaxWidth,
-			kStickerMaxHeight,
-			kStickerMinWidth,
-			kStickerMinHeight),
+			kStickerMaxHeight),
 		"PNG",
 		-1);
 	if (thumb.isEmpty()) {
@@ -4722,11 +4721,7 @@ QByteArray HtmlWriter::Wrap::pushStickerMedia(
 			relativePath(data.file.relativePath).toUtf8()
 		}
 	}));
-	const auto sizeStyle = "width: "
-		+ NumberToString(size.width() / 2)
-		+ "px; height: "
-		+ NumberToString(size.height() / 2)
-		+ "px";
+	const auto sizeStyle = ThumbnailSizeStyle(size);
 	result.append(pushTag("img", {
 		{ "class", "sticker" },
 		{ "style", sizeStyle },
@@ -4747,8 +4742,6 @@ QByteArray HtmlWriter::Wrap::pushAnimatedMedia(
 	auto thumbSize = CalculateThumbSize(
 		kPhotoMaxWidth,
 		kPhotoMaxHeight,
-		kPhotoMinWidth,
-		kPhotoMinHeight,
 		true)(size);
 	if (data.thumb.file.relativePath.isEmpty()
 		|| data.file.relativePath.isEmpty()
@@ -4775,11 +4768,7 @@ QByteArray HtmlWriter::Wrap::pushAnimatedMedia(
 	result.append("GIF");
 	result.append(popTag());
 	result.append(popTag());
-	const auto sizeStyle = "width: "
-		+ NumberToString(thumbSize.width() / 2)
-		+ "px; height: "
-		+ NumberToString(thumbSize.height() / 2)
-		+ "px";
+	const auto sizeStyle = ThumbnailSizeStyle(thumbSize);
 	result.append(pushTag("img", {
 		{ "class", "animated" },
 		{ "style", sizeStyle },
@@ -4800,8 +4789,6 @@ QByteArray HtmlWriter::Wrap::pushVideoFileMedia(
 	auto thumbSize = CalculateThumbSize(
 		kPhotoMaxWidth,
 		kPhotoMaxHeight,
-		kPhotoMinWidth,
-		kPhotoMinHeight,
 		true)(size);
 	if (data.thumb.file.relativePath.isEmpty()
 		|| data.file.relativePath.isEmpty()
@@ -4834,11 +4821,7 @@ QByteArray HtmlWriter::Wrap::pushVideoFileMedia(
 	result.append(pushDiv("video_duration"));
 	result.append(FormatDuration(data.duration));
 	result.append(popTag());
-	const auto sizeStyle = "width: "
-		+ NumberToString(thumbSize.width() / 2)
-		+ "px; height: "
-		+ NumberToString(thumbSize.height() / 2)
-		+ "px";
+	const auto sizeStyle = ThumbnailSizeStyle(thumbSize);
 	result.append(pushTag("img", {
 		{ "class", "video_file" },
 		{ "style", sizeStyle },
@@ -4860,9 +4843,7 @@ QByteArray HtmlWriter::Wrap::pushPhotoMedia(
 		data.image.file.relativePath,
 		CalculateThumbSize(
 			kPhotoMaxWidth,
-			kPhotoMaxHeight,
-			kPhotoMinWidth,
-			kPhotoMinHeight));
+			kPhotoMaxHeight));
 	if (thumb.isEmpty()) {
 		auto generic = MediaData();
 		generic.title = "Photo";
@@ -4885,11 +4866,7 @@ QByteArray HtmlWriter::Wrap::pushPhotoMedia(
 			relativePath(data.image.file.relativePath).toUtf8()
 		}
 	}));
-	const auto sizeStyle = "width: "
-		+ NumberToString(size.width() / 2)
-		+ "px; height: "
-		+ NumberToString(size.height() / 2)
-		+ "px";
+	const auto sizeStyle = ThumbnailSizeStyle(size);
 	result.append(pushTag("img", {
 		{ "class", "photo" },
 		{ "style", sizeStyle },

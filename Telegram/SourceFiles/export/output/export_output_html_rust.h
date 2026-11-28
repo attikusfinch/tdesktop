@@ -432,6 +432,46 @@ struct GiftOfferInput {
 	bool declined;
 };
 
+struct ThumbnailSize {
+	std::int32_t width;
+	std::int32_t height;
+};
+
+struct EmbedInput {
+	Bytes url;
+	std::uint64_t posterPhotoId;
+	std::int32_t width;
+	std::int32_t height;
+	bool hasUrl;
+	bool hasPoster;
+	bool hasWidth;
+	bool hasHeight;
+	bool fullWidth;
+	bool allowScrolling;
+};
+
+struct EmbedCard {
+	Bytes title;
+	Bytes classes;
+};
+
+struct EmbedPlan {
+	EmbedCard card;
+	bool poster;
+	bool source;
+	bool cardUrl;
+};
+
+struct EmbedPostInput {
+	Bytes author;
+	Bytes url;
+	std::uint64_t webpageId;
+	std::uint64_t authorPhotoId;
+	std::int64_t date;
+	bool hasItems;
+	bool itemsEndMedia;
+};
+
 using Write = void (*)(void *, const char *, std::size_t);
 
 // All buffers are borrowed for the duration of the call. The sink consumes
@@ -569,6 +609,24 @@ void tg_export_html_gift_offer(
 	const GiftOfferInput &input,
 	void *context,
 	Write write);
+
+ThumbnailSize tg_export_html_thumbnail_size(
+	ThumbnailSize size,
+	ThumbnailSize maximum,
+	ThumbnailSize photoMinimum,
+	bool expandForRetina,
+	ThumbnailSize (*scale)(ThumbnailSize, ThumbnailSize));
+
+void tg_export_html_plan_embed(
+	const EmbedInput &input,
+	EmbedPlan &plan,
+	void *context,
+	void (*write)(void *, const Attribute *, std::size_t));
+void tg_export_html_plan_embed_post(
+	const EmbedPostInput &input,
+	EmbedCard &card,
+	void *context,
+	void (*write)(void *, const Attribute *, std::size_t));
 
 void tg_export_html_escape(
 	Bytes value, bool linkify, void *context, Write write);

@@ -2,6 +2,7 @@ mod articles;
 mod buttons;
 mod checklist_actions;
 mod contacts;
+mod embeds;
 mod galleries;
 mod gift_actions;
 mod gift_offers;
@@ -13,6 +14,7 @@ mod profile_media;
 mod references;
 mod sessions;
 mod tables;
+mod thumbnails;
 
 use std::{borrow::Cow, ffi::c_void, slice};
 
