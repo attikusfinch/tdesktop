@@ -694,6 +694,23 @@ struct JsonProseBlock {
 	JsonProseBlockKind kind;
 };
 
+struct JsonMessageHeader {
+	JsonBytes id;
+	JsonBytes date;
+	JsonBytes dateUnixtime;
+	JsonBytes edited;
+	JsonBytes editedUnixtime;
+	std::uint8_t unsupported;
+	std::uint8_t service;
+	std::uint8_t hasEdited;
+};
+
+struct JsonTopicEdit {
+	JsonBytes title;
+	std::uint64_t iconEmojiId;
+	std::uint8_t hasIcon;
+};
+
 struct JsonRichNode {
 	JsonBytes text;
 	JsonBytes additional;
@@ -1122,6 +1139,19 @@ void desktop_export_json_prose_block(
 	const JsonProseBlock *block,
 	std::size_t depth,
 	JsonWrite write,
+	void *context);
+void desktop_export_json_message_header(
+	const JsonMessageHeader *input,
+	JsonWriteFields write,
+	void *context);
+void desktop_export_json_topic_create(
+	JsonBytes title,
+	JsonWriteFields write,
+	void *context);
+
+void desktop_export_json_topic_edit(
+	const JsonTopicEdit *input,
+	JsonWriteFields write,
 	void *context);
 void desktop_export_json_item_start(
 	const JsonBytes *key,

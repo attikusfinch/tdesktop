@@ -760,6 +760,33 @@ struct LinkedMediaInput {
 	LinkedMediaKind kind;
 };
 
+struct PageHeaderInput {
+	Bytes header;
+	Bytes path;
+	std::size_t depth;
+	bool linked;
+};
+
+struct PaginationInput {
+	Bytes path;
+	std::size_t depth;
+	bool next;
+};
+
+struct MessageLinkInput {
+	Bytes path;
+	Bytes text;
+	std::int32_t messageId;
+	bool local;
+};
+
+struct TopicEditInput {
+	Bytes actor;
+	Bytes title;
+	std::uint64_t iconEmojiId;
+	bool hasIcon;
+};
+
 using Write = void (*)(void *, const char *, std::size_t);
 
 // All buffers are borrowed for the duration of the call. The sink consumes
@@ -1077,6 +1104,32 @@ void tg_export_html_generic_media(
 
 void tg_export_html_linked_media(
 	const LinkedMediaInput &input,
+	void *context,
+	Write write);
+
+void tg_export_html_render_page_header(
+	const PageHeaderInput &input,
+	void *context,
+	Write write);
+
+void tg_export_html_render_pagination(
+	const PaginationInput &input,
+	void *context,
+	Write write);
+
+void tg_export_html_render_message_link(
+	const MessageLinkInput &input,
+	void *context,
+	Write write);
+
+void tg_export_html_topic_create(
+	Bytes actor,
+	Bytes title,
+	void *context,
+	Write write);
+
+void tg_export_html_topic_edit(
+	const TopicEditInput &input,
 	void *context,
 	Write write);
 

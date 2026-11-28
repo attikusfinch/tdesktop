@@ -14,6 +14,7 @@ mod keyboards;
 mod lists;
 mod media_blocks;
 mod membership;
+mod message_headers;
 mod message_media;
 mod origins;
 mod other_data;
@@ -28,6 +29,7 @@ mod sessions;
 mod star_gifts;
 mod story_slices;
 mod tables;
+mod topic_actions;
 mod wallet_actions;
 
 use std::ffi::c_void;
