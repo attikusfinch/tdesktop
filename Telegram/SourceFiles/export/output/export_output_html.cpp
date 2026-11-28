@@ -248,37 +248,21 @@ Data::Utf8String FormatUsername(const Data::Utf8String &username) {
 	return username.isEmpty() ? username : ('@' + username);
 }
 
-QByteArray FormatDateText(TimeId date) {
-	const auto parsed = QDateTime::fromSecsSinceEpoch(date).date();
-	const auto month = [](int index) {
-		switch (index) {
-		case 1: return "January";
-		case 2: return "February";
-		case 3: return "March";
-		case 4: return "April";
-		case 5: return "May";
-		case 6: return "June";
-		case 7: return "July";
-		case 8: return "August";
-		case 9: return "September";
-		case 10: return "October";
-		case 11: return "November";
-		case 12: return "December";
-		}
-		return "Unknown";
-	};
-	return Data::NumberToString(parsed.day())
-		+ ' '
-		+ month(parsed.month())
-		+ ' '
-		+ Data::NumberToString(parsed.year());
+HtmlRust::HistoryCalendarTime HistoryTime(const QTime &time) {
+	return { time.hour(), time.minute() };
 }
 
-QByteArray FormatTimeText(TimeId date) {
-	const auto parsed = QDateTime::fromSecsSinceEpoch(date).time();
-	return Data::NumberToString(parsed.hour(), 2)
-		+ ':'
-		+ Data::NumberToString(parsed.minute(), 2);
+HtmlRust::HistoryCalendarDateTime HistoryDateTime(TimeId date) {
+	const auto parsed = QDateTime::fromSecsSinceEpoch(date);
+	const auto day = parsed.date();
+	return { day.day(), day.month(), day.year(), HistoryTime(parsed.time()) };
+}
+
+QByteArray FormatHistoryCalendar(TimeId date, bool includeTime) {
+	auto result = QByteArray();
+	HtmlRust::tg_export_html_history_calendar(
+		HistoryDateTime(date), includeTime, &result, WriteHtmlBytes);
+	return result;
 }
 
 } // namespace
@@ -560,9 +544,6 @@ private:
 		bool inlineButton);
 	[[nodiscard]] QByteArray renderButtonRow(
 		const Data::RichBlock &block);
-	[[nodiscard]] QByteArray renderCustomEmojiLink(
-		const QByteArray &alt,
-		std::map<QByteArray, QByteArray> attributes);
 	[[nodiscard]] QByteArray renderBlocks(
 		const std::vector<Data::RichBlock> &blocks);
 	[[nodiscard]] QByteArray renderBlock(const Data::RichBlock &block);
@@ -2316,28 +2297,6 @@ QByteArray RichHtmlRenderer::renderButtonRow(
 	return result;
 }
 
-QByteArray RichHtmlRenderer::renderCustomEmojiLink(
-		const QByteArray &alt,
-		std::map<QByteArray, QByteArray> attributes) {
-	attributes.emplace("inline", QByteArray());
-	if (_linkActive) {
-		attributes.erase("href");
-		attributes.erase("onclick");
-		attributes.emplace("class", "rich_inert_link");
-		auto result = _context.pushTag("span", std::move(attributes));
-		result += alt;
-		result += _context.popTag();
-		return result;
-	}
-	auto result = _context.pushTag("a", std::move(attributes));
-	const auto previous = _linkActive;
-	_linkActive = true;
-	const auto guard = gsl::finally([&] { _linkActive = previous; });
-	result += alt;
-	result += _context.popTag();
-	return result;
-}
-
 QByteArray RenderRichLeaf(const HtmlRust::RichLeafMarkup &input) {
 	auto result = QByteArray();
 	HtmlRust::tg_export_html_rich_leaf(input, &result, WriteHtmlBytes);
@@ -2417,11 +2376,6 @@ QByteArray RichHtmlRenderer::renderText(const Data::RichText &text) {
 			.kind = HtmlRust::RichLeafKind::InlineMath,
 		});
 	case Type::CustomEmoji: {
-		auto result = _context.pushTag("span", {
-			{ "class", "rich_custom_emoji" },
-			{ "data-document-id", Data::NumberToString(text.id) },
-			{ "inline", QByteArray() },
-		});
 		const auto alt = SerializeString(text.text);
 		const auto unavailable =
 			(text.customEmojiData == Data::TextPart::UnavailableEmoji());
@@ -2430,21 +2384,20 @@ QByteArray RichHtmlRenderer::renderText(const Data::RichText &text) {
 		const auto href = (unavailable || notLoaded)
 			? std::optional<QByteArray>()
 			: SafeRelativeEmojiHref(text.customEmojiData, _relativeBase);
-		if (href) {
-			result += renderCustomEmojiLink(alt, {
-				{ "href", *href },
-			});
-		} else if (unavailable || notLoaded) {
-			result += renderCustomEmojiLink(alt, {
-				{ "href", QByteArray() },
-				{ "onclick", unavailable
-					? QByteArray("return ShowNotAvailableEmoji()")
-					: QByteArray("return ShowNotLoadedEmoji()") },
-			});
-		} else {
-			result += alt;
-		}
-		result += _context.popTag();
+		const auto onclick = unavailable
+			? "return ShowNotAvailableEmoji()"
+			: notLoaded
+			? "return ShowNotLoadedEmoji()"
+			: "";
+		auto result = QByteArray();
+		HtmlRust::tg_export_html_rich_custom_emoji({
+			.documentId = Data::NumberToString(text.id),
+			.alt = alt,
+			.href = href.value_or(QByteArray()),
+			.onclick = onclick,
+			.linked = href.has_value() || unavailable || notLoaded,
+			.inert = _linkActive,
+		}, &result, WriteHtmlBytes);
 		return result;
 	}
 	case Type::Spoiler: {
@@ -3866,7 +3819,7 @@ auto HtmlWriter::Wrap::pushMessage(
 				data,
 				message.out,
 				peers.peerName(other),
-				FormatDateText(expires) + " at " + FormatTimeText(expires)));
+				FormatHistoryCalendar(expires, true)));
 		}
 		return serviceFrom
 			+ " sent you a gift of "
@@ -3928,8 +3881,9 @@ auto HtmlWriter::Wrap::pushMessage(
 			.price = data.price
 				? QString::number(data.price.value()).toUtf8()
 				: QByteArray(),
-			.date = scheduled ? FormatDateText(data.scheduleDate) : QByteArray(),
-			.time = scheduled ? FormatTimeText(data.scheduleDate) : QByteArray(),
+			.calendar = scheduled
+				? HistoryDateTime(data.scheduleDate)
+				: HtmlRust::HistoryCalendarDateTime(),
 			.comment = data.rejectComment,
 			.rejected = data.rejected,
 			.ton = data.price.ton(),
@@ -4114,7 +4068,7 @@ auto HtmlWriter::Wrap::pushMessage(
 	auto attribution = QByteArray();
 	HtmlRust::tg_export_html_message_header({
 		.dateTitle = FormatDateTime(message.date, true),
-		.timeText = FormatTimeText(message.date),
+		.time = HistoryTime(QDateTime::fromSecsSinceEpoch(message.date).time()),
 		.senderName = wrap
 			? ComposeName(userpic, "Deleted Account")
 			: QByteArray(),
@@ -5998,7 +5952,7 @@ Result HtmlWriter::writeDialogSlice(const Data::MessagesSlice &data) {
 				--_dateMessageId,
 				_dialog,
 				_settings.path,
-				FormatDateText(date)));
+				FormatHistoryCalendar(date, false)));
 		}
 		const auto &[info, content] = _chat->pushMessage(
 			message,

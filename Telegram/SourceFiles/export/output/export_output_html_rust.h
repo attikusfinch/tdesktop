@@ -467,17 +467,6 @@ struct PaidMessagesPriceInput {
 	bool broadcastAllowed;
 };
 
-struct SuggestedPostApprovalInput {
-	Bytes from;
-	Bytes price;
-	Bytes date;
-	Bytes time;
-	Bytes comment;
-	bool rejected;
-	bool ton;
-	bool scheduled;
-};
-
 struct SuggestedPostSuccessInput {
 	Bytes price;
 	bool ton;
@@ -769,15 +758,6 @@ struct TopicEditInput {
 	bool hasIcon;
 };
 
-struct MessageHeaderInput {
-	Bytes dateTitle;
-	Bytes timeText;
-	Bytes senderName;
-	Bytes escapedVia;
-	std::size_t depth;
-	bool showSender;
-};
-
 struct ForwardedHeaderInput {
 	Bytes senderName;
 	Bytes escapedVia;
@@ -839,6 +819,46 @@ struct RichFigure {
 	std::uint8_t autoplay = 0;
 	std::uint8_t looping = 0;
 	std::uint8_t spoiler = 0;
+};
+
+struct HistoryCalendarTime {
+	std::int32_t hour;
+	std::int32_t minute;
+};
+
+struct HistoryCalendarDateTime {
+	std::int32_t day;
+	std::int32_t month;
+	std::int32_t year;
+	HistoryCalendarTime time;
+};
+
+struct SuggestedPostApprovalInput {
+	Bytes from;
+	Bytes price;
+	HistoryCalendarDateTime calendar;
+	Bytes comment;
+	bool rejected;
+	bool ton;
+	bool scheduled;
+};
+
+struct MessageHeaderInput {
+	Bytes dateTitle;
+	HistoryCalendarTime time;
+	Bytes senderName;
+	Bytes escapedVia;
+	std::size_t depth;
+	bool showSender;
+};
+
+struct RichCustomEmoji {
+	Bytes documentId;
+	Bytes alt;
+	Bytes href;
+	Bytes onclick;
+	bool linked = false;
+	bool inert = false;
 };
 
 using Write = void (*)(void *, const char *, std::size_t);
@@ -1222,6 +1242,17 @@ void tg_export_html_rich_author_date(
 void tg_export_html_open_rich_figure(
 	const RichFigure &input,
 	std::uint64_t depth,
+	void *context,
+	Write write);
+
+void tg_export_html_history_calendar(
+	const HistoryCalendarDateTime &date,
+	bool includeTime,
+	void *context,
+	Write write);
+
+void tg_export_html_rich_custom_emoji(
+	const RichCustomEmoji &input,
 	void *context,
 	Write write);
 

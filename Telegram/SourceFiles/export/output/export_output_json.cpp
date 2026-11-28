@@ -2439,6 +2439,27 @@ QByteArray JsonWriter::prepareObjectItemStart(const QByteArray &key) {
 	return result;
 }
 
+QByteArray JsonWriter::prepareSectionStart(
+		const QByteArray &name,
+		const QByteArray &about,
+		bool streamed) {
+	auto block = QByteArray();
+	details::desktop_export_json_section_start(
+		BorrowJsonBytes(name),
+		BorrowJsonBytes(about),
+		_context.nesting.size(),
+		_currentNestingHadItem,
+		streamed,
+		WriteExportJson,
+		&block);
+	_context.nesting.push_back(Context::kObject);
+	if (streamed) {
+		_context.nesting.push_back(Context::kArray);
+	}
+	_currentNestingHadItem = !streamed;
+	return block;
+}
+
 QByteArray JsonWriter::prepareArrayItemStart() {
 	const auto guard = gsl::finally([&] { _currentNestingHadItem = true; });
 	auto result = QByteArray();
@@ -2647,11 +2668,10 @@ Result JsonWriter::writeContactsList(const Data::ContactsList &data) {
 Result JsonWriter::writeSavedContacts(const Data::ContactsList &data) {
 	Expects(_output != nullptr);
 
-	auto block = prepareObjectItemStart("contacts");
-	block.append(pushNesting(Context::kObject));
-	block.append(prepareObjectItemStart("about"));
-	block.append(SerializeString(_environment.aboutContacts));
-	block.append(prepareObjectItemStart("list"));
+	auto block = prepareSectionStart(
+		"contacts",
+		_environment.aboutContacts,
+		false);
 	const auto indices = Data::SortedContactsIndices(data);
 	auto values = std::vector<std::array<QByteArray, 4>>();
 	auto contacts = std::vector<details::JsonSavedContact>();
@@ -2695,11 +2715,10 @@ Result JsonWriter::writeSavedContacts(const Data::ContactsList &data) {
 Result JsonWriter::writeFrequentContacts(const Data::ContactsList &data) {
 	Expects(_output != nullptr);
 
-	auto block = prepareObjectItemStart("frequent_contacts");
-	block.append(pushNesting(Context::kObject));
-	block.append(prepareObjectItemStart("about"));
-	block.append(SerializeString(_environment.aboutFrequent));
-	block.append(prepareObjectItemStart("list"));
+	auto block = prepareSectionStart(
+		"frequent_contacts",
+		_environment.aboutFrequent,
+		false);
 	const auto count = data.correspondents.size()
 		+ data.inlineBots.size()
 		+ data.phoneCalls.size();
@@ -2871,11 +2890,10 @@ Result JsonWriter::writeOtherData(const Data::File &data) {
 Result JsonWriter::writeSessions(const Data::SessionsList &data) {
 	Expects(_output != nullptr);
 
-	auto block = prepareObjectItemStart("sessions");
-	block.append(pushNesting(Context::kObject));
-	block.append(prepareObjectItemStart("about"));
-	block.append(SerializeString(_environment.aboutSessions));
-	block.append(prepareObjectItemStart("list"));
+	auto block = prepareSectionStart(
+		"sessions",
+		_environment.aboutSessions,
+		false);
 	auto dates = std::vector<std::array<QByteArray, 2>>();
 	auto items = std::vector<details::JsonSession>();
 	dates.reserve(data.list.size());
@@ -2912,11 +2930,10 @@ Result JsonWriter::writeSessions(const Data::SessionsList &data) {
 Result JsonWriter::writeWebSessions(const Data::SessionsList &data) {
 	Expects(_output != nullptr);
 
-	auto block = prepareObjectItemStart("web_sessions");
-	block.append(pushNesting(Context::kObject));
-	block.append(prepareObjectItemStart("about"));
-	block.append(SerializeString(_environment.aboutWebSessions));
-	block.append(prepareObjectItemStart("list"));
+	auto block = prepareSectionStart(
+		"web_sessions",
+		_environment.aboutWebSessions,
+		false);
 	auto dates = std::vector<std::array<QByteArray, 2>>();
 	auto items = std::vector<details::JsonWebSession>();
 	dates.reserve(data.webList.size());
@@ -3036,12 +3053,7 @@ Result JsonWriter::writeChatsStart(
 		const QByteArray &about) {
 	Expects(_output != nullptr);
 
-	auto block = prepareObjectItemStart(listName);
-	block.append(pushNesting(Context::kObject));
-	block.append(prepareObjectItemStart("about"));
-	block.append(SerializeString(about));
-	block.append(prepareObjectItemStart("list"));
-	return _output->writeBlock(block + pushNesting(Context::kArray));
+	return _output->writeBlock(prepareSectionStart(listName, about, true));
 }
 
 Result JsonWriter::writeChatsEnd() {

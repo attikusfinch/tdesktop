@@ -1153,6 +1153,14 @@ void desktop_export_json_topic_edit(
 	const JsonTopicEdit *input,
 	JsonWriteFields write,
 	void *context);
+void desktop_export_json_section_start(
+	JsonBytes name,
+	JsonBytes about,
+	std::size_t depth,
+	std::uint8_t hadItem,
+	std::uint8_t streamed,
+	JsonWrite write,
+	void *context);
 void desktop_export_json_item_start(
 	const JsonBytes *key,
 	std::size_t depth,
