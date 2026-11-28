@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "chat_helpers/gifs_list_widget.h"
 
+#include "chat_helpers/gifs_list_bridge.h"
+
 #include "api/api_toggling_media.h" // Api::ToggleSavedGif
 #include "base/qt/qt_key_modifiers.h"
 #include "base/const_string.h"
@@ -262,8 +264,7 @@ void GifsListWidget::visibleTopBottomUpdated(
 }
 
 void GifsListWidget::checkLoadMore() {
-	auto visibleHeight = (getVisibleBottom() - getVisibleTop());
-	if (getVisibleBottom() + visibleHeight > height()) {
+	if (td_gifs_list_near_end(getVisibleTop(), getVisibleBottom(), height())) {
 		sendInlineRequest();
 	}
 }
@@ -927,11 +928,15 @@ rpl::producer<> GifsListWidget::cancelRequests() const {
 }
 
 void GifsListWidget::sendInlineRequest() {
-	if (_inlineRequestId || !_inlineQueryPeer || _inlineNextQuery.isEmpty()) {
+	const auto action = td_gifs_list_request_action(
+		_inlineRequestId != 0,
+		_inlineQueryPeer != nullptr,
+		!_inlineNextQuery.isEmpty(),
+		_searchBot != nullptr);
+	if (action == GifsListRequestAction::Skip) {
 		return;
 	}
-
-	if (!_searchBot) {
+	if (action == GifsListRequestAction::WaitForBot) {
 		// Wait for the bot being resolved.
 		_search->setLoading(true);
 		_inlineRequestTimer.start(kSearchRequestDelay);
@@ -944,10 +949,11 @@ void GifsListWidget::sendInlineRequest() {
 	auto it = _inlineCache.find(_inlineQuery);
 	if (it != _inlineCache.cend()) {
 		nextOffset = it->second->nextOffset;
-		if (nextOffset.isEmpty()) {
-			_search->setLoading(false);
-			return;
-		}
+	}
+	if (!td_gifs_list_can_request_page(
+			it != _inlineCache.cend(), !nextOffset.isEmpty())) {
+		_search->setLoading(false);
+		return;
 	}
 
 	_search->setLoading(true);

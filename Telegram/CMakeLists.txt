@@ -607,6 +607,7 @@ PRIVATE
     chat_helpers/field_autocomplete_bridge.h
     chat_helpers/gifs_list_widget.cpp
     chat_helpers/gifs_list_widget.h
+    chat_helpers/gifs_list_bridge.h
     chat_helpers/message_field.cpp
     chat_helpers/message_field.h
     chat_helpers/message_field_bridge.h
@@ -1295,6 +1296,7 @@ PRIVATE
     history/view/history_view_pinned_section.h
     history/view/history_view_pinned_tracker.cpp
     history/view/history_view_pinned_tracker.h
+    history/view/pinned_tracker_bridge.h
     history/view/history_view_quick_action.cpp
     history/view/history_view_quick_action.h
     history/view/history_view_reaction_preview.cpp
@@ -1318,6 +1320,7 @@ PRIVATE
     history/view/history_view_self_forwards_tagger.h
     history/view/history_view_send_action.cpp
     history/view/history_view_send_action.h
+    history/view/send_action_bridge.h
     history/view/history_view_selection_modifier.cpp
     history/view/history_view_selection_modifier.h
     history/view/history_view_service_message.cpp
