@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "api/api_send_progress.h"
 
+#include "api/api_send_progress_bridge.h"
+
 #include "apiwrap.h"
 #include "base/unixtime.h"
 #include "data/data_peer.h"
@@ -18,16 +20,26 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace Api {
 namespace {
 
-constexpr auto kCancelTypingActionTimeout = crl::time(5000);
-constexpr auto kSendMySpeakingInterval = 3 * crl::time(1000);
-constexpr auto kSendMyTypingInterval = 5 * crl::time(1000);
+using namespace SendProgressBridge;
+
+static_assert(int(SendProgressType::Typing) == 0);
+static_assert(int(SendProgressType::Speaking) == 13);
+
 constexpr auto kSendTypingsToOfflineFor = TimeId(30);
 
 } // namespace
 
 SendProgressManager::SendProgressManager(not_null<Main::Session*> session)
 : _session(session)
+, _activity(tdesktop_send_progress_create())
 , _stopTypingTimer([=] { cancelTyping(base::take(_stopTypingHistory)); }) {
+}
+
+SendProgressManager::~SendProgressManager() = default;
+
+void SendProgressManager::StateDeleter::operator()(
+		SendProgressBridge::State *state) const {
+	tdesktop_send_progress_destroy(state);
 }
 
 void SendProgressManager::cancel(
@@ -40,11 +52,24 @@ void SendProgressManager::cancel(
 		not_null<History*> history,
 		MsgId topMsgId,
 		SendProgressType type) {
-	const auto i = _requests.find(Key{ history, topMsgId, type });
-	if (i != _requests.end()) {
-		_session->api().request(i->second).cancel();
-		_requests.erase(i);
+	const auto cancellation = tdesktop_send_progress_cancel(
+		_activity.get(),
+		reinterpret_cast<std::uintptr_t>(history.get()),
+		topMsgId.bare,
+		int(type));
+	if (cancellation.pending) {
+		cancelPending(Key{ history, topMsgId, type }, cancellation.requestId);
 	}
+}
+
+void SendProgressManager::cancelPending(const Key &key, mtpRequestId requestId) {
+	_session->api().request(requestId).cancel();
+	tdesktop_send_progress_cancelled(
+		_activity.get(),
+		reinterpret_cast<std::uintptr_t>(key.history.get()),
+		key.topMsgId.bare,
+		int(key.type),
+		requestId);
 }
 
 void SendProgressManager::cancelTyping(not_null<History*> history) {
@@ -72,40 +97,19 @@ void SendProgressManager::update(
 		return;
 	}
 
-	const auto doing = (progress >= 0);
-	const auto key = Key{ history, topMsgId, type };
-	if (updated(key, doing)) {
-		cancel(history, topMsgId, type);
-		if (doing) {
-			send(key, progress);
-		}
+	const auto update = tdesktop_send_progress_update(
+		_activity.get(),
+		reinterpret_cast<std::uintptr_t>(history.get()),
+		topMsgId.bare,
+		int(type),
+		crl::now(),
+		progress >= 0);
+	if (update.cancellation.pending) {
+		cancelPending(Key{ history, topMsgId, type }, update.cancellation.requestId);
 	}
-}
-
-bool SendProgressManager::updated(const Key &key, bool doing) {
-	const auto now = crl::now();
-	const auto i = _updated.find(key);
-	if (doing) {
-		const auto sendEach = (key.type == SendProgressType::Speaking)
-			? kSendMySpeakingInterval
-			: kSendMyTypingInterval;
-		if (i == end(_updated)) {
-			_updated.emplace(key, now + 2 * sendEach);
-		} else if (i->second > now + sendEach) {
-			return false;
-		} else {
-			i->second = now + 2 * sendEach;
-		}
-	} else {
-		if (i == end(_updated)) {
-			return false;
-		} else if (i->second <= now) {
-			return false;
-		} else {
-			_updated.erase(i);
-		}
+	if (update.send) {
+		send(Key{ history, topMsgId, type }, progress);
 	}
-	return true;
 }
 
 void SendProgressManager::send(const Key &key, int progress) {
@@ -143,11 +147,15 @@ void SendProgressManager::send(const Key &key, int progress) {
 	)).done([=](const MTPBool &result, mtpRequestId requestId) {
 		done(requestId);
 	}).send();
-	_requests.emplace(key, requestId);
-
-	if (key.type == Type::Typing) {
+	const auto timeout = tdesktop_send_progress_sent(
+		_activity.get(),
+		reinterpret_cast<std::uintptr_t>(key.history.get()),
+		key.topMsgId.bare,
+		int(key.type),
+		requestId);
+	if (timeout) {
 		_stopTypingHistory = key.history;
-		_stopTypingTimer.callOnce(kCancelTypingActionTimeout);
+		_stopTypingTimer.callOnce(timeout);
 	}
 }
 
@@ -171,12 +179,7 @@ bool SendProgressManager::skipRequest(const Key &key) const {
 }
 
 void SendProgressManager::done(mtpRequestId requestId) {
-	for (auto i = _requests.begin(), e = _requests.end(); i != e; ++i) {
-		if (i->second == requestId) {
-			_requests.erase(i);
-			break;
-		}
-	}
+	tdesktop_send_progress_done(_activity.get(), requestId);
 }
 
 } // namespace Api

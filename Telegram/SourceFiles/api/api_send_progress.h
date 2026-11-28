@@ -10,6 +10,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "api/api_common.h"
 #include "base/timer.h"
 
+#include <memory>
+
 class History;
 
 namespace Main {
@@ -17,6 +19,10 @@ class Session;
 } // namespace Main
 
 namespace Api {
+
+namespace SendProgressBridge {
+struct State;
+} // namespace SendProgressBridge
 
 enum class SendProgressType {
 	Typing,
@@ -53,6 +59,7 @@ struct SendProgress {
 class SendProgressManager final {
 public:
 	SendProgressManager(not_null<Main::Session*> session);
+	~SendProgressManager();
 
 	void update(
 		not_null<History*> history,
@@ -78,25 +85,19 @@ private:
 		MsgId topMsgId = 0;
 		SendProgressType type = SendProgressType();
 
-		inline bool operator<(const Key &other) const {
-			return (history < other.history)
-				|| (history == other.history && topMsgId < other.topMsgId)
-				|| (history == other.history
-					&& topMsgId == other.topMsgId
-					&& type < other.type);
-		}
 	};
 
-	bool updated(const Key &key, bool doing);
-
+	void cancelPending(const Key &key, mtpRequestId requestId);
 	void send(const Key &key, int progress);
 	void done(mtpRequestId requestId);
 
 	[[nodiscard]] bool skipRequest(const Key &key) const;
 
 	const not_null<Main::Session*> _session;
-	base::flat_map<Key, mtpRequestId> _requests;
-	base::flat_map<Key, crl::time> _updated;
+	struct StateDeleter {
+		void operator()(SendProgressBridge::State *state) const;
+	};
+	std::unique_ptr<SendProgressBridge::State, StateDeleter> _activity;
 	base::Timer _stopTypingTimer;
 	History *_stopTypingHistory = nullptr;
 

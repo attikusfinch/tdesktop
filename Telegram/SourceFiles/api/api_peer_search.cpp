@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "api/api_peer_search.h"
 
+#include "api/api_peer_search_bridge.h"
+
 #include "api/api_single_message_search.h"
 #include "apiwrap.h"
 #include "data/data_session.h"
@@ -14,13 +16,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "main/main_session.h"
 
 namespace Api {
-namespace {
-
-constexpr auto kMinSponsoredQueryLength = 4;
-constexpr auto kTypedLimit = 50;
-
-} // namespace
-
 PeerSearch::PeerSearch(not_null<Main::Session*> session, Type type)
 : _session(session)
 , _type(type) {
@@ -43,38 +38,50 @@ void PeerSearch::request(
 		return;
 	}
 	auto &cache = _cache[_query];
-	if (cache.peersReady && cache.sponsoredReady) {
+	using namespace PeerSearchBridge;
+	const auto plan = tdesktop_peer_search_plan(
+		cache.peersReady,
+		cache.sponsoredReady,
+		cache.requested,
+		type == RequestType::CacheOnly,
+		_type == Type::WithSponsored,
+		_type == Type::Channels || _type == Type::Bots,
+		_query.size(),
+		SearchPeopleLimit);
+	switch (plan.action) {
+	case RequestAction::PublishCached:
 		finish(cache.result);
 		return;
-	} else if (type == RequestType::CacheOnly) {
+	case RequestAction::DropCallback:
 		_callback = nullptr;
 		return;
-	} else if (cache.requested) {
+	case RequestAction::AwaitPending:
 		return;
+	case RequestAction::RequestPeers:
+	case RequestAction::RequestBoth:
+		break;
 	}
 	cache.requested = true;
 	cache.result.query = _query;
-	if (_type != Type::WithSponsored
-		|| _query.size() < kMinSponsoredQueryLength) {
-		cache.sponsoredReady = true;
-	} else {
+	if (plan.action == RequestAction::RequestBoth) {
 		requestSponsored();
+	} else {
+		cache.sponsoredReady = true;
 	}
-	requestPeers();
+	requestPeers(plan.peerLimit);
 }
 
-void PeerSearch::requestPeers() {
+void PeerSearch::requestPeers(int limit) {
 	using Flag = MTPcontacts_Search::Flag;
 	const auto flags = (_type == Type::Channels)
 		? Flag::f_broadcasts
 		: (_type == Type::Bots)
 		? Flag::f_bots
 		: Flag();
-	const auto typed = (flags != Flag());
 	const auto requestId = _session->api().request(MTPcontacts_Search(
 		MTP_flags(flags),
 		MTP_string(_query),
-		MTP_int(typed ? kTypedLimit : SearchPeopleLimit)
+		MTP_int(limit)
 	)).done([=](const MTPcontacts_Found &result, mtpRequestId requestId) {
 		const auto &data = result.data();
 		_session->data().processUsers(data.vusers());
