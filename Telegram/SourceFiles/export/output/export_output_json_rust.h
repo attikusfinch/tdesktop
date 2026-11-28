@@ -365,6 +365,35 @@ struct JsonEmbedPost {
 	std::uint64_t authorPhotoId;
 };
 
+struct JsonGramTransfer {
+	std::int64_t amount;
+	JsonBytes peerAddress;
+	JsonBytes transactionId;
+	JsonBytes comment;
+	JsonBytes onrampProviderName;
+	std::uint8_t commentEncrypted;
+	std::uint8_t out;
+};
+
+struct JsonWalletTonConnectRequest {
+	std::uint64_t sessionId;
+	std::int64_t expires;
+	JsonBytes topic;
+	JsonBytes traceId;
+	std::uint8_t accepted;
+	std::uint8_t declined;
+};
+
+struct JsonPaidMessagesRefunded {
+	std::int32_t messages;
+	std::int64_t stars;
+};
+
+struct JsonPaidMessagesPrice {
+	std::int32_t stars;
+	std::uint8_t broadcastAllowed;
+};
+
 struct JsonRichNode {
 	JsonBytes text;
 	JsonBytes additional;
@@ -595,6 +624,25 @@ void desktop_export_json_embed_post(
 	const JsonEmbedPost *post,
 	std::size_t depth,
 	JsonWrite write,
+	void *context) noexcept;
+void desktop_export_json_gram_transfer(
+	const JsonGramTransfer *input,
+	JsonWriteFields write,
+	void *context) noexcept;
+
+void desktop_export_json_ton_connect_request(
+	const JsonWalletTonConnectRequest *input,
+	JsonWriteFields write,
+	void *context) noexcept;
+
+void desktop_export_json_paid_messages_refund(
+	const JsonPaidMessagesRefunded *input,
+	JsonWriteFields write,
+	void *context) noexcept;
+
+void desktop_export_json_paid_messages_price_change(
+	const JsonPaidMessagesPrice *input,
+	JsonWriteFields write,
 	void *context) noexcept;
 void desktop_export_json_item_start(
 	const JsonBytes *key,

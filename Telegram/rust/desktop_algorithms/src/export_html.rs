@@ -9,12 +9,14 @@ mod gift_offers;
 mod giveaways;
 mod lists;
 mod media;
+mod paid_posts;
 mod polls;
 mod profile_media;
 mod references;
 mod sessions;
 mod tables;
 mod thumbnails;
+mod wallet_actions;
 
 use std::{borrow::Cow, ffi::c_void, slice};
 

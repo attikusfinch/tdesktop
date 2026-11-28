@@ -1820,14 +1820,24 @@ QByteArray SerializeMessage(
 		}
 	}, [&](const ActionPaidMessagesRefunded &data) {
 		pushActor();
-		pushAction("paid_messages_refund");
-		push("messages_count", data.messages);
-		push("stars_count", data.stars);
+		const auto input = details::JsonPaidMessagesRefunded{
+			.messages = data.messages,
+			.stars = data.stars,
+		};
+		details::desktop_export_json_paid_messages_refund(
+			&input,
+			appendFields,
+			&values);
 	}, [&](const ActionPaidMessagesPrice &data) {
 		pushActor();
-		pushAction("paid_messages_price_change");
-		push("price_stars", data.stars);
-		push("is_broadcast_messages_allowed", data.broadcastAllowed);
+		const auto input = details::JsonPaidMessagesPrice{
+			.stars = data.stars,
+			.broadcastAllowed = std::uint8_t(data.broadcastAllowed),
+		};
+		details::desktop_export_json_paid_messages_price_change(
+			&input,
+			appendFields,
+			&values);
 	}, [&](const ActionTodoCompletions &data) {
 		pushActor();
 		pushAction("todo_completions");
@@ -1910,29 +1920,33 @@ QByteArray SerializeMessage(
 		pushBare("bot", wrapUserName(data.botId));
 	}, [&](const ActionGramTransfer &data) {
 		pushActor();
-		pushAction("gram_transfer");
-		push("amount_whole", data.amount / Data::kNanosInGram);
-		push("amount_nano", data.amount % Data::kNanosInGram);
-		push("peer_address", data.peerAddress);
-		push("transaction_id", data.transactionId);
-		push("comment_encrypted", data.commentEncrypted);
-		if (data.commentEncrypted) {
-			push("encrypted_comment_base64", data.comment);
-		} else {
-			push("comment", data.comment);
-		}
-		if (!message.out) {
-			push("onramp_provider_name", data.onrampProviderName);
-		}
+		const auto input = details::JsonGramTransfer{
+			.amount = data.amount,
+			.peerAddress = BorrowJsonBytes(data.peerAddress),
+			.transactionId = BorrowJsonBytes(data.transactionId),
+			.comment = BorrowJsonBytes(data.comment),
+			.onrampProviderName = BorrowJsonBytes(data.onrampProviderName),
+			.commentEncrypted = std::uint8_t(data.commentEncrypted),
+			.out = std::uint8_t(message.out),
+		};
+		details::desktop_export_json_gram_transfer(
+			&input,
+			appendFields,
+			&values);
 	}, [&](const ActionWalletTonConnectRequest &data) {
 		pushActor();
-		pushAction("ton_connect_request");
-		push("session_id", data.sessionId);
-		push("expires", data.expires);
-		push("topic", data.topic);
-		push("trace_id", data.traceId);
-		push("accepted", data.accepted);
-		push("declined", data.declined);
+		const auto input = details::JsonWalletTonConnectRequest{
+			.sessionId = data.sessionId,
+			.expires = data.expires,
+			.topic = BorrowJsonBytes(data.topic),
+			.traceId = BorrowJsonBytes(data.traceId),
+			.accepted = std::uint8_t(data.accepted),
+			.declined = std::uint8_t(data.declined),
+		};
+		details::desktop_export_json_ton_connect_request(
+			&input,
+			appendFields,
+			&values);
 	}, [&](const ActionNoPaidMessagesTokenUsed &data) {
 		pushActor();
 		pushAction("no_paid_messages_token_used");

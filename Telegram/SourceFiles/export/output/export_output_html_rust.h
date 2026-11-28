@@ -472,6 +472,53 @@ struct EmbedPostInput {
 	bool itemsEndMedia;
 };
 
+struct PaidMessagesRefundedInput {
+	Bytes peer;
+	Bytes stars;
+	Bytes messages;
+	bool out;
+};
+
+struct PaidMessagesPriceInput {
+	Bytes stars;
+	bool channel;
+	bool broadcastAllowed;
+};
+
+struct SuggestedPostApprovalInput {
+	Bytes from;
+	Bytes price;
+	Bytes date;
+	Bytes time;
+	Bytes comment;
+	bool rejected;
+	bool ton;
+	bool scheduled;
+};
+
+struct SuggestedPostSuccessInput {
+	Bytes price;
+	bool ton;
+};
+
+struct GramTransferInput {
+	Bytes amount;
+	Bytes peer;
+	Bytes address;
+	Bytes provider;
+	Bytes transactionId;
+	Bytes comment;
+	Bytes encryptedOpen;
+	Bytes encryptedClose;
+	bool out;
+};
+
+struct WalletTonConnectRequestInput {
+	Bytes topic;
+	bool accepted;
+	bool declined;
+};
+
 using Write = void (*)(void *, const char *, std::size_t);
 
 // All buffers are borrowed for the duration of the call. The sink consumes
@@ -627,6 +674,41 @@ void tg_export_html_plan_embed_post(
 	EmbedCard &card,
 	void *context,
 	void (*write)(void *, const Attribute *, std::size_t));
+
+void tg_export_html_paid_messages_refunded(
+	const PaidMessagesRefundedInput &input,
+	void *context,
+	Write write);
+
+void tg_export_html_paid_messages_price(
+	const PaidMessagesPriceInput &input,
+	void *context,
+	Write write);
+
+void tg_export_html_suggested_post_approval(
+	const SuggestedPostApprovalInput &input,
+	void *context,
+	Write write);
+
+void tg_export_html_suggested_post_success(
+	const SuggestedPostSuccessInput &input,
+	void *context,
+	Write write);
+
+void tg_export_html_suggested_post_refund(
+	bool payerInitiated,
+	void *context,
+	Write write);
+
+void tg_export_html_gram_transfer(
+	const GramTransferInput &input,
+	void *context,
+	Write write);
+
+void tg_export_html_wallet_ton_connect_request(
+	const WalletTonConnectRequestInput &input,
+	void *context,
+	Write write);
 
 void tg_export_html_escape(
 	Bytes value, bool linkify, void *context, Write write);
