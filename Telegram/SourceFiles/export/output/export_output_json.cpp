@@ -1031,7 +1031,11 @@ QByteArray SerializeRichBlock(
 		&& data.kind != Kind::List
 		&& data.kind != Kind::Quote
 		&& data.kind != Kind::Table
-		&& data.kind != Kind::Details) {
+		&& data.kind != Kind::Details
+		&& data.kind != Kind::Photo
+		&& data.kind != Kind::Video
+		&& data.kind != Kind::Audio
+		&& data.kind != Kind::File) {
 		values.emplace_back(
 			"type",
 			SerializeString(RichBlockKindToString(data.kind)));
@@ -1124,54 +1128,38 @@ QByteArray SerializeRichBlock(
 				&result);
 			return result;
 		}
-		case Kind::Photo:
-			values.emplace_back(
-				"photo_id",
-				SerializeRichNumberString(data.photoId));
+		case Kind::Photo: {
+			auto photo = std::vector<RichJsonField>();
 			AppendRichPhotoMetadata(
-				values,
+				photo,
 				FindRichPhoto(context, data.photoId),
 				"photo",
 				"photo_skip_reason",
 				"photo_file_size",
 				"width",
 				"height");
-			values.emplace_back(
-				"spoiler",
-				SerializeRichBool(data.spoiler));
-			if (data.optionalUrl) {
-				values.emplace_back(
-					"url",
-					SerializeString(*data.optionalUrl));
-			}
-			if (data.optionalWebpageId) {
-				values.emplace_back(
-					"webpage_id",
-					SerializeRichNumberString(*data.optionalWebpageId));
-			}
-			values.emplace_back(
-				"caption",
-				SerializeRichCaption(context, data.caption));
-			break;
-		case Kind::Video:
-			values.emplace_back(
-				"document_id",
-				SerializeRichNumberString(data.documentId));
-			AppendRichDocumentMetadata(
-				values,
-				FindRichDocument(context, data.documentId),
-				true);
-			values.emplace_back(
-				"autoplay",
-				SerializeRichBool(data.autoplay));
-			values.emplace_back("loop", SerializeRichBool(data.loop));
-			values.emplace_back(
-				"spoiler",
-				SerializeRichBool(data.spoiler));
-			values.emplace_back(
-				"caption",
-				SerializeRichCaption(context, data.caption));
-			break;
+			const auto fields = photo
+				| ranges::views::transform(BorrowRichJsonField)
+				| ranges::to_vector;
+			const auto caption = SerializeRichCaption(context, data.caption);
+			const auto block = details::JsonPhotoBlock{
+				.url = BorrowOptionalJsonBytes(data.optionalUrl),
+				.caption = BorrowJsonBytes(caption),
+				.fields = fields.data(),
+				.fieldCount = fields.size(),
+				.photoId = data.photoId,
+				.webpageId = data.optionalWebpageId.value_or(0),
+				.hasWebpageId = data.optionalWebpageId.has_value(),
+				.spoiler = data.spoiler,
+			};
+			auto result = QByteArray();
+			details::desktop_export_json_photo_block(
+				&block,
+				context.json.nesting.size() - 1,
+				WriteExportJson,
+				&result);
+			return result;
+		}
 		case Kind::Cover:
 			Expects(data.blocks.size() == 1);
 			values.emplace_back(
@@ -1196,19 +1184,42 @@ QByteArray SerializeRichBlock(
 				"channel",
 				SerializeRichChannel(context, data.channel));
 			break;
+		case Kind::Video:
 		case Kind::Audio:
-		case Kind::File:
-			values.emplace_back(
-				"document_id",
-				SerializeRichNumberString(data.documentId));
+		case Kind::File: {
+			auto document = std::vector<RichJsonField>();
 			AppendRichDocumentMetadata(
-				values,
+				document,
 				FindRichDocument(context, data.documentId),
 				true);
-			values.emplace_back(
-				"caption",
-				SerializeRichCaption(context, data.caption));
-			break;
+			const auto fields = document
+				| ranges::views::transform(BorrowRichJsonField)
+				| ranges::to_vector;
+			const auto caption = SerializeRichCaption(context, data.caption);
+			using DocumentKind = details::JsonDocumentBlockKind;
+			const auto kind = (data.kind == Kind::Video)
+				? DocumentKind::Video
+				: (data.kind == Kind::Audio)
+				? DocumentKind::Audio
+				: DocumentKind::File;
+			const auto block = details::JsonDocumentBlock{
+				.caption = BorrowJsonBytes(caption),
+				.fields = fields.data(),
+				.fieldCount = fields.size(),
+				.documentId = data.documentId,
+				.kind = kind,
+				.autoplay = data.autoplay,
+				.loop = data.loop,
+				.spoiler = data.spoiler,
+			};
+			auto result = QByteArray();
+			details::desktop_export_json_document_block(
+				&block,
+				context.json.nesting.size() - 1,
+				WriteExportJson,
+				&result);
+			return result;
+		}
 		case Kind::Math:
 			values.emplace_back("formula", SerializeString(data.formula));
 			break;
@@ -1597,15 +1608,22 @@ QByteArray SerializeMessage(
 		pushReplyToMsgId("game_message_id");
 		push("score", data.score);
 	}, [&](const ActionPaymentSent &data) {
-		pushAction("send_payment");
-		push("amount", data.amount);
-		push("currency", data.currency);
-		pushReplyToMsgId("invoice_message_id");
-		if (data.recurringUsed) {
-			push("recurring", "used");
-		} else if (data.recurringInit) {
-			push("recurring", "init");
-		}
+		const auto replyToPeerId = (message.replyToMsgId
+				&& message.replyToPeerId)
+			? wrapPeerId(message.replyToPeerId)
+			: QByteArray();
+		const auto input = details::JsonPaymentSent{
+			.amount = data.amount,
+			.currency = BorrowJsonBytes(data.currency),
+			.replyToPeerId = BorrowJsonBytes(replyToPeerId),
+			.replyToMsgId = message.replyToMsgId,
+			.recurringUsed = std::uint8_t(data.recurringUsed),
+			.recurringInit = std::uint8_t(data.recurringInit),
+		};
+		details::desktop_export_json_payment_sent(
+			&input,
+			appendFields,
+			&values);
 	}, [&](const ActionPhoneCall &data) {
 		pushActor();
 		using State = ActionPhoneCall::State;
@@ -1716,13 +1734,14 @@ QByteArray SerializeMessage(
 		push("button_text", data.text);
 	}, [&](const ActionGiftPremium &data) {
 		pushActor();
-		pushAction("send_premium_gift");
-		if (!data.cost.isEmpty()) {
-			push("cost", data.cost);
-		}
-		if (data.days) {
-			push("days", data.days);
-		}
+		const auto input = details::JsonGiftPremium{
+			.cost = BorrowJsonBytes(data.cost),
+			.days = data.days,
+		};
+		details::desktop_export_json_gift_premium(
+			&input,
+			appendFields,
+			&values);
 	}, [&](const ActionTopicCreate &data) {
 		pushActor();
 		pushAction("topic_created");
@@ -1751,21 +1770,32 @@ QByteArray SerializeMessage(
 		}
 		push("peers", SerializeArray(context, values));
 	}, [&](const ActionGiftCode &data) {
-		pushAction("gift_code_prize");
-		push("gift_code", data.code);
-		if (data.boostPeerId) {
-			push("boost_peer_id", data.boostPeerId);
-		}
-		push("days", data.days);
-		push("unclaimed", data.unclaimed);
-		push("via_giveaway", data.viaGiveaway);
+		const auto boostPeerId = data.boostPeerId
+			? wrapPeerId(data.boostPeerId)
+			: QByteArray();
+		const auto input = details::JsonGiftCode{
+			.code = BorrowJsonBytes(data.code),
+			.boostPeerId = BorrowJsonBytes(boostPeerId),
+			.days = data.days,
+			.unclaimed = std::uint8_t(data.unclaimed),
+			.viaGiveaway = std::uint8_t(data.viaGiveaway),
+		};
+		details::desktop_export_json_gift_code(
+			&input,
+			appendFields,
+			&values);
 	}, [&](const ActionGiveawayLaunch &data) {
 		pushAction("giveaway_launch");
 	}, [&](const ActionGiveawayResults &data) {
-		pushAction("giveaway_results");
-		push("winners", data.winners);
-		push("unclaimed", data.unclaimed);
-		push("stars", data.credits);
+		const auto input = details::JsonGiveawayServiceResults{
+			.winners = data.winners,
+			.unclaimed = data.unclaimed,
+			.credits = std::uint8_t(data.credits),
+		};
+		details::desktop_export_json_giveaway_service_results(
+			&input,
+			appendFields,
+			&values);
 	}, [&](const ActionSetChatWallPaper &data) {
 		pushActor();
 		pushAction(data.same
@@ -1777,33 +1807,48 @@ QByteArray SerializeMessage(
 		pushAction("boost_apply");
 		push("boosts", data.boosts);
 	}, [&](const ActionPaymentRefunded &data) {
-		pushAction("refunded_payment");
-		push("amount", data.amount);
-		push("currency", data.currency);
-		pushBare("peer_name", wrapPeerName(data.peerId));
-		push("peer_id", data.peerId);
-		push("charge_id", data.transactionId);
+		const auto peerName = wrapPeerName(data.peerId);
+		const auto peerId = wrapPeerId(data.peerId);
+		const auto input = details::JsonPaymentRefunded{
+			.amount = data.amount,
+			.currency = BorrowJsonBytes(data.currency),
+			.peerName = BorrowJsonBytes(peerName),
+			.peerId = BorrowJsonBytes(peerId),
+			.chargeId = BorrowJsonBytes(data.transactionId),
+		};
+		details::desktop_export_json_payment_refunded(
+			&input,
+			appendFields,
+			&values);
 	}, [&](const ActionGiftCredits &data) {
 		pushActor();
-		pushAction(data.amount.ton()
-			? "send_ton_gift"
-			: "send_stars_gift");
-		if (!data.cost.isEmpty()) {
-			push("cost", data.cost);
-		}
-		if (data.amount) {
-			push("amount_whole", data.amount.whole());
-			push("amount_nano", data.amount.nano());
-		}
+		const auto input = details::JsonGiftCredits{
+			.cost = BorrowJsonBytes(data.cost),
+			.whole = data.amount.whole(),
+			.nano = data.amount.nano(),
+			.ton = std::uint8_t(data.amount.ton()),
+			.hasAmount = std::uint8_t(bool(data.amount)),
+		};
+		details::desktop_export_json_gift_credits(
+			&input,
+			appendFields,
+			&values);
 	}, [&](const ActionPrizeStars &data) {
 		pushActor();
-		pushAction("stars_prize");
-		push("boost_peer_id", data.peerId);
-		pushBare("boost_peer_name", wrapPeerName(data.peerId));
-		push("stars", data.amount);
-		push("is_unclaimed", data.isUnclaimed);
-		push("giveaway_msg_id", data.giveawayMsgId);
-		push("transaction_id", data.transactionId);
+		const auto peerId = wrapPeerId(data.peerId);
+		const auto peerName = wrapPeerName(data.peerId);
+		const auto input = details::JsonPrizeStars{
+			.peerId = BorrowJsonBytes(peerId),
+			.peerName = BorrowJsonBytes(peerName),
+			.amount = data.amount,
+			.transactionId = BorrowJsonBytes(data.transactionId),
+			.giveawayMsgId = data.giveawayMsgId,
+			.isUnclaimed = std::uint8_t(data.isUnclaimed),
+		};
+		details::desktop_export_json_prize_stars(
+			&input,
+			appendFields,
+			&values);
 	}, [&](const ActionStarGift &data) {
 		pushActor();
 		const auto input = details::JsonStarGiftAction{
