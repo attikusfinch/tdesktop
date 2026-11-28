@@ -38,9 +38,16 @@ extern "C" InlineBotLayoutSize tdesktop_inline_media_frame(
 extern "C" InlineBotLayoutSize tdesktop_inline_game_frame(
 	InlineBotLayoutSize size,
 	InlineBotLayoutSize previous,
-	std::int32_t thumb);
+	InlineBotLayoutSize bounds);
 
-extern "C" std::int32_t tdesktop_inline_text_row_height(
+struct InlineBotTextRow {
+	std::int32_t height;
+	std::int32_t descriptionTop;
+	std::int32_t descriptionLines;
+	std::int32_t urlTop;
+};
+
+extern "C" InlineBotTextRow tdesktop_inline_text_row_height(
 	std::int32_t titleHeight,
 	std::int32_t descriptionHeight,
 	std::int32_t titleLineHeight,
@@ -48,3 +55,42 @@ extern "C" std::int32_t tdesktop_inline_text_row_height(
 	std::int32_t hasUrl,
 	std::int32_t thumb,
 	std::int32_t padding);
+
+enum class InlineBotFileFormat : std::int32_t {
+	Unchanged,
+	Size,
+	DurationAndSize,
+	GifAndSize,
+	Duration,
+	Gif,
+	Failed,
+	Progress,
+	Played,
+};
+
+struct InlineBotFileStatusInput {
+	std::int64_t previousSize;
+	std::int64_t offset;
+	std::int64_t position;
+	std::int64_t length;
+	std::int64_t durationMs;
+	std::int32_t frequency;
+	std::uint8_t failed;
+	std::uint8_t uploading;
+	std::uint8_t loading;
+	std::uint8_t loaded;
+	std::uint8_t playing;
+	std::uint8_t showPause;
+	std::uint8_t seeking;
+};
+
+struct InlineBotFileStatus {
+	std::int64_t size;
+	std::int64_t elapsed;
+	std::int32_t duration;
+	InlineBotFileFormat format;
+	std::uint8_t showPause;
+};
+
+extern "C" InlineBotFileStatus tdesktop_inline_file_status(
+	const InlineBotFileStatusInput *input);

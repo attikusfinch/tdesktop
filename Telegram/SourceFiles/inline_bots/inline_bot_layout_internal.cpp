@@ -21,7 +21,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "history/view/media/history_view_media_common.h"
 #include "history/view/history_view_cursor_state.h"
 #include "history/history_location_manager.h"
-#include "inline_bots/inline_bot_layout_rust.h"
 #include "inline_bots/inline_bot_result.h"
 #include "lang/lang_keys.h"
 #include "lottie/lottie_single_player.h"
@@ -89,6 +88,47 @@ using ::Media::ValidFrameSize;
 
 [[nodiscard]] bool CanPlayInline(not_null<DocumentData*> document) {
 	return ValidFrameSize(document->dimensions, kMaxInlineArea);
+}
+
+static_assert(Ui::FileStatusSizeReady == 0xFFFFFFF0LL);
+static_assert(Ui::FileStatusSizeLoaded == 0xFFFFFFF1LL);
+static_assert(Ui::FileStatusSizeFailed == 0xFFFFFFF2LL);
+
+[[nodiscard]] InlineBotTextRow MeasureTextRow(
+		const Ui::Text::String &title,
+		const Ui::Text::String &description,
+		int textWidth,
+		bool hasUrl,
+		int thumb) {
+	const auto titleHeight = title.countHeight(textWidth);
+	const auto descriptionHeight = description.countHeight(textWidth);
+	return tdesktop_inline_text_row_height(
+		titleHeight,
+		descriptionHeight,
+		st::semiboldFont->height,
+		st::normalFont->height,
+		hasUrl ? 1 : 0,
+		thumb,
+		st::inlineRowMargin * 2 + st::inlineRowBorder);
+}
+
+void DrawTextRow(
+		Painter &p,
+		const Ui::Text::String &title,
+		const Ui::Text::String &description,
+		const InlineBotTextRow &row,
+		int left,
+		int width) {
+	p.setPen(st::inlineTitleFg);
+	title.drawLeftElided(p, left, st::inlineRowMargin, width - left, width, 2);
+	p.setPen(st::inlineDescriptionFg);
+	description.drawLeftElided(
+		p,
+		left,
+		st::inlineRowMargin + row.descriptionTop,
+		width - left,
+		width,
+		row.descriptionLines);
 }
 
 } // namespace
@@ -1138,59 +1178,86 @@ void File::checkAnimationFinished() const {
 
 bool File::updateStatusText() const {
 	ensureDataMediaCreated();
-	auto showPause = false;
-	auto statusSize = int64();
-	auto realDuration = TimeId();
-	if (_document->status == FileDownloadFailed || _document->status == FileUploadFailed) {
-		statusSize = Ui::FileStatusSizeFailed;
-	} else if (_document->uploading()) {
-		statusSize = _document->uploadingData->offset;
-	} else if (_document->loading()) {
-		statusSize = _document->loadOffset();
-	} else if (_documentMedia->loaded()) {
-		statusSize = Ui::FileStatusSizeLoaded;
-	} else {
-		statusSize = Ui::FileStatusSizeReady;
+	auto input = InlineBotFileStatusInput{};
+	input.previousSize = _statusSize;
+	input.failed = (_document->status == FileDownloadFailed)
+		|| (_document->status == FileUploadFailed);
+	if (!input.failed) {
+		input.uploading = _document->uploading();
+		input.loading = !input.uploading && _document->loading();
+		if (input.uploading) {
+			input.offset = _document->uploadingData->offset;
+		} else if (input.loading) {
+			input.offset = _document->loadOffset();
+		} else {
+			input.loaded = _documentMedia->loaded();
+		}
 	}
+	input.durationMs = (_document->isSong() || _document->isVoiceMessage())
+		? _document->duration()
+		: -1;
 
 	if (_document->isVoiceMessage() || _document->isAudioFile()) {
-		const auto type = _document->isVoiceMessage() ? AudioMsgId::Type::Voice : AudioMsgId::Type::Song;
-		const auto state = Media::Player::instance()->getState(type);
-		if (state.id == AudioMsgId(_document, FullMsgId(), state.id.externalPlayId()) && !Media::Player::IsStoppedOrStopping(state.state)) {
-			statusSize = -1 - (state.position / state.frequency);
-			realDuration = (state.length / state.frequency);
-			showPause = Media::Player::ShowPauseIcon(state.state);
+		const auto type = _document->isVoiceMessage()
+			? AudioMsgId::Type::Voice
+			: AudioMsgId::Type::Song;
+		const auto player = Media::Player::instance();
+		const auto state = player->getState(type);
+		const auto matches = (state.id == AudioMsgId(
+			_document,
+			FullMsgId(),
+			state.id.externalPlayId()));
+		input.playing = matches
+			&& !Media::Player::IsStoppedOrStopping(state.state);
+		if (input.playing) {
+			input.position = state.position;
+			input.length = state.length;
+			input.frequency = state.frequency;
+			input.showPause = Media::Player::ShowPauseIcon(state.state);
 		}
-		if (!showPause && (state.id == AudioMsgId(_document, FullMsgId(), state.id.externalPlayId())) && Media::Player::instance()->isSeeking(AudioMsgId::Type::Song)) {
-			showPause = true;
-		}
+		input.seeking = !input.showPause
+			&& matches
+			&& player->isSeeking(AudioMsgId::Type::Song);
 	}
 
-	if (statusSize != _statusSize) {
-		const auto duration = _document->isSong()
-			? _document->duration()
-			: (_document->isVoiceMessage() ? _document->duration() : -1);
-		setStatusSize(statusSize, _document->size, (duration >= 0) ? (duration / 1000) : -1, realDuration);
+	const auto status = tdesktop_inline_file_status(&input);
+	if (status.format != InlineBotFileFormat::Unchanged) {
+		setStatusSize(status);
 	}
-	return showPause;
+	return status.showPause != 0;
 }
 
-void File::setStatusSize(
-		int64 newSize,
-		int64 fullSize,
-		TimeId duration,
-		TimeId realDuration) const {
-	_statusSize = newSize;
-	if (_statusSize == Ui::FileStatusSizeReady) {
-		_statusText = (duration >= 0) ? Ui::FormatDurationAndSizeText(duration, fullSize) : (duration < -1 ? Ui::FormatGifAndSizeText(fullSize) : Ui::FormatSizeText(fullSize));
-	} else if (_statusSize == Ui::FileStatusSizeLoaded) {
-		_statusText = (duration >= 0) ? Ui::FormatDurationText(duration) : (duration < -1 ? u"GIF"_q : Ui::FormatSizeText(fullSize));
-	} else if (_statusSize == Ui::FileStatusSizeFailed) {
+void File::setStatusSize(const InlineBotFileStatus &status) const {
+	using Format = InlineBotFileFormat;
+	_statusSize = status.size;
+	const auto fullSize = _document->size;
+	switch (status.format) {
+	case Format::Size:
+		_statusText = Ui::FormatSizeText(fullSize);
+		break;
+	case Format::DurationAndSize:
+		_statusText = Ui::FormatDurationAndSizeText(status.duration, fullSize);
+		break;
+	case Format::GifAndSize:
+		_statusText = Ui::FormatGifAndSizeText(fullSize);
+		break;
+	case Format::Duration:
+		_statusText = Ui::FormatDurationText(status.duration);
+		break;
+	case Format::Gif:
+		_statusText = u"GIF"_q;
+		break;
+	case Format::Failed:
 		_statusText = tr::lng_attach_failed(tr::now);
-	} else if (_statusSize >= 0) {
-		_statusText = Ui::FormatDownloadText(_statusSize, fullSize);
-	} else {
-		_statusText = Ui::FormatPlayedText(-_statusSize - 1, realDuration);
+		break;
+	case Format::Progress:
+		_statusText = Ui::FormatDownloadText(status.size, fullSize);
+		break;
+	case Format::Played:
+		_statusText = Ui::FormatPlayedText(status.elapsed, status.duration);
+		break;
+	case Format::Unchanged:
+		Unexpected("Unchanged inline file status.");
 	}
 }
 
@@ -1440,19 +1507,6 @@ int Article::textLeft() const {
 		: (st::defaultEmojiPan.headerLeft - st::inlineResultsLeft);
 }
 
-int Article::countHeight(int textWidth) const {
-	const auto titleHeight = _title.countHeight(textWidth);
-	const auto descriptionHeight = _description.countHeight(textWidth);
-	return tdesktop_inline_text_row_height(
-		titleHeight,
-		descriptionHeight,
-		st::semiboldFont->height,
-		st::normalFont->height,
-		_url ? 1 : 0,
-		_withThumb ? st::inlineThumbSize : 0,
-		st::inlineRowMargin * 2 + st::inlineRowBorder);
-}
-
 void Article::initDimensions() {
 	_maxw = st::emojiPanWidth - st::emojiScroll.width - st::inlineResultsLeft;
 	const auto textWidth = _maxw - textLeft();
@@ -1476,7 +1530,13 @@ int Article::resizeGetHeight(int width) {
 			_urlWidth = st::normalFont->width(_urlText);
 		}
 	}
-	_height = countHeight(textWidth);
+	_textRow = MeasureTextRow(
+		_title,
+		_description,
+		textWidth,
+		bool(_url),
+		_withThumb ? st::inlineThumbSize : 0);
+	_height = _textRow.height;
 	return _height;
 }
 
@@ -1509,21 +1569,14 @@ void Article::paint(Painter &p, const QRect &clip, const PaintContext *context) 
 		}
 	}
 
-	p.setPen(st::inlineTitleFg);
-	_title.drawLeftElided(p, left, st::inlineRowMargin, _width - left, _width, 2);
-	int32 titleHeight = std::min(
-		_title.countHeight(_width - left),
-		st::semiboldFont->height * 2);
-
-	p.setPen(st::inlineDescriptionFg);
-	int32 descriptionLines = (_withThumb || _url) ? 2 : 3;
-	_description.drawLeftElided(p, left, st::inlineRowMargin + titleHeight, _width - left, _width, descriptionLines);
-
+	DrawTextRow(p, _title, _description, _textRow, left, _width);
 	if (_url) {
-		int32 descriptionHeight = std::min(
-			_description.countHeight(_width - left),
-			st::normalFont->height * descriptionLines);
-		p.drawTextLeft(left, st::inlineRowMargin + titleHeight + descriptionHeight, _width, _urlText, _urlWidth);
+		p.drawTextLeft(
+			left,
+			st::inlineRowMargin + _textRow.urlTop,
+			_width,
+			_urlText,
+			_urlWidth);
 	}
 
 	if (!context->lastRow) {
@@ -1540,17 +1593,9 @@ TextState Article::getState(
 	auto left = _withThumb ? (st::inlineThumbSize + st::inlineThumbSkip) : 0;
 	if (QRect(left, 0, _width - left, _height).contains(point)) {
 		if (_url) {
-			const auto textWidth = _width - textLeft();
-			const auto titleHeight = std::min(
-				_title.countHeight(textWidth),
-				st::semiboldFont->height * 2);
-			const auto descriptionLines = 2;
-			const auto descriptionHeight = std::min(
-				_description.countHeight(textWidth),
-				st::normalFont->height * descriptionLines);
 			const auto urlRect = style::rtlrect(
 				textLeft(),
-				st::inlineRowMargin + titleHeight + descriptionHeight,
+				st::inlineRowMargin + _textRow.urlTop,
 				_urlWidth,
 				st::normalFont->height,
 				_width);
@@ -1670,8 +1715,10 @@ void Game::countFrameSize() {
 			const auto frame = tdesktop_inline_game_frame(
 				{ documentSize.width(), documentSize.height() },
 				{ _frameSize.width(), _frameSize.height() },
-				st::inlineThumbSize);
-			_frameSize = QSize(frame.width, frame.height);
+				{ st::inlineThumbSize, st::inlineThumbSize });
+			_frameSize = QSize(
+				frame.width ? frame.width : 1,
+				frame.height ? frame.height : 1);
 			if (_frameSize.isValid()) {
 				_frameSize = BoundFrameSize(
 					_frameSize.width(),
@@ -1679,19 +1726,6 @@ void Game::countFrameSize() {
 			}
 		}
 	}
-}
-
-int Game::countHeight(int textWidth) const {
-	const auto titleHeight = _title.countHeight(textWidth);
-	const auto descriptionHeight = _description.countHeight(textWidth);
-	return tdesktop_inline_text_row_height(
-		titleHeight,
-		descriptionHeight,
-		st::semiboldFont->height,
-		st::normalFont->height,
-		0,
-		st::inlineThumbSize,
-		st::inlineRowMargin * 2 + st::inlineRowBorder);
 }
 
 void Game::initDimensions() {
@@ -1707,7 +1741,13 @@ void Game::initDimensions() {
 
 int Game::resizeGetHeight(int width) {
 	_width = std::min(width, _maxw);
-	_height = countHeight(_width - (st::inlineThumbSize + st::inlineThumbSkip));
+	_textRow = MeasureTextRow(
+		_title,
+		_description,
+		_width - (st::inlineThumbSize + st::inlineThumbSkip),
+		false,
+		st::inlineThumbSize);
+	_height = _textRow.height;
 	return _height;
 }
 
@@ -1792,15 +1832,7 @@ void Game::paint(Painter &p, const QRect &clip, const PaintContext *context) con
 		}
 	}
 
-	p.setPen(st::inlineTitleFg);
-	_title.drawLeftElided(p, left, st::inlineRowMargin, _width - left, _width, 2);
-	int32 titleHeight = std::min(
-		_title.countHeight(_width - left),
-		st::semiboldFont->height * 2);
-
-	p.setPen(st::inlineDescriptionFg);
-	int32 descriptionLines = 2;
-	_description.drawLeftElided(p, left, st::inlineRowMargin + titleHeight, _width - left, _width, descriptionLines);
+	DrawTextRow(p, _title, _description, _textRow, left, _width);
 
 	if (!context->lastRow) {
 		p.fillRect(style::rtlrect(left, _height - st::inlineRowBorder, _width - left, st::inlineRowBorder, _width), st::inlineRowBorderFg);
@@ -1857,26 +1889,17 @@ void Game::validateThumbnail(Image *image, QSize size, bool good) const {
 		&& (_thumbGood || !good)) {
 		return;
 	}
-	const auto width = size.width();
-	const auto height = size.height();
-	auto w = std::max(style::ConvertScale(image->width()), 1);
-	auto h = std::max(style::ConvertScale(image->height()), 1);
-	auto resizeByHeight1 = (w * height > h * width) && (h >= height);
-	auto resizeByHeight2 = (h * width >= w * height) && (w < width);
-	if (resizeByHeight1 || resizeByHeight2) {
-		if (h > height) {
-			w = w * height / h;
-			h = height;
-		}
-	} else {
-		if (w > width) {
-			h = h * width / w;
-			w = width;
-		}
-	}
+	const auto original = InlineBotLayoutSize{
+		std::max(style::ConvertScale(image->width()), 1),
+		std::max(style::ConvertScale(image->height()), 1),
+	};
+	const auto frame = tdesktop_inline_game_frame(
+		original,
+		original,
+		{ size.width(), size.height() });
 	_thumbGood = good;
 	_thumb = image->pixNoCache(
-		QSize(w, h) * style::DevicePixelRatio(),
+		QSize(frame.width, frame.height) * style::DevicePixelRatio(),
 		{
 			.options = (Images::Option::TransparentBackground
 				| (good ? Images::Option() : Images::Option::Blur)),
