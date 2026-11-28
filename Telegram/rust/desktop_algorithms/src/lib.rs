@@ -65,6 +65,7 @@ mod keyboard_selection;
 mod lang_file_parser;
 mod lang_plural_rules;
 mod lang_values_runtime;
+mod message_bar;
 mod message_bubble;
 mod message_entities;
 mod message_field;

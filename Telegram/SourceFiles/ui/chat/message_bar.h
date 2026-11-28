@@ -101,11 +101,6 @@ private:
 	[[nodiscard]] BarState countBarState() const;
 	void ensureGradientsCreated(int size);
 
-	[[nodiscard]] static BodyAnimation DetectBodyAnimationType(
-		Animation *currentAnimation,
-		const MessageBarContent &currentContent,
-		const MessageBarContent &nextContent);
-
 	const style::MessageBar &_st;
 	RpWidget _widget;
 	Fn<bool()> _customEmojiPaused;

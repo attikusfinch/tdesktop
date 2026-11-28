@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "ui/chat/message_bar.h"
 
+#include "ui/chat/message_bar_bridge.h"
+
 #include "styles/palette.h"
 #include "ui/image/image_prepare.h"
 #include "ui/text/text_options.h"
@@ -26,23 +28,12 @@ namespace {
 	return (i - a.begin());
 }
 
-[[nodiscard]] bool MuchDifferent(
-		int same,
-		const QString &a,
-		const QString &b) {
-	return (same * 2 < a.size()) || (same * 2 < b.size());
+[[nodiscard]] QRect ToQRect(MessageBarBridge::Rect rect) {
+	return QRect(rect.x, rect.y, rect.width, rect.height);
 }
 
-[[nodiscard]] bool MuchDifferent(const QString &a, const QString &b) {
-	return MuchDifferent(SameFirstPartLength(a, b), a, b);
-}
-
-[[nodiscard]] bool ComplexTitleAnimation(
-		int same,
-		const QString &a,
-		const QString &b) {
-	return !MuchDifferent(same, a, b)
-		&& (same != a.size() || same != b.size());
+[[nodiscard]] MessageBarBridge::Rect FromQRect(const QRect &rect) {
+	return { rect.x(), rect.y(), rect.width(), rect.height() };
 }
 
 } // namespace
@@ -98,26 +89,6 @@ void MessageBar::set(rpl::producer<MessageBarContent> content) {
 	}, _contentLifetime);
 }
 
-MessageBar::BodyAnimation MessageBar::DetectBodyAnimationType(
-		Animation *currentAnimation,
-		const MessageBarContent &currentContent,
-		const MessageBarContent &nextContent) {
-	const auto now = currentAnimation
-		? currentAnimation->bodyAnimation
-		: BodyAnimation::None;
-	const auto somethingChanged = (currentContent.text != nextContent.text)
-		|| (currentContent.title != nextContent.title)
-		|| (currentContent.index != nextContent.index)
-		|| (currentContent.count != nextContent.count);
-	return (now == BodyAnimation::Full
-		|| MuchDifferent(currentContent.title, nextContent.title)
-		|| (currentContent.title.isEmpty() && somethingChanged))
-		? BodyAnimation::Full
-		: (now == BodyAnimation::Text || somethingChanged)
-		? BodyAnimation::Text
-		: BodyAnimation::None;
-}
-
 void MessageBar::tweenTo(MessageBarContent &&content) {
 	Expects(content.count > 0);
 	Expects(content.index >= 0 && content.index < content.count);
@@ -127,24 +98,28 @@ void MessageBar::tweenTo(MessageBarContent &&content) {
 		updateFromContent(std::move(content));
 		return;
 	}
-	const auto hasImageChanged = ((_content.preview != nullptr)
-		!= (content.preview != nullptr));
-	const auto bodyChanged = (_content.index != content.index
-		|| _content.count != content.count
-		|| _content.title != content.title
-		|| _content.text != content.text
-		|| _content.preview != content.preview);
-	const auto barCountChanged = (_content.count != content.count);
+	static_assert(int(BodyAnimation::Full) == 0);
+	static_assert(int(BodyAnimation::Text) == 1);
+	static_assert(int(BodyAnimation::None) == 2);
 	const auto barFrom = _content.index;
 	const auto barTo = content.index;
+	const auto transition = MessageBarBridge::tdesktop_message_bar_transition(
+		int(_animation ? _animation->bodyAnimation : BodyAnimation::None),
+		barFrom,
+		barTo,
+		_content.count != content.count,
+		_content.title != content.title,
+		_content.text != content.text,
+		_content.preview != content.preview,
+		bool(_content.preview) != bool(content.preview),
+		SameFirstPartLength(_content.title, content.title),
+		_content.title.size(),
+		content.title.size());
 	auto animation = Animation();
-	animation.bodyAnimation = DetectBodyAnimationType(
-		_animation.get(),
-		_content,
-		content);
-	animation.movingTo = (content.index > _content.index)
+	animation.bodyAnimation = static_cast<BodyAnimation>(transition.body);
+	animation.movingTo = (transition.direction > 0)
 		? RectPart::Top
-		: (content.index < _content.index)
+		: (transition.direction < 0)
 		? RectPart::Bottom
 		: RectPart::None;
 	animation.imageFrom = grabImagePart();
@@ -153,7 +128,10 @@ void MessageBar::tweenTo(MessageBarContent &&content) {
 		_content.title,
 		content.title);
 	if (animation.bodyAnimation == BodyAnimation::Text
-		&& ComplexTitleAnimation(sameLength, _content.title, content.title)) {
+		&& MessageBarBridge::tdesktop_message_bar_split_title(
+			sameLength,
+			_content.title.size(),
+			content.title.size())) {
 		animation.titleSame = grabTitleBase(sameLength);
 		animation.titleFrom = grabTitlePart(sameLength);
 	}
@@ -174,24 +152,24 @@ void MessageBar::tweenTo(MessageBarContent &&content) {
 		_animation = std::make_unique<Animation>(std::move(animation));
 	}
 
-	if (hasImageChanged) {
+	if (transition.imageChanged) {
 		_animation->imageShown.start(
 			[=] { _widget.update(); },
 			_image.isNull() ? 1. : 0.,
 			_image.isNull() ? 0. : 1.,
 			_st.duration);
 	}
-	if (bodyChanged) {
+	if (transition.bodyChanged) {
 		_animation->bodyMoved.start(
 			[=] { _widget.update(); },
 			0.,
 			1.,
 			_st.duration);
 	}
-	if (barCountChanged) {
+	if (transition.stopBar) {
 		_animation->barScroll.stop();
 		_animation->barTop.stop();
-	} else if (barFrom != barTo) {
+	} else if (transition.moveBar) {
 		const auto wasState = countBarState(barFrom);
 		const auto nowState = countBarState(barTo);
 		_animation->barScroll.start(
@@ -239,34 +217,38 @@ void MessageBar::refreshImage() {
 }
 
 QRect MessageBar::imageRect() const {
-	const auto left = st::msgReplyBarSkip + st::msgReplyBarSkip;
-	const auto top = (st::historyReplyHeight - st::historyReplyPreview) / 2;
-	const auto size = st::historyReplyPreview;
-	return QRect(left, top, size, size);
+	return ToQRect(MessageBarBridge::tdesktop_message_bar_image_rect(
+		st::msgReplyBarSkip,
+		st::historyReplyHeight,
+		st::historyReplyPreview));
 }
 
 QRect MessageBar::titleRangeRect(int from, int till) const {
-	auto result = bodyRect();
-	result.setHeight(st::msgServiceNameFont->height);
+	const auto body = bodyRect();
 	const auto left = from
 		? st::msgServiceNameFont->width(_content.title.mid(0, from))
 		: 0;
 	const auto right = (till <= _content.title.size())
 		? st::msgServiceNameFont->width(_content.title.mid(0, till))
-		: result.width();
-	result.setLeft(result.left() + left);
-	result.setWidth(right - left);
-	return result;
+		: body.width();
+	return ToQRect(MessageBarBridge::tdesktop_message_bar_title_rect(
+		FromQRect(body),
+		st::msgServiceNameFont->height,
+		left,
+		right));
 }
 
 QRect MessageBar::bodyRect(bool withImage) const {
-	const auto innerLeft = st::msgReplyBarSkip + st::msgReplyBarSkip;
-	const auto imageSkip = st::historyReplyPreview + st::msgReplyBarSkip;
-	const auto left = innerLeft + (withImage ? imageSkip : 0);
-	const auto top = st::msgReplyPadding.top();
-	const auto width = _widget.width() - left - st::msgReplyPadding.right();
-	const auto height = (st::historyReplyHeight - 2 * top);
-	return QRect(left, top, width, height) - _content.margins;
+	const auto &margins = _content.margins;
+	return ToQRect(MessageBarBridge::tdesktop_message_bar_body_rect(
+		_widget.width(),
+		st::historyReplyHeight,
+		st::msgReplyBarSkip,
+		st::historyReplyPreview,
+		st::msgReplyPadding.top(),
+		st::msgReplyPadding.right(),
+		withImage,
+		{ margins.left(), margins.top(), margins.right(), margins.bottom() }));
 }
 
 QRect MessageBar::bodyRect() const {
@@ -274,9 +256,9 @@ QRect MessageBar::bodyRect() const {
 }
 
 QRect MessageBar::textRect() const {
-	auto result = bodyRect();
-	result.setTop(result.top() + st::msgServiceNameFont->height);
-	return result;
+	return ToQRect(MessageBarBridge::tdesktop_message_bar_text_rect(
+		FromQRect(bodyRect()),
+		st::msgServiceNameFont->height));
 }
 
 auto MessageBar::makeGrabGuard() {
@@ -399,7 +381,8 @@ void MessageBar::paint(Painter &p) {
 			const auto size = anim::interpolate(0, image.width(), imageShown);
 			return QRect(
 				image.x(),
-				image.y() + (image.height() - size) / 2,
+				image.y() + MessageBarBridge::tdesktop_message_bar_center(
+					image.height(), size),
 				size,
 				size);
 		}();
@@ -420,7 +403,8 @@ void MessageBar::paint(Painter &p) {
 			_text.draw(p, {
 				.position = {
 					body.x(),
-					body.y() + (body.height() - st::normalFont->height) / 2,
+					body.y() + MessageBarBridge::tdesktop_message_bar_center(
+						body.height(), st::normalFont->height),
 				},
 				.outerWidth = width,
 				.availableWidth = body.width(),
@@ -484,27 +468,12 @@ void MessageBar::paint(Painter &p) {
 auto MessageBar::countBarState(int index) const -> BarState {
 	Expects(index >= 0 && index < _content.count);
 
-	auto result = BarState();
-	const auto line = st::msgReplyBarSize.width();
-	const auto height = st::msgReplyBarSize.height();
-	const auto count = _content.count;
-	const auto shownCount = std::min(count, 4);
-	const auto dividers = (shownCount - 1) * line;
-	const auto size = float64(st::msgReplyBarSize.height() - dividers)
-		/ shownCount;
-	const auto fullHeight = count * size + (count - 1) * line;
-	const auto topByIndex = [&](int index) {
-		return index * (size + line);
-	};
-	result.scroll = (count < 5 || index < 2)
-		? 0
-		: (index >= count - 2)
-		? (fullHeight - height)
-		: (topByIndex(index) - (height - size) / 2);
-	result.size = size;
-	result.skip = line;
-	result.offset = topByIndex(index);
-	return result;
+	const auto result = MessageBarBridge::tdesktop_message_bar_state(
+		index,
+		_content.count,
+		st::msgReplyBarSize.width(),
+		st::msgReplyBarSize.height());
+	return { result.scroll, result.size, result.skip, result.offset };
 }
 
 auto MessageBar::countBarState() const -> BarState {
@@ -538,7 +507,8 @@ void MessageBar::ensureGradientsCreated(int size) {
 
 void MessageBar::paintLeftBar(Painter &p) {
 	const auto state = countBarState();
-	const auto gradientSize = int(std::ceil(state.size * 2.5));
+	const auto gradientSize = MessageBarBridge::tdesktop_message_bar_gradient_size(
+		state.size);
 	if (_content.count > 4) {
 		ensureGradientsCreated(gradientSize);
 	}
@@ -551,23 +521,20 @@ void MessageBar::paintLeftBar(Painter &p) {
 		: state.offset;
 	const auto line = st::msgReplyBarSize.width();
 	const auto height = st::msgReplyBarSize.height();
-	const auto activeFrom = offset - scroll;
-	const auto activeTill = activeFrom + state.size;
-	const auto single = state.size + state.skip;
-
 	const auto barSkip = st::msgReplyPadding.top() + st::msgReplyBarPos.y();
-	const auto fullHeight = barSkip + height + barSkip;
+	const auto window = MessageBarBridge::tdesktop_message_bar_window(
+		{ state.scroll, state.size, state.skip, state.offset },
+		scroll,
+		offset,
+		_content.count,
+		height,
+		barSkip);
+	const auto fullHeight = window.fullHeight;
 	const auto bar = QRect(
 		st::msgReplyBarSkip + st::msgReplyBarPos.x(),
 		barSkip,
 		line,
 		state.size);
-	const auto paintFromScroll = std::max(scroll - barSkip, 0.);
-	const auto paintFrom = int(std::floor(paintFromScroll / single));
-	const auto paintTillScroll = (scroll + height + barSkip);
-	const auto paintTill = std::min(
-		int(std::floor(paintTillScroll / single)) + 1,
-		_content.count);
 
 	p.setPen(Qt::NoPen);
 	const auto activeBrush = QBrush(st::msgInReplyBarColor);
@@ -579,22 +546,21 @@ void MessageBar::paintLeftBar(Painter &p) {
 	const auto radius = line / 2.;
 	auto hq = PainterHighQualityEnabler(p);
 	p.setClipRect(bar.x(), 0, bar.width(), fullHeight);
-	for (auto i = paintFrom; i != paintTill; ++i) {
-		const auto top = i * single - scroll;
-		const auto bottom = top + state.size;
-		const auto active = (top == activeFrom);
-		p.setBrush(active ? activeBrush : inactiveBrush);
-		p.drawRoundedRect(bar.translated(0, top), radius, radius);
-		if (active
-			|| bottom - line <= activeFrom
-			|| top + line >= activeTill) {
+	for (auto i = window.from; i != window.till; ++i) {
+		const auto segment = MessageBarBridge::tdesktop_message_bar_segment(
+			window, i, scroll, state.size, line);
+		p.setBrush(segment.active ? activeBrush : inactiveBrush);
+		p.drawRoundedRect(bar.translated(0, segment.top), radius, radius);
+		if (!segment.overlay) {
 			continue;
 		}
-		const auto partFrom = std::max(top, activeFrom);
-		const auto partTill = std::min(bottom, activeTill);
 		p.setBrush(activeBrush);
 		p.drawRoundedRect(
-			QRect(bar.x(), bar.y() + partFrom, line, partTill - partFrom),
+			QRect(
+				bar.x(),
+				bar.y() + segment.partFrom,
+				line,
+				segment.partTill - segment.partFrom),
 			radius,
 			radius);
 	}
