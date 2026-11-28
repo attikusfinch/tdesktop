@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "api/api_chat_invite.h"
 
+#include "api/api_chat_invite_bridge.h"
+
 #include "api/api_credits.h"
 #include "apiwrap.h"
 #include "boxes/premium_limits_box.h"
@@ -49,6 +51,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace Api {
 
 namespace {
+
+using namespace ChatInviteBridge;
 
 struct InviteParticipant {
 	not_null<UserData*> user;
@@ -104,20 +108,27 @@ struct ChatInvite {
 [[nodiscard]] Info::Profile::BadgeType BadgeForInvite(
 		const ChatInvite &invite) {
 	using Type = Info::Profile::BadgeType;
-	return invite.isVerified
-		? Type::Verified
-		: invite.isScam
-		? Type::Scam
-		: invite.isFake
-		? Type::Fake
-		: Type::None;
+	switch (tdesktop_chat_invite_badge(
+			invite.isVerified,
+			invite.isScam,
+			invite.isFake)) {
+	case Badge::Verified:
+		return Type::Verified;
+	case Badge::Scam:
+		return Type::Scam;
+	case Badge::Fake:
+		return Type::Fake;
+	case Badge::None:
+		return Type::None;
+	}
+	Unexpected("Chat invite badge.");
 }
 
 void SubmitChatInvite(
 		base::weak_ptr<Window::SessionController> weak,
 		not_null<Main::Session*> session,
 		const QString &hash,
-		bool isGroup) {
+		bool broadcast) {
 	session->api().request(MTPmessages_ImportChatInvite(
 		MTP_string(hash)
 	)).done([=](const MTPmessages_ChatInviteJoinResult &result) {
@@ -172,7 +183,13 @@ void SubmitChatInvite(
 		const auto strongController = weak.get();
 		if (!strongController) {
 			return;
-		} else if (type == u"CHANNELS_TOO_MUCH"_q) {
+		}
+		const auto action = tdesktop_chat_invite_import_error(
+			type == u"CHANNELS_TOO_MUCH"_q,
+			type == u"INVITE_REQUEST_SENT"_q,
+			type == u"USERS_TOO_MUCH"_q,
+			broadcast);
+		if (action == ImportError::Limit) {
 			strongController->show(
 				Box(ChannelsLimitBox, &strongController->session()));
 			return;
@@ -180,15 +197,19 @@ void SubmitChatInvite(
 
 		strongController->hideLayer();
 		strongController->showToast([&] {
-			if (type == u"INVITE_REQUEST_SENT"_q) {
-				return isGroup
-					? tr::lng_group_request_sent(tr::now)
-					: tr::lng_group_request_sent_channel(tr::now);
-			} else if (type == u"USERS_TOO_MUCH"_q) {
+			switch (action) {
+			case ImportError::GroupRequest:
+				return tr::lng_group_request_sent(tr::now);
+			case ImportError::ChannelRequest:
+				return tr::lng_group_request_sent_channel(tr::now);
+			case ImportError::NoRoom:
 				return tr::lng_group_invite_no_room(tr::now);
-			} else {
+			case ImportError::BadLink:
 				return tr::lng_group_invite_bad_link(tr::now);
+			case ImportError::Limit:
+				break;
 			}
+			Unexpected("Chat invite import error.");
 		}(), ApiWrap::kJoinErrorDuration);
 	}).send();
 }
@@ -405,8 +426,9 @@ void ConfirmSubscriptionBox(
 		state->loading.force_assign(true);
 
 		const auto done = [=](Settings::SmallBalanceResult result) {
-			if (result == Settings::SmallBalanceResult::Success
-				|| result == Settings::SmallBalanceResult::Already) {
+			if (tdesktop_chat_invite_send_credits(
+					result == Settings::SmallBalanceResult::Success,
+					result == Settings::SmallBalanceResult::Already)) {
 				sendCredits();
 			} else {
 				state->api = std::nullopt;
@@ -440,7 +462,9 @@ void ConfirmInviteBox(
 		ChannelData *invitePeekChannel,
 		Fn<void()> submit) {
 	auto invite = ParseInvite(session, *invitePtr);
-	const auto isChannel = invite.isChannel && !invite.isMegagroup;
+	const auto isChannel = tdesktop_chat_invite_is_channel(
+		invite.isChannel,
+		invite.isMegagroup);
 	const auto requestApprove = invite.isRequestNeeded;
 	const auto count = invite.participantsCount;
 
@@ -453,21 +477,29 @@ void ConfirmInviteBox(
 	state->participants = std::move(invite.participants);
 
 	const auto status = [&] {
-		return invitePeekChannel
-			? tr::lng_channel_invite_private(tr::now)
-			: (!state->participants.empty()
-				&& int(state->participants.size()) < count)
-			? tr::lng_group_invite_members(tr::now, lt_count, count)
-			: (count > 0 && isChannel)
-			? tr::lng_chat_status_subscribers(
+		switch (tdesktop_chat_invite_status(
+				invitePeekChannel != nullptr,
+				!state->participants.empty(),
+				int(state->participants.size()),
+				count,
+				isChannel)) {
+		case Status::Private:
+			return tr::lng_channel_invite_private(tr::now);
+		case Status::InviteMembers:
+			return tr::lng_group_invite_members(tr::now, lt_count, count);
+		case Status::Subscribers:
+			return tr::lng_chat_status_subscribers(
 				tr::now,
 				lt_count_decimal,
-				count)
-			: (count > 0)
-			? tr::lng_chat_status_members(tr::now, lt_count_decimal, count)
-			: isChannel
-			? tr::lng_channel_status(tr::now)
-			: tr::lng_group_status(tr::now);
+				count);
+		case Status::Members:
+			return tr::lng_chat_status_members(tr::now, lt_count_decimal, count);
+		case Status::Channel:
+			return tr::lng_channel_status(tr::now);
+		case Status::Group:
+			return tr::lng_group_status(tr::now);
+		}
+		Unexpected("Chat invite status.");
 	}();
 
 	box->setNoContentMargin(true);
@@ -626,11 +658,17 @@ void ConfirmInviteBox(
 		content->add(std::move(strip), style::margins());
 	}
 
-	box->addButton((requestApprove
-		? tr::lng_group_request_to_join()
-		: isChannel
-		? tr::lng_profile_join_channel()
-		: tr::lng_profile_join_group()), submit);
+	box->addButton([&] {
+		switch (tdesktop_chat_invite_button(requestApprove, isChannel)) {
+		case Button::Request:
+			return tr::lng_group_request_to_join();
+		case Button::Channel:
+			return tr::lng_profile_join_channel();
+		case Button::Group:
+			return tr::lng_profile_join_group();
+		}
+		Unexpected("Chat invite button.");
+	}(), submit);
 	box->addButton(tr::lng_cancel(), [=] { box->closeBox(); });
 }
 
@@ -642,12 +680,17 @@ void ProcessChatInviteJoinResult(
 		const MTPmessages_ChatInviteJoinResult &result,
 		Fn<void(const MTPUpdates &updates)> done,
 		base::weak_ptr<Window::SessionController> controller) {
-	result.match([&](const MTPDmessages_chatInviteJoinResultOk &data) {
-		done(data.vupdates());
-	}, [&](const MTPDmessages_chatInviteJoinResultWebView &data) {
+	switch (tdesktop_chat_invite_join_route(
+			result.type() == mtpc_messages_chatInviteJoinResultOk,
+			result.type() == mtpc_messages_chatInviteJoinResultWebView)) {
+	case JoinRoute::Updates:
+		done(result.c_messages_chatInviteJoinResultOk().vupdates());
+		return;
+	case JoinRoute::WebView: {
+		const auto &data = result.c_messages_chatInviteJoinResultWebView();
 		session->data().processUsers(data.vusers());
 		const auto bot = session->data().userLoaded(UserId(data.vbot_id().v));
-		if (!bot || !show) {
+		if (!tdesktop_chat_invite_open_guard(bot != nullptr, bool(show))) {
 			LOG(("API Error: guard bot %1 not loaded "
 				"(Api::ProcessChatInviteJoinResult)").arg(data.vbot_id().v));
 			return;
@@ -663,7 +706,12 @@ void ProcessChatInviteJoinResult(
 				.queryId = data.vquery_id().v,
 			},
 		});
-	});
+		return;
+	}
+	case JoinRoute::Invalid:
+		break;
+	}
+	Unexpected("Type in MTPmessages_ChatInviteJoinResult::match.");
 }
 
 void CheckChatInvite(
@@ -691,17 +739,17 @@ void CheckChatInvite(
 			}
 		};
 		result.match([=](const MTPDchatInvite &data) {
-			const auto isGroup = !data.is_broadcast();
-			const auto hasPricing = !!data.vsubscription_pricing();
-			const auto canRefulfill = data.is_can_refulfill_subscription();
-			if (hasPricing
-				&& !canRefulfill
-				&& !data.vsubscription_form_id()) {
+			const auto broadcast = data.is_broadcast();
+			const auto route = tdesktop_chat_invite_route(
+				bool(data.vsubscription_pricing()),
+				data.is_can_refulfill_subscription(),
+				bool(data.vsubscription_form_id()));
+			if (route == Route::Invalid) {
 				strong->uiShow()->showToast(
 					tr::lng_confirm_phone_link_invalid(tr::now));
 				return;
 			}
-			const auto box = (hasPricing && !canRefulfill)
+			const auto box = (route == Route::Subscribe)
 				? strong->show(Box(
 					ConfirmSubscriptionBox,
 					session,
@@ -712,7 +760,7 @@ void CheckChatInvite(
 					session,
 					&data,
 					invitePeekChannel,
-					[=] { SubmitChatInvite(weak, session, hash, isGroup); }));
+					[=] { SubmitChatInvite(weak, session, hash, broadcast); }));
 			if (invitePeekChannel) {
 				box->boxClosing(
 				) | rpl::filter([=] {
@@ -728,27 +776,38 @@ void CheckChatInvite(
 			}
 		}, [=](const MTPDchatInviteAlready &data) {
 			if (const auto chat = session->data().processChat(data.vchat())) {
-				if (const auto channel = chat->asChannel()) {
+				const auto channel = chat->asChannel();
+				const auto route = tdesktop_chat_invite_chat_route(
+					true,
+					channel != nullptr);
+				if (route == ChatRoute::ClearPeekAndOpen) {
 					channel->clearInvitePeek();
 				}
 				show(chat);
 			}
 		}, [=](const MTPDchatInvitePeek &data) {
 			if (const auto chat = session->data().processChat(data.vchat())) {
-				if (const auto channel = chat->asChannel()) {
+				const auto channel = chat->asChannel();
+				const auto route = tdesktop_chat_invite_chat_route(
+					false,
+					channel != nullptr);
+				if (route == ChatRoute::SetPeekAndOpen) {
 					channel->setInvitePeek(hash, data.vexpires().v);
 					show(chat);
 				}
 			}
 		});
 	}, [=](const MTP::Error &error) {
-		if (MTP::IsFloodError(error)) {
+		const auto action = tdesktop_chat_invite_check_error(
+			MTP::IsFloodError(error),
+			error.code());
+		if (action == CheckError::Flood) {
 			if (const auto strong = weak.get()) {
 				strong->show(Ui::MakeInformBox(tr::lng_flood_error()));
 			}
 			return;
 		}
-		if (error.code() != 400) {
+		if (action != CheckError::BadLink) {
 			return;
 		}
 		Core::App().hideMediaView();

@@ -7,6 +7,7 @@ mod birthday;
 mod blocked_peers;
 mod business_hours;
 mod chat_filters;
+mod chat_invite;
 mod cloud_themes;
 mod country_phones;
 mod dialogs_main;
