@@ -3874,43 +3874,25 @@ auto HtmlWriter::Wrap::pushMessage(
 	}, [&](const ActionCustomAction &data) {
 		return SerializeString(data.message);
 	}, [&](const ActionBotAllowed &data) {
-		return data.attachMenu
-			? "You allowed this bot to message you "
-			"when you added it in the attachment menu."_q
-			: data.fromRequest
-			? "You allowed this bot to message you in his web-app."_q
-			: data.appId
-			? ("You allowed this bot to message you when you opened "
-				+ SerializeString(data.app))
-			: ("You allowed this bot to message you when you logged in on "
-				+ SerializeString(data.domain));
+		auto result = QByteArray();
+		HtmlRust::tg_export_html_bot_allowed({
+			.app = data.app,
+			.domain = data.domain,
+			.attachMenu = data.attachMenu,
+			.fromRequest = data.fromRequest,
+			.hasApp = (data.appId != 0),
+		}, &result, WriteHtmlBytes);
+		return result;
 	}, [&](const ActionSecureValuesSent &data) {
-		auto list = std::vector<QByteArray>();
+		auto types = std::vector<std::int32_t>();
+		types.reserve(data.types.size());
 		for (const auto type : data.types) {
-			list.push_back([&] {
-				using Type = ActionSecureValuesSent::Type;
-				switch (type) {
-				case Type::PersonalDetails: return "Personal details";
-				case Type::Passport: return "Passport";
-				case Type::DriverLicense: return "Driver license";
-				case Type::IdentityCard: return "Identity card";
-				case Type::InternalPassport: return "Internal passport";
-				case Type::Address: return "Address information";
-				case Type::UtilityBill: return "Utility bill";
-				case Type::BankStatement: return "Bank statement";
-				case Type::RentalAgreement: return "Rental agreement";
-				case Type::PassportRegistration:
-					return "Passport registration";
-				case Type::TemporaryRegistration:
-					return "Temporary registration";
-				case Type::Phone: return "Phone number";
-				case Type::Email: return "Email";
-				}
-				return "";
-			}());
+			types.push_back(static_cast<std::int32_t>(type));
 		}
-		return "You have sent the following documents: "
-			+ SerializeList(list);
+		auto result = QByteArray();
+		HtmlRust::tg_export_html_secure_values_sent(
+			types.data(), types.size(), &result, WriteHtmlBytes);
+		return result;
 	}, [&](const ActionContactSignUp &data) {
 		return serviceFrom + " joined Telegram";
 	}, [&](const ActionGeoProximityReached &data) {

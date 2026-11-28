@@ -1444,14 +1444,13 @@ QByteArray SerializeMessage(
 			}
 		}
 	};
-	const auto pushUserNames = [&](
-			const std::vector<UserId> &data,
-			const QByteArray &label = "members") {
-		auto list = std::vector<QByteArray>();
-		for (const auto &userId : data) {
-			list.push_back(wrapUserName(userId));
+	const auto serializeUserNames = [&](const std::vector<UserId> &ids) {
+		auto names = std::vector<QByteArray>();
+		names.reserve(ids.size());
+		for (const auto id : ids) {
+			names.push_back(wrapUserName(id));
 		}
-		pushBare(label, SerializeArray(context, list));
+		return SerializeArray(context, names);
 	};
 	const auto pushActor = [&] {
 		pushFrom("actor");
@@ -1528,7 +1527,7 @@ QByteArray SerializeMessage(
 		pushActor();
 		pushAction("create_group");
 		push("title", data.title);
-		pushUserNames(data.userIds);
+		pushBare("members", serializeUserNames(data.userIds));
 	}, [&](const ActionChatEditTitle &data) {
 		pushActor();
 		pushAction("edit_group_title");
@@ -1544,11 +1543,11 @@ QByteArray SerializeMessage(
 	}, [&](const ActionChatAddUser &data) {
 		pushActor();
 		pushAction("invite_members");
-		pushUserNames(data.userIds);
+		pushBare("members", serializeUserNames(data.userIds));
 	}, [&](const ActionChatDeleteUser &data) {
 		pushActor();
 		pushAction("remove_members");
-		pushUserNames({ data.userId });
+		pushBare("members", serializeUserNames({ data.userId }));
 	}, [&](const ActionChatJoinedByLink &data) {
 		pushActor();
 		pushAction("join_group_by_link");
@@ -1588,27 +1587,24 @@ QByteArray SerializeMessage(
 		}
 	}, [&](const ActionPhoneCall &data) {
 		pushActor();
-		pushAction(data.conferenceId ? "conference_call" : "phone_call");
-		if (data.duration) {
-			push("duration_seconds", data.duration);
-		}
 		using State = ActionPhoneCall::State;
-		if (data.conferenceId) {
-			push("is_active", data.state == State::Active);
-			push("is_missed", data.state == State::Missed);
-		} else {
-			push("discard_reason", [&] {
-				switch (data.state) {
-				case State::Busy: return "busy";
-				case State::Disconnect: return "disconnect";
-				case State::Hangup: return "hangup";
-				case State::Missed: return "missed";
-				case State::MigrateConferenceCall:
-					return "migrate_conference_all";
-				}
-				return "";
-			}());
-		}
+		static_assert(std::uint8_t(State::Unknown) == 0
+			&& std::uint8_t(State::Missed) == 1
+			&& std::uint8_t(State::Disconnect) == 2
+			&& std::uint8_t(State::Hangup) == 3
+			&& std::uint8_t(State::Busy) == 4
+			&& std::uint8_t(State::MigrateConferenceCall) == 5
+			&& std::uint8_t(State::Invitation) == 6
+			&& std::uint8_t(State::Active) == 7);
+		const auto input = details::JsonPhoneCall{
+			.duration = data.duration,
+			.conference = std::uint8_t(data.conferenceId != 0),
+			.state = std::uint8_t(data.state),
+		};
+		details::desktop_export_json_phone_call(
+			&input,
+			appendFields,
+			&values);
 	}, [&](const ActionScreenshotTaken &data) {
 		pushActor();
 		pushAction("take_screenshot");
@@ -1616,45 +1612,26 @@ QByteArray SerializeMessage(
 		pushActor();
 		push("information_text", data.message);
 	}, [&](const ActionBotAllowed &data) {
-		if (data.attachMenu) {
-			pushAction("attach_menu_bot_allowed");
-		} else if (data.fromRequest) {
-			pushAction("web_app_bot_allowed");
-		} else if (data.appId) {
-			pushAction("allow_sending_messages");
-			push("reason_app_id", data.appId);
-			push("reason_app_name", data.app);
-		} else {
-			pushAction("allow_sending_messages");
-			push("reason_domain", data.domain);
-		}
+		const auto input = details::JsonBotAllowed{
+			.appId = data.appId,
+			.app = BorrowJsonBytes(data.app),
+			.domain = BorrowJsonBytes(data.domain),
+			.attachMenu = std::uint8_t(data.attachMenu),
+			.fromRequest = std::uint8_t(data.fromRequest),
+		};
+		details::desktop_export_json_bot_allowed(&input, appendFields, &values);
 	}, [&](const ActionSecureValuesSent &data) {
-		pushAction("send_passport_values");
-		auto list = std::vector<QByteArray>();
+		auto types = std::vector<std::int32_t>();
+		types.reserve(data.types.size());
 		for (const auto type : data.types) {
-			list.push_back(SerializeString([&] {
-				using Type = ActionSecureValuesSent::Type;
-				switch (type) {
-				case Type::PersonalDetails: return "personal_details";
-				case Type::Passport: return "passport";
-				case Type::DriverLicense: return "driver_license";
-				case Type::IdentityCard: return "identity_card";
-				case Type::InternalPassport: return "internal_passport";
-				case Type::Address: return "address_information";
-				case Type::UtilityBill: return "utility_bill";
-				case Type::BankStatement: return "bank_statement";
-				case Type::RentalAgreement: return "rental_agreement";
-				case Type::PassportRegistration:
-					return "passport_registration";
-				case Type::TemporaryRegistration:
-					return "temporary_registration";
-				case Type::Phone: return "phone_number";
-				case Type::Email: return "email";
-				}
-				return "";
-			}()));
+			types.push_back(std::int32_t(type));
 		}
-		pushBare("values", SerializeArray(context, list));
+		details::desktop_export_json_secure_values_sent(
+			types.data(),
+			types.size(),
+			context.nesting.size(),
+			appendFields,
+			&values);
 	}, [&](const ActionContactSignUp &data) {
 		pushActor();
 		pushAction("joined_telegram");
@@ -1674,22 +1651,32 @@ QByteArray SerializeMessage(
 		pushAction("requested_phone_number");
 	}, [&](const ActionGroupCall &data) {
 		pushActor();
-		pushAction("group_call");
-		if (data.duration) {
-			push("duration", data.duration);
-		}
+		const auto input = details::JsonGroupCall{ .duration = data.duration };
+		details::desktop_export_json_group_call(
+			&input,
+			appendFields,
+			&values);
 	}, [&](const ActionInviteToGroupCall &data) {
 		pushActor();
-		pushAction("invite_to_group_call");
-		pushUserNames(data.userIds);
+		const auto members = serializeUserNames(data.userIds);
+		const auto input = details::JsonInviteToGroupCall{
+			.members = BorrowJsonBytes(members),
+		};
+		details::desktop_export_json_invite_to_group_call(
+			&input,
+			appendFields,
+			&values);
 	}, [&](const ActionSetMessagesTTL &data) {
 		pushActor();
 		pushAction("set_messages_ttl");
 		push("period", data.period);
 	}, [&](const ActionGroupCallScheduled &data) {
 		pushActor();
-		pushAction("group_call_scheduled");
-		push("schedule_date", data.date);
+		const auto input = details::JsonGroupCallScheduled{ .date = data.date };
+		details::desktop_export_json_group_call_scheduled(
+			&input,
+			appendFields,
+			&values);
 	}, [&](const ActionSetChatTheme &data) {
 		pushActor();
 		pushAction("edit_chat_theme");

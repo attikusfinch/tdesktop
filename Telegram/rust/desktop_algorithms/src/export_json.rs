@@ -1,6 +1,8 @@
 mod action_fields;
 mod articles;
+mod bot_permissions;
 mod buttons;
+mod call_actions;
 mod contacts;
 mod documents;
 mod embeds;
