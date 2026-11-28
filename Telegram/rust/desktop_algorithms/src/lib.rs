@@ -19,6 +19,7 @@ mod export_html;
 mod export_json;
 mod format_values;
 mod iv_lists;
+mod iv_markdown_validation;
 mod iv_selection;
 mod iv_table_remove;
 mod lang_file_parser;

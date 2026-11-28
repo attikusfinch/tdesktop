@@ -129,6 +129,7 @@ PRIVATE
     iv/markdown/iv_markdown_parse_convert.h
     iv/markdown/iv_markdown_parse_finalize.cpp
     iv/markdown/iv_markdown_parse_finalize.h
+    iv/markdown/iv_markdown_parse_rust.h
     iv/markdown/iv_markdown_parse_validate.cpp
     iv/markdown/iv_markdown_parse_validate.h
     iv/markdown/iv_markdown_media_block.cpp

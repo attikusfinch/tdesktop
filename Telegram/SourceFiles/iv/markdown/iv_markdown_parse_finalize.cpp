@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "iv/markdown/iv_markdown_parse_finalize.h"
 
 #include "iv/markdown/iv_markdown_parse_validate.h"
+#include "iv/markdown/iv_markdown_parse_rust.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -517,169 +518,105 @@ void NormalizeDisplayMathChildren(
 	return result;
 }
 
-[[nodiscard]] int *FindNamedCounter(
-		std::vector<std::pair<QString, int>> *entries,
-		const QString &key) {
-	if (!entries) {
-		return nullptr;
-	}
-	for (auto &entry : *entries) {
-		if (entry.first == key) {
-			return &entry.second;
+struct SemanticEntry {
+	MarkdownNode *node;
+	QString key;
+	Rust::SemanticKind kind;
+};
+
+void CollectSemanticEntries(
+		MarkdownNode &node,
+		std::vector<SemanticEntry> &entries) {
+	using Kind = Rust::SemanticKind;
+	switch (node.kind) {
+	case NodeKind::Heading:
+		entries.push_back({
+			&node,
+			AnchorIdBaseFromText(PlainText(node)),
+			Kind::Heading,
+		});
+		break;
+	case NodeKind::FootnoteDefinition:
+		entries.push_back({ &node, node.footnoteLabel, Kind::Definition });
+		if (node.footnoteLabel.isEmpty() && !node.anchorId.isEmpty()) {
+			entries.push_back({ &node, node.anchorId, Kind::ExistingAnchor });
 		}
-	}
-	return nullptr;
-}
-
-[[nodiscard]] int FindNamedValue(
-		const std::vector<std::pair<QString, int>> &entries,
-		const QString &key) {
-	for (const auto &entry : entries) {
-		if (entry.first == key) {
-			return entry.second;
+		break;
+	case NodeKind::FootnoteReference:
+		entries.push_back({ &node, node.footnoteLabel, Kind::Reference });
+		break;
+	case NodeKind::Link:
+		if (node.url.startsWith(QChar('#'))) {
+			entries.push_back({
+				&node,
+				NormalizeParsedFragmentId(node.url.mid(1)),
+				Kind::Fragment,
+			});
 		}
+		break;
+	default:
+		break;
 	}
-	return 0;
+	for (auto &child : node.children) {
+		CollectSemanticEntries(child, entries);
+	}
 }
 
-[[nodiscard]] bool ContainsAnchorId(
-		const std::vector<QString> &anchors,
-		const QString &value) {
-	return std::find(anchors.begin(), anchors.end(), value) != anchors.end();
-}
+struct SemanticContext {
+	const std::vector<SemanticEntry> &entries;
+	QStringList &warnings;
+};
 
-void AssignHeadingAnchors(
-		MarkdownNode *node,
-		std::vector<std::pair<QString, int>> *counts,
-		QStringList *warnings) {
-	if (!node) {
-		return;
-	}
-	if (node->kind == NodeKind::Heading) {
-		const auto base = AnchorIdBaseFromText(PlainText(*node));
-		auto count = FindNamedCounter(counts, base);
-		if (count) {
-			++(*count);
-			node->anchorId = base + u"-"_q + QString::number(*count);
-			if (warnings) {
-				warnings->push_back(
-					u"Duplicate heading anchor \"%1\" remapped to \"%2\""_q.arg(
-						base
-					).arg(
-						node->anchorId));
-			}
-		} else {
-			counts->push_back({ base, 1 });
-			node->anchorId = base;
+extern "C" void ApplyIvMarkdownSemanticAction(
+		void *context,
+		std::size_t index,
+		Rust::SemanticAction action,
+		std::int32_t value) {
+	using Action = Rust::SemanticAction;
+	auto &state = *static_cast<SemanticContext*>(context);
+	const auto &entry = state.entries[index];
+	auto &node = *entry.node;
+	auto &warnings = state.warnings;
+	switch (action) {
+	case Action::Heading:
+		node.anchorId = entry.key;
+		break;
+	case Action::DuplicateHeading:
+		node.anchorId = entry.key + u"-"_q + QString::number(value);
+		warnings.push_back(
+			u"Duplicate heading anchor \"%1\" remapped to \"%2\""_q
+				.arg(entry.key).arg(node.anchorId));
+		break;
+	case Action::Definition:
+	case Action::DuplicateDefinition:
+		node.footnoteOrdinal = value;
+		node.anchorId = FootnoteDefinitionAnchorId(value);
+		if (action == Action::DuplicateDefinition) {
+			warnings.push_back(
+				u"Duplicate footnote definition \"%1\""_q.arg(entry.key));
 		}
-	}
-	for (auto &child : node->children) {
-		AssignHeadingAnchors(&child, counts, warnings);
-	}
-}
-
-void AssignFootnoteDefinitionOrdinals(
-		MarkdownNode *node,
-		std::vector<std::pair<QString, int>> *definitions,
-		int *nextOrdinal,
-		QStringList *warnings) {
-	if (!node || !definitions || !nextOrdinal) {
-		return;
-	}
-	if (node->kind == NodeKind::FootnoteDefinition) {
-		if (node->footnoteLabel.isEmpty()) {
-			if (warnings) {
-				warnings->push_back(
-					u"Footnote definition without label at %1:%2"_q.arg(
-						node->range.startLine
-					).arg(
-						node->range.startColumn));
-			}
-		} else if (const auto existing = FindNamedValue(
-				*definitions,
-				node->footnoteLabel)) {
-			node->footnoteOrdinal = existing;
-			node->anchorId = FootnoteDefinitionAnchorId(existing);
-			if (warnings) {
-				warnings->push_back(
-					u"Duplicate footnote definition \"%1\""_q.arg(
-						node->footnoteLabel));
-			}
-		} else {
-			node->footnoteOrdinal = *nextOrdinal;
-			node->anchorId = FootnoteDefinitionAnchorId(*nextOrdinal);
-			definitions->push_back({ node->footnoteLabel, *nextOrdinal });
-			++(*nextOrdinal);
-		}
-	}
-	for (auto &child : node->children) {
-		AssignFootnoteDefinitionOrdinals(&child, definitions, nextOrdinal, warnings);
-	}
-}
-
-void AssignFootnoteReferenceOrdinals(
-		MarkdownNode *node,
-		const std::vector<std::pair<QString, int>> &definitions,
-		QStringList *warnings) {
-	if (!node) {
-		return;
-	}
-	if (node->kind == NodeKind::FootnoteReference) {
-		if (node->footnoteLabel.isEmpty()) {
-			if (warnings) {
-				warnings->push_back(
-					u"Footnote reference without label at %1:%2"_q.arg(
-						node->range.startLine
-					).arg(
-						node->range.startColumn));
-			}
-		} else if (const auto ordinal = FindNamedValue(
-				definitions,
-				node->footnoteLabel)) {
-			node->footnoteOrdinal = ordinal;
-		} else if (warnings) {
-			warnings->push_back(
-				u"Unresolved footnote reference \"%1\""_q.arg(
-					node->footnoteLabel));
-		}
-	}
-	for (auto &child : node->children) {
-		AssignFootnoteReferenceOrdinals(&child, definitions, warnings);
-	}
-}
-
-void CollectAnchorIds(
-		const MarkdownNode &node,
-		std::vector<QString> *anchors) {
-	if (!anchors) {
-		return;
-	}
-	if (!node.anchorId.isEmpty()
-		&& (node.kind == NodeKind::Heading
-			|| node.kind == NodeKind::FootnoteDefinition)) {
-		anchors->push_back(node.anchorId);
-	}
-	for (const auto &child : node.children) {
-		CollectAnchorIds(child, anchors);
-	}
-}
-
-void ValidateLocalFragments(
-		const MarkdownNode &node,
-		const std::vector<QString> &anchors,
-		QStringList *warnings) {
-	if (node.kind == NodeKind::Link && node.url.startsWith(QChar('#'))) {
-		const auto fragment = NormalizeParsedFragmentId(node.url.mid(1));
-		if (fragment.isEmpty() || !ContainsAnchorId(anchors, fragment)) {
-			if (warnings) {
-				warnings->push_back(
-					u"Unresolved local fragment \"%1\""_q.arg(
-						node.url));
-			}
-		}
-	}
-	for (const auto &child : node.children) {
-		ValidateLocalFragments(child, anchors, warnings);
+		break;
+	case Action::MissingDefinitionLabel:
+		warnings.push_back(
+			u"Footnote definition without label at %1:%2"_q
+				.arg(node.range.startLine).arg(node.range.startColumn));
+		break;
+	case Action::Reference:
+		node.footnoteOrdinal = value;
+		break;
+	case Action::MissingReferenceLabel:
+		warnings.push_back(
+			u"Footnote reference without label at %1:%2"_q
+				.arg(node.range.startLine).arg(node.range.startColumn));
+		break;
+	case Action::UnresolvedReference:
+		warnings.push_back(
+			u"Unresolved footnote reference \"%1\""_q.arg(entry.key));
+		break;
+	case Action::UnresolvedFragment:
+		warnings.push_back(
+			u"Unresolved local fragment \"%1\""_q.arg(node.url));
+		break;
 	}
 }
 
@@ -720,27 +657,23 @@ void FinalizeDocumentSemantics(PreparedDocument *document) {
 	if (!document) {
 		return;
 	}
-	auto headingCounts = std::vector<std::pair<QString, int>>();
-	AssignHeadingAnchors(
-		&document->document,
-		&headingCounts,
-		&document->warnings);
-
-	auto footnoteDefinitions = std::vector<std::pair<QString, int>>();
-	auto nextFootnoteOrdinal = 1;
-	AssignFootnoteDefinitionOrdinals(
-		&document->document,
-		&footnoteDefinitions,
-		&nextFootnoteOrdinal,
-		&document->warnings);
-	AssignFootnoteReferenceOrdinals(
-		&document->document,
-		footnoteDefinitions,
-		&document->warnings);
-
-	auto anchors = std::vector<QString>();
-	CollectAnchorIds(document->document, &anchors);
-	ValidateLocalFragments(document->document, anchors, &document->warnings);
+	auto entries = std::vector<SemanticEntry>();
+	CollectSemanticEntries(document->document, entries);
+	auto input = std::vector<Rust::SemanticInput>();
+	input.reserve(entries.size());
+	for (const auto &entry : entries) {
+		input.push_back({
+			entry.key.utf16(),
+			static_cast<std::size_t>(entry.key.size()),
+			entry.kind,
+		});
+	}
+	auto context = SemanticContext{ entries, document->warnings };
+	Rust::tdesktop_iv_markdown_finalize_semantics(
+		input.data(),
+		input.size(),
+		&context,
+		&ApplyIvMarkdownSemanticAction);
 }
 
 void NormalizeDisplayMathBlocks(
