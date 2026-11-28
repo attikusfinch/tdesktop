@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "data/data_cloud_themes.h"
 
+#include "data/data_cloud_themes_bridge.h"
+
 #include "api/api_premium.h"
 #include "apiwrap.h"
 #include "data/data_document.h"
@@ -24,6 +26,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "window/window_controller.h"
 #include "window/window_session_controller.h"
 
+#include <array>
+#include <utility>
+
 namespace Data {
 namespace {
 
@@ -38,27 +43,118 @@ constexpr auto kGiftThemesLimit = 24;
 		&& (!was || was->key() == now->key());
 }
 
+constexpr auto kSettingsTypes = std::array{
+	CloudThemeType::Dark,
+	CloudThemeType::Light,
+};
+
+template <typename Predicate>
+[[nodiscard]] std::size_t FindTheme(
+		const std::vector<CloudTheme> &list,
+		Predicate predicate) {
+	const auto matches = [&](std::size_t index) {
+		return predicate(list[index]);
+	};
+	return tdesktop_cloud_theme_find(
+		list.size(),
+		&matches,
+		[](const void *context, std::size_t index) -> std::uint8_t {
+			return (*static_cast<const decltype(matches)*>(context))(index);
+		});
+}
+
+[[nodiscard]] std::size_t FindThemeById(
+		const std::vector<CloudTheme> &list,
+		uint64 id) {
+	return FindTheme(list, [&](const CloudTheme &theme) {
+		return theme.id == id;
+	});
+}
+
+[[nodiscard]] std::size_t FindThemeByEmoji(
+		const std::vector<CloudTheme> &list,
+		EmojiPtr emoji) {
+	return FindTheme(list, [&](const CloudTheme &theme) {
+		return Ui::Emoji::Find(theme.emoticon) == emoji;
+	});
+}
+
+using ThemeSettings = base::flat_map<CloudThemeType, CloudTheme::Settings>;
+
 [[nodiscard]] bool SameThemeSettings(
-		const base::flat_map<CloudThemeType, CloudTheme::Settings> &was,
-		const base::flat_map<CloudThemeType, CloudTheme::Settings> &now) {
-	if (was.size() != now.size()) {
-		return false;
-	}
-	for (const auto &[type, settings] : was) {
-		const auto i = now.find(type);
-		if (i == end(now)) {
-			return false;
+		const ThemeSettings &was,
+		const ThemeSettings &now) {
+	const auto variants = [](const ThemeSettings &settings) {
+		auto mask = std::uint8_t(0);
+		for (auto index = std::size_t(0);
+				index != kSettingsTypes.size();
+				++index) {
+			if (settings.find(kSettingsTypes[index]) != end(settings)) {
+				mask |= (1 << index);
+			}
 		}
-		const auto &other = i->second;
-		if (settings.accentColor != other.accentColor
-			|| settings.outgoingAccentColor != other.outgoingAccentColor
-			|| (settings.outgoingMessagesColors
-				!= other.outgoingMessagesColors)
-			|| !SamePaper(settings.paper, other.paper)) {
+		return mask;
+	};
+	const auto equal = [&](std::size_t index) {
+		const auto type = kSettingsTypes[index];
+		const auto &settings = was.find(type)->second;
+		const auto &other = now.find(type)->second;
+		return settings.accentColor == other.accentColor
+			&& settings.outgoingAccentColor == other.outgoingAccentColor
+			&& settings.outgoingMessagesColors == other.outgoingMessagesColors
+			&& SamePaper(settings.paper, other.paper);
+	};
+	return tdesktop_cloud_theme_same_settings(
+		variants(was),
+		variants(now),
+		&equal,
+		[](const void *context, std::size_t index) -> std::uint8_t {
+			return (*static_cast<const decltype(equal)*>(context))(index);
+		});
+}
+
+[[nodiscard]] ThemeSettings ParseThemeSettings(
+		not_null<Main::Session*> session,
+		const QVector<MTPThemeSettings> &list,
+		bool gift) {
+	auto result = ThemeSettings();
+	for (const auto &fields : list) {
+		const auto &data = fields.data();
+		const auto dark = data.vbase_theme().match([](const MTPDbaseThemeNight &) {
+			return true;
+		}, [](const MTPDbaseThemeTinted &) {
+			return true;
+		}, [](const auto &) {
 			return false;
+		});
+		const auto type = dark ? CloudThemeType::Dark : CloudThemeType::Light;
+		auto paper = data.vwallpaper()
+			? WallPaper::Create(session, *data.vwallpaper())
+			: std::nullopt;
+		const auto accent = Ui::ColorFromSerialized(data.vaccent_color());
+		auto outgoing = Ui::MaybeColorFromSerialized(data.voutbox_accent_color());
+		const auto colors = data.vmessage_colors();
+		if (gift && tdesktop_cloud_theme_gift_accent_fallback(
+				dark,
+				outgoing.has_value(),
+				bool(colors))) {
+			outgoing = accent;
 		}
+		auto messages = std::vector<QColor>();
+		if (colors) {
+			for (const auto &color : colors->v) {
+				messages.push_back(Ui::ColorFromSerialized(color));
+			}
+		}
+		// Even duplicate variants materialize their wallpaper before emplace.
+		result.emplace(type, CloudTheme::Settings{
+			.paper = std::move(paper),
+			.accentColor = accent,
+			.outgoingAccentColor = outgoing,
+			.outgoingMessagesColors = std::move(messages),
+		});
 	}
-	return true;
+	return result;
 }
 
 bool IsTestingColors/* = false*/;
@@ -83,57 +179,11 @@ CloudTheme CloudTheme::Parse(
 		const MTPDtheme &data,
 		bool parseSettings) {
 	const auto document = data.vdocument();
-	const auto paper = [&](const MTPThemeSettings &settings) {
-		const auto &data = settings.data();
-		return data.vwallpaper()
-			? WallPaper::Create(session, *data.vwallpaper())
-			: std::nullopt;
-	};
-	const auto outgoingMessagesColors = [&](
-			const MTPThemeSettings &settings) {
-		auto result = std::vector<QColor>();
-		const auto &data = settings.data();
-		if (const auto colors = data.vmessage_colors()) {
-			for (const auto &color : colors->v) {
-				result.push_back(Ui::ColorFromSerialized(color));
-			}
-		}
-		return result;
-	};
-	const auto accentColor = [&](const MTPThemeSettings &settings) {
-		const auto &data = settings.data();
-		return Ui::ColorFromSerialized(data.vaccent_color());
-	};
-	const auto outgoingAccentColor = [&](const MTPThemeSettings &settings) {
-		const auto &data = settings.data();
-		return Ui::MaybeColorFromSerialized(data.voutbox_accent_color());
-	};
-	const auto basedOnDark = [&](const MTPThemeSettings &settings) {
-		const auto &data = settings.data();
-		return data.vbase_theme().match([](const MTPDbaseThemeNight &) {
-			return true;
-		}, [](const MTPDbaseThemeTinted &) {
-			return true;
-		}, [](const auto &) {
-			return false;
-		});
-	};
 	const auto settings = [&] {
-		auto result = base::flat_map<Type, Settings>();
-		const auto settings = data.vsettings();
-		if (!settings) {
-			return result;
+		if (const auto fields = data.vsettings()) {
+			return ParseThemeSettings(session, fields->v, false);
 		}
-		for (const auto &fields : settings->v) {
-			const auto type = basedOnDark(fields) ? Type::Dark : Type::Light;
-			result.emplace(type, Settings{
-				.paper = paper(fields),
-				.accentColor = accentColor(fields),
-				.outgoingAccentColor = outgoingAccentColor(fields),
-				.outgoingMessagesColors = outgoingMessagesColors(fields),
-			});
-		}
-		return result;
+		return ThemeSettings();
 	};
 	return {
 		.id = data.vid().v,
@@ -146,9 +196,7 @@ CloudTheme CloudTheme::Parse(
 		.createdBy = data.is_creator() ? session->userId() : UserId(0),
 		.usersCount = data.vinstalls_count().value_or_empty(),
 		.emoticon = qs(data.vemoticon().value_or_empty()),
-		.settings = (parseSettings
-			? settings()
-			: base::flat_map<Type, Settings>()),
+		.settings = parseSettings ? settings() : ThemeSettings(),
 	};
 }
 
@@ -160,72 +208,12 @@ CloudTheme CloudTheme::Parse(
 	if (!gift || !gift->unique) {
 		return {};
 	}
-	const auto paper = [&](const MTPThemeSettings &settings) {
-		const auto &data = settings.data();
-		return data.vwallpaper()
-			? WallPaper::Create(session, *data.vwallpaper())
-			: std::nullopt;
-	};
-	const auto basedOnDark = [&](const MTPThemeSettings &settings) {
-		const auto &data = settings.data();
-		return data.vbase_theme().match([](const MTPDbaseThemeNight &) {
-			return true;
-		}, [](const MTPDbaseThemeTinted &) {
-			return true;
-		}, [](const auto &) {
-			return false;
-		});
-	};
-	const auto outgoingMessagesColors = [&](
-			const MTPThemeSettings &settings) {
-		auto result = std::vector<QColor>();
-		const auto &data = settings.data();
-		if (const auto colors = data.vmessage_colors()) {
-			for (const auto &color : colors->v) {
-				result.push_back(Ui::ColorFromSerialized(color));
-			}
-		//} else if (basedOnDark(settings)) {
-		//	result.push_back(gift->unique->backdrop.edgeColor);
-		//} else {
-		//	result.push_back(anim::color(
-		//		gift->unique->backdrop.patternColor,
-		//		QColor(255, 255, 255, 255),
-		//		0.75));
-		}
-		return result;
-	};
-	const auto accentColor = [&](const MTPThemeSettings &settings) {
-		const auto &data = settings.data();
-		return Ui::ColorFromSerialized(data.vaccent_color());
-	};
-	const auto outgoingAccentColor = [&](const MTPThemeSettings &settings) {
-		const auto &data = settings.data();
-		const auto result = Ui::MaybeColorFromSerialized(
-			data.voutbox_accent_color());
-		return (result || basedOnDark(settings) || data.vmessage_colors())
-			? result
-			: std::make_optional(Ui::ColorFromSerialized(
-				data.vaccent_color()));
-	};
-	const auto settings = [&] {
-		auto result = base::flat_map<Type, Settings>();
-		for (const auto &fields : data.vtheme_settings().v) {
-			const auto type = basedOnDark(fields) ? Type::Dark : Type::Light;
-			result.emplace(type, Settings{
-				.paper = paper(fields),
-				.accentColor = accentColor(fields),
-				.outgoingAccentColor = outgoingAccentColor(fields),
-				.outgoingMessagesColors = outgoingMessagesColors(fields),
-			});
-		}
-		return result;
-	};
 	return {
 		.id = gift->unique->id,
 		.unique = gift->unique,
-		.settings = (parseSettings
-			? settings()
-			: base::flat_map<Type, Settings>()),
+		.settings = parseSettings
+			? ParseThemeSettings(session, data.vtheme_settings().v, true)
+			: ThemeSettings(),
 	};
 }
 
@@ -284,9 +272,10 @@ void CloudThemes::install() {
 	auto &themeId = IsNightMode()
 		? _installedNightThemeId
 		: _installedDayThemeId;
-	const auto cloudId = (fields.documentId || !fields.emoticon.isEmpty())
-		? fields.id
-		: uint64(0);
+	const auto cloudId = tdesktop_cloud_theme_install_id(
+		fields.id,
+		fields.documentId != 0,
+		!fields.emoticon.isEmpty());
 	if (themeId == cloudId) {
 		return;
 	}
@@ -326,14 +315,19 @@ void CloudThemes::applyUpdate(const MTPTheme &theme) {
 	theme.match([&](const MTPDtheme &data) {
 		const auto cloud = CloudTheme::Parse(_session, data, true);
 		const auto &object = Window::Theme::Background()->themeObject();
-		if (cloud.id != object.cloud.id) {
+		switch (tdesktop_cloud_theme_update(
+				object.cloud.id,
+				object.cloud.documentId,
+				cloud.id,
+				cloud.documentId,
+				!cloud.settings.empty())) {
+		case CloudThemeUpdate::Ignore:
 			return;
-		} else if (cloud.documentId
-			&& (cloud.documentId != object.cloud.documentId)) {
+		case CloudThemeUpdate::Document:
 			applyFromDocument(cloud);
 			return;
-		} else if (cloud.settings.empty()) {
-			return;
+		case CloudThemeUpdate::Settings:
+			break;
 		}
 		auto updated = object;
 		updated.cloud = cloud;
@@ -556,10 +550,10 @@ std::optional<CloudTheme> CloudThemes::themeForToken(
 	if (!emoji) {
 		return {};
 	}
-	const auto i = ranges::find(_chatThemes, emoji, [](const CloudTheme &v) {
-		return Ui::Emoji::Find(v.emoticon);
-	});
-	return (i != end(_chatThemes)) ? std::make_optional(*i) : std::nullopt;
+	const auto index = FindThemeByEmoji(_chatThemes, emoji);
+	return (index != _chatThemes.size())
+		? std::make_optional(_chatThemes[index])
+		: std::nullopt;
 }
 
 rpl::producer<std::optional<CloudTheme>> CloudThemes::themeForTokenValue(
@@ -584,7 +578,7 @@ rpl::producer<std::optional<CloudTheme>> CloudThemes::themeForTokenValue(
 		return rpl::single(std::move(result));
 	}
 	refreshChatThemes();
-	const auto limit = testing ? (1 << 20) : 1;
+	const auto limit = tdesktop_cloud_theme_emoji_update_limit(testing);
 	return rpl::single<std::optional<CloudTheme>>(
 		std::nullopt
 	) | rpl::then(chatThemesUpdated(
@@ -741,36 +735,20 @@ std::optional<CloudTheme> CloudThemes::updateThemeFromLink(
 	if (!TestingColors() || !emoji) {
 		return std::nullopt;
 	}
-	const auto i = ranges::find(_chatThemes, emoji, [](const CloudTheme &v) {
-		return Ui::Emoji::Find(v.emoticon);
-	});
-	if (i == end(_chatThemes)) {
+	const auto index = FindThemeByEmoji(_chatThemes, emoji);
+	if (index == _chatThemes.size()) {
 		return std::nullopt;
 	}
-	const auto hex = [](const QString &value) {
-		return (value.size() != 1)
-			? std::nullopt
-			: (value[0] >= 'a' && value[0] <= 'f')
-			? std::make_optional(10 + int(value[0].unicode() - 'a'))
-			: (value[0] >= 'A' && value[0] <= 'F')
-			? std::make_optional(10 + int(value[0].unicode() - 'A'))
-			: (value[0] >= '0' && value[0] <= '9')
-			? std::make_optional(int(value[0].unicode() - '0'))
-			: std::nullopt;
-	};
-	const auto hex2 = [&](const QString &value) {
-		const auto first = hex(value.mid(0, 1));
-		const auto second = hex(value.mid(1, 1));
-		return (first && second)
-			? std::make_optional((*first) * 16 + (*second))
-			: std::nullopt;
-	};
-	const auto color = [&](const QString &value) {
-		const auto red = hex2(value.mid(0, 2));
-		const auto green = hex2(value.mid(2, 2));
-		const auto blue = hex2(value.mid(4, 2));
-		return (red && green && blue)
-			? std::make_optional(QColor(*red, *green, *blue))
+	const auto i = begin(_chatThemes) + index;
+	const auto color = [](const QString &value) -> std::optional<QColor> {
+		const auto rgb = tdesktop_cloud_theme_testing_color(
+			value.utf16(),
+			value.size());
+		return (rgb >= 0)
+			? std::make_optional(QColor(
+				(rgb >> 16) & 0xFF,
+				(rgb >> 8) & 0xFF,
+				rgb & 0xFF))
 			: std::nullopt;
 	};
 	const auto colors = [&](const QString &value) {
@@ -786,7 +764,7 @@ std::optional<CloudTheme> CloudThemes::updateThemeFromLink(
 		return (result.size() > 4) ? std::vector<QColor>() : result;
 	};
 
-	const auto parse = [&](CloudThemeType type, const QString &prefix = {}) {
+	const auto parse = [&](CloudThemeType type) {
 		const auto accent = color(params["accent"]);
 		if (!accent) {
 			return;
@@ -805,13 +783,14 @@ std::optional<CloudTheme> CloudThemes::updateThemeFromLink(
 		settings.outgoingAccentColor = color(params["out_accent"]);
 		settings.outgoingMessagesColors = colors(params["out_bg"]);
 	};
-	if (params.contains("dark_accent")) {
-		parse(CloudThemeType::Dark, "dark_");
-	}
-	if (params.contains("accent")) {
-		parse(params["dark"].isEmpty()
-			? CloudThemeType::Light
-			: CloudThemeType::Dark);
+	const auto variants = tdesktop_cloud_theme_testing_variants(
+		params.contains("dark_accent"),
+		params.contains("accent"),
+		!params["dark"].isEmpty());
+	for (auto pending = variants; pending; pending >>= 2) {
+		if (const auto variant = pending & 3) {
+			parse(kSettingsTypes[variant - 1]);
+		}
 	}
 	_chatThemesUpdates.fire({});
 	return *i;
@@ -830,8 +809,7 @@ void CloudThemes::checkCurrentTheme() {
 	if (!object.cloud.id || !object.cloud.documentId) {
 		return;
 	}
-	const auto i = ranges::find(_list, object.cloud.id, &CloudTheme::id);
-	if (i == end(_list)) {
+	if (FindThemeById(_list, object.cloud.id) == _list.size()) {
 		install();
 	}
 }
@@ -875,21 +853,21 @@ const std::vector<CloudTheme> &CloudThemes::list() const {
 }
 
 void CloudThemes::savedFromEditor(const CloudTheme &theme) {
-	const auto i = ranges::find(_list, theme.id, &CloudTheme::id);
-	if (i != end(_list)) {
-		*i = theme;
-		_updates.fire({});
+	const auto index = FindThemeById(_list, theme.id);
+	if (index != _list.size()) {
+		_list[index] = theme;
 	} else {
 		_list.insert(begin(_list), theme);
-		_updates.fire({});
 	}
+	_updates.fire({});
 }
 
 void CloudThemes::remove(uint64 cloudThemeId) {
-	const auto i = ranges::find(_list, cloudThemeId, &CloudTheme::id);
-	if (i == end(_list)) {
+	const auto index = FindThemeById(_list, cloudThemeId);
+	if (index == _list.size()) {
 		return;
 	}
+	const auto i = begin(_list) + index;
 	_session->api().request(MTPaccount_SaveTheme(
 		MTP_inputTheme(
 			MTP_long(i->id),

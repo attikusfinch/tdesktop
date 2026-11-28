@@ -5,6 +5,7 @@ mod audio_waveform;
 mod auto_download;
 mod business_hours;
 mod chat_filters;
+mod cloud_themes;
 mod country_phones;
 mod dialogs_main;
 mod dialogs_pinned;
