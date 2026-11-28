@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/view/reactions/history_view_reactions_strip.h"
 
+#include "history/view/reactions/reaction_strip_bridge.h"
+
 #include "data/data_document.h"
 #include "data/data_document_media.h"
 #include "data/data_message_reactions.h"
@@ -24,8 +26,7 @@ namespace {
 
 constexpr auto kSizeForDownscale = 96;
 constexpr auto kEmojiCacheIndex = 0;
-constexpr auto kHoverScaleDuration = crl::time(200);
-constexpr auto kHoverScale = 1.24;
+using namespace StripBridge;
 
 [[nodiscard]] int MainReactionSize() {
 	return style::ConvertScale(kSizeForDownscale);
@@ -105,7 +106,7 @@ void Strip::applyList(
 	if (_button != AddedButton::None) {
 		_icons.push_back({ .added = _button });
 	}
-	setSelected((selected < _icons.size()) ? selected : -1);
+	setSelected(td_reaction_strip_index(selected, _icons.size()));
 	resolveMainReactionIcon();
 }
 
@@ -124,17 +125,22 @@ void Strip::paint(
 	for (auto &icon : _icons) {
 		const auto target = countTarget(icon).translated(position);
 		position += shift;
-		if (target.intersects(clip)) {
+		const auto visible = target.intersects(clip);
+		const auto actions = td_reaction_strip_paint(
+			visible,
+			visible && !hiding && target.intersects(animationRect),
+			hiding);
+		if (actions.draw) {
 			paintOne(
 				p,
 				icon,
 				position - shift,
 				target,
-				!hiding && target.intersects(animationRect));
-		} else if (!hiding) {
+				actions.allowAppear);
+		} else if (actions.resetHidden) {
 			clearStateForHidden(icon);
 		}
-		if (!hiding) {
+		if (actions.finishSelect) {
 			clearStateForSelectFinished(icon);
 		}
 	}
@@ -142,7 +148,7 @@ void Strip::paint(
 
 auto Strip::resolveCountTargetMethod(float64 scale) const
 -> Fn<QRectF(const ReactionIcons&)> {
-	const auto hoveredSize = int(base::SafeRound(_finalSize * kHoverScale));
+	const auto hoveredSize = computeOverSize();
 	const auto basicTargetForScale = [&](int size, float64 scale) {
 		const auto remove = size * (1. - scale) / 2.;
 		return QRectF(QRect(
@@ -155,14 +161,13 @@ auto Strip::resolveCountTargetMethod(float64 scale) const
 	const auto basicTarget = basicTargetForScale(_finalSize, scale);
 	return [=](const ReactionIcons &icon) {
 		const auto selectScale = icon.selectedScale.value(
-			icon.selected ? kHoverScale : 1.);
+			td_reaction_strip_hover_scale(icon.selected));
 		if (selectScale == 1.) {
 			return basicTarget;
 		}
-		const auto finalScale = scale * selectScale;
-		return (finalScale <= 1.)
-			? basicTargetForScale(_finalSize, finalScale)
-			: basicTargetForScale(hoveredSize, finalScale / kHoverScale);
+		const auto target = td_reaction_strip_target(
+			_finalSize, hoveredSize, scale, selectScale);
+		return basicTargetForScale(target.size, target.scale);
 	};
 }
 
@@ -186,14 +191,18 @@ void Strip::paintOne(
 		};
 
 		const auto appear = icon.appear.get();
-		if (appear && !icon.appearAnimated && allowAppearStart) {
+		if (td_reaction_strip_start_appear(
+				appear != nullptr,
+				icon.appearAnimated,
+				allowAppearStart)) {
 			icon.appearAnimated = true;
 			appear->animate(_update);
 		}
-		if (appear && appear->animating()) {
-			paintFrame(appear);
-		} else if (const auto select = icon.select.get()) {
-			paintFrame(select);
+		switch (td_reaction_strip_frame(
+				appear && appear->animating(), icon.select != nullptr)) {
+		case Frame::Appear: paintFrame(appear); break;
+		case Frame::Select: paintFrame(icon.select.get()); break;
+		case Frame::None: break;
 		}
 	}
 }
@@ -215,11 +224,12 @@ bool Strip::inDefaultState(int index) const {
 	Expects(index >= 0 && index < _icons.size());
 
 	const auto &icon = _icons[index];
-	return !icon.selected
-		&& !icon.selectedScale.animating()
-		&& icon.select
-		&& !icon.select->animating()
-		&& (!icon.appear || !icon.appear->animating());
+	return td_reaction_strip_default(
+		icon.selected,
+		icon.selectedScale.animating(),
+		icon.select != nullptr,
+		icon.select && icon.select->animating(),
+		icon.appear && icon.appear->animating());
 }
 
 bool Strip::empty() const {
@@ -241,10 +251,13 @@ int Strip::fillChosenIconGetIndex(ChosenReaction &chosen) const {
 		return -1;
 	}
 	const auto &icon = *i;
-	if (const auto &appear = icon.appear; appear && appear->animating()) {
-		chosen.icon = appear->frame(_st.textFg->c);
-	} else if (const auto &select = icon.select; select && select->valid()) {
-		chosen.icon = select->frame(_st.textFg->c);
+	const auto appearing = icon.appear && icon.appear->animating();
+	switch (td_reaction_strip_frame(
+			appearing,
+			!appearing && icon.select && icon.select->valid())) {
+	case Frame::Appear: chosen.icon = icon.appear->frame(_st.textFg->c); break;
+	case Frame::Select: chosen.icon = icon.select->frame(_st.textFg->c); break;
+	case Frame::None: break;
 	}
 	return (i - begin(_icons));
 }
@@ -277,7 +290,7 @@ void Strip::paintExpandIcon(
 
 void Strip::setSelected(int index) const {
 	const auto set = [&](int index, bool selected) {
-		if (index < 0 || index >= _icons.size()) {
+		if (index < 0) {
 			return;
 		}
 		auto &icon = _icons[index];
@@ -285,33 +298,34 @@ void Strip::setSelected(int index) const {
 			return;
 		}
 		icon.selected = selected;
+		const auto hover = td_reaction_strip_hover(selected);
 		icon.selectedScale.start(
 			_update,
-			selected ? 1. : kHoverScale,
-			selected ? kHoverScale : 1.,
-			kHoverScaleDuration,
+			hover.from,
+			hover.to,
+			crl::time(hover.duration),
 			anim::sineInOut);
-		if (selected) {
-			const auto skipAnimation = icon.selectAnimated
-				|| !icon.appearAnimated
-				|| (icon.select && icon.select->animating())
-				|| (icon.appear && icon.appear->animating());
-			const auto select = skipAnimation ? nullptr : icon.select.get();
-			if (select && !icon.selectAnimated) {
-				icon.selectAnimated = true;
-				select->animate(_update);
-			}
+		if (selected && td_reaction_strip_start_select(
+				icon.selectAnimated,
+				icon.appearAnimated,
+				icon.select != nullptr,
+				icon.select && icon.select->animating(),
+				icon.appear && icon.appear->animating())) {
+			icon.selectAnimated = true;
+			icon.select->animate(_update);
 		}
 	};
-	if (_selectedIcon != index) {
-		set(_selectedIcon, false);
+	const auto actions = td_reaction_strip_selection(
+		_selectedIcon, index, _icons.size());
+	if (actions.updateIndex) {
+		set(actions.deselect, false);
 		_selectedIcon = index;
 	}
-	set(index, true);
+	set(actions.select, true);
 }
 
 auto Strip::selected() const -> std::variant<AddedButton, ReactionId> {
-	if (_selectedIcon < 0 || _selectedIcon >= _icons.size()) {
+	if (td_reaction_strip_index(_selectedIcon, _icons.size()) < 0) {
 		return {};
 	}
 	const auto &icon = _icons[_selectedIcon];
@@ -322,14 +336,16 @@ auto Strip::selected() const -> std::variant<AddedButton, ReactionId> {
 }
 
 int Strip::computeOverSize() const {
-	return int(base::SafeRound(_finalSize * kHoverScale));
+	return int(base::SafeRound(_finalSize * td_reaction_strip_hover_scale(true)));
 }
 
 void Strip::clearAppearAnimations(bool mainAppeared) {
 	auto main = mainAppeared;
 	for (auto &icon : _icons) {
-		if (!main) {
-			if (icon.selected) {
+		const auto reset = td_reaction_strip_reset(
+			main, icon.selected, icon.appearAnimated);
+		if (reset.resetSelect) {
+			if (reset.clearSelection) {
 				setSelected(-1);
 			}
 			icon.selectedScale.stop();
@@ -338,7 +354,7 @@ void Strip::clearAppearAnimations(bool mainAppeared) {
 			}
 			icon.selectAnimated = false;
 		}
-		if (icon.appearAnimated != main) {
+		if (reset.resetAppear) {
 			if (const auto appear = icon.appear.get()) {
 				appear->jumpToStart(nullptr);
 			}
@@ -364,9 +380,10 @@ void Strip::clearStateForHidden(ReactionIcons &icon) {
 }
 
 void Strip::clearStateForSelectFinished(ReactionIcons &icon) {
-	if (icon.selectAnimated
-		&& !icon.select->animating()
-		&& !icon.selected) {
+	if (td_reaction_strip_select_finished(
+			icon.selectAnimated,
+			icon.selectAnimated && icon.select->animating(),
+			icon.selected)) {
 		icon.selectAnimated = false;
 	}
 }
@@ -522,9 +539,10 @@ bool Strip::onlyMainEmojiVisible() const {
 		return true;
 	}
 	const auto &icon = _icons.front();
-	if (icon.selected
-		|| icon.selectedScale.animating()
-		|| (icon.select && icon.select->animating())) {
+	if (!td_reaction_strip_only_main(
+			icon.selected,
+			icon.selectedScale.animating(),
+			icon.select && icon.select->animating())) {
 		return false;
 	}
 	icon.selectAnimated = false;

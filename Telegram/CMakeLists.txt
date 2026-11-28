@@ -604,6 +604,7 @@ PRIVATE
     chat_helpers/emoji_suggestions_widget.h
     chat_helpers/field_autocomplete.cpp
     chat_helpers/field_autocomplete.h
+    chat_helpers/field_autocomplete_bridge.h
     chat_helpers/gifs_list_widget.cpp
     chat_helpers/gifs_list_widget.h
     chat_helpers/message_field.cpp
@@ -1226,6 +1227,7 @@ PRIVATE
     history/view/reactions/history_view_reactions_selector.h
     history/view/reactions/history_view_reactions_strip.cpp
     history/view/reactions/history_view_reactions_strip.h
+    history/view/reactions/reaction_strip_bridge.h
     history/view/reactions/history_view_reactions_tabs.cpp
     history/view/reactions/history_view_reactions_tabs.h
     history/view/reactions/reaction_participants_bridge.h
