@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "api/api_invite_links.h"
 
 #include "api/api_chat_participants.h"
+#include "api/api_invite_links_bridge.h"
 #include "apiwrap.h"
 #include "base/unixtime.h"
 #include "data/data_changes.h"
@@ -25,21 +26,65 @@ constexpr auto kFirstPage = 10;
 constexpr auto kPerPage = 50;
 constexpr auto kJoinedFirstPage = 10;
 
-void BringPermanentToFront(PeerInviteLinks &links) {
-	auto &list = links.links;
-	const auto i = ranges::find_if(list, [](const InviteLink &link) {
-		return link.permanent && !link.revoked;
-	});
-	if (i != end(list) && i != begin(list)) {
-		ranges::rotate(begin(list), i, i + 1);
+using namespace InviteLinksBridge;
+
+void OrderFirstPage(PeerInviteLinks &slice, bool keepPermanent) {
+	auto order = std::vector<std::size_t>(slice.links.size());
+	const auto size = tdesktop_invite_links_page(
+		order.size(),
+		keepPermanent,
+		&slice.links,
+		[](const void *context, std::size_t index) -> std::uint8_t {
+			const auto &link = (*static_cast<
+				const std::vector<InviteLink>*>(context))[index];
+			return tdesktop_invite_links_active(link.permanent, link.revoked);
+		},
+		order.data());
+	auto ordered = std::vector<InviteLink>();
+	ordered.reserve(size);
+	for (auto i = std::size_t(0); i != size; ++i) {
+		ordered.push_back(std::move(slice.links[order[i]]));
 	}
+	slice.links = std::move(ordered);
 }
 
-void RemovePermanent(PeerInviteLinks &links) {
-	auto &list = links.links;
-	list.erase(ranges::remove_if(list, [](const InviteLink &link) {
-		return link.permanent && !link.revoked;
-	}), end(list));
+void RetireFirstLink(PeerInviteLinks &links, InviteLinkUpdate &update) {
+	update.was = links.links.front().link;
+	update.now = links.links.front();
+	update.now->revoked = true;
+	links.links.erase(begin(links.links));
+}
+
+void ReconcileLinks(
+		PeerInviteLinks &links,
+		const QString &key,
+		const InviteLink &updated,
+		bool external) {
+	struct Context {
+		std::vector<InviteLink> &links;
+		const QString &key;
+		const InviteLink &updated;
+	};
+	auto context = Context{ links.links, key, updated };
+	links.count = tdesktop_invite_links_update(
+		links.links.size(),
+		links.count,
+		external,
+		updated.revoked,
+		&context,
+		[](const void *opaque, std::size_t index) -> std::uint8_t {
+			const auto &context = *static_cast<const Context*>(opaque);
+			const auto &link = context.links[index];
+			return (link.link == context.key ? 1 : 0) | (link.revoked ? 2 : 0);
+		},
+		[](void *opaque, std::size_t index, bool erase) {
+			auto &context = *static_cast<Context*>(opaque);
+			if (erase) {
+				context.links.erase(begin(context.links) + index);
+			} else {
+				context.links[index] = context.updated;
+			}
+		});
 }
 
 } // namespace
@@ -128,14 +173,16 @@ auto InviteLinks::lookupMyPermanent(not_null<PeerData*> peer) -> Link* {
 
 auto InviteLinks::lookupMyPermanent(Links &links) -> Link* {
 	const auto first = links.links.begin();
-	return (first != end(links.links) && first->permanent && !first->revoked)
+	return (first != end(links.links)
+		&& tdesktop_invite_links_active(first->permanent, first->revoked))
 		? &*first
 		: nullptr;
 }
 
 auto InviteLinks::lookupMyPermanent(const Links &links) const -> const Link* {
 	const auto first = links.links.begin();
-	return (first != end(links.links) && first->permanent && !first->revoked)
+	return (first != end(links.links)
+		&& tdesktop_invite_links_active(first->permanent, first->revoked))
 		? &*first
 		: nullptr;
 }
@@ -171,28 +218,22 @@ void InviteLinks::prependMyToFirstSlice(
 	}
 	auto &links = i->second;
 	const auto permanent = lookupMyPermanent(links);
-	const auto hadPermanent = (permanent != nullptr);
+	const auto plan = tdesktop_invite_links_permanent(
+		PermanentOp::Prepend,
+		permanent != nullptr,
+		link.permanent,
+		false,
+		false,
+		links.count);
 	auto updateOldPermanent = Update{
 		.peer = peer,
 		.admin = admin,
 	};
-	if (link.permanent && hadPermanent) {
-		updateOldPermanent.was = permanent->link;
-		updateOldPermanent.now = *permanent;
-		updateOldPermanent.now->revoked = true;
-		links.links.erase(begin(links.links));
-		if (links.count > 0) {
-			--links.count;
-		}
+	if (plan.retire) {
+		RetireFirstLink(links, updateOldPermanent);
 	}
-	// Must not dereference 'permanent' pointer after that.
-
-	++links.count;
-	if (hadPermanent && !link.permanent) {
-		links.links.insert(begin(links.links) + 1, link);
-	} else {
-		links.links.insert(begin(links.links), link);
-	}
+	links.count = plan.count;
+	links.links.insert(begin(links.links) + (plan.afterFirst ? 1 : 0), link);
 
 	if (link.permanent) {
 		editPermanentLink(peer, link.link);
@@ -287,20 +328,7 @@ void InviteLinks::performEdit(
 			}
 			auto i = _firstSlices.find(peer);
 			if (i != end(_firstSlices)) {
-				const auto j = ranges::find(
-					i->second.links,
-					key.link,
-					&Link::link);
-				if (j != end(i->second.links)) {
-					if (link->revoked && !j->revoked) {
-						i->second.links.erase(j);
-						if (i->second.count > 0) {
-							--i->second.count;
-						}
-					} else {
-						*j = *link;
-					}
-				}
+				ReconcileLinks(i->second, key.link, *link, false);
 			}
 			for (const auto &callback : *callbacks) {
 				callback(*link);
@@ -430,8 +458,8 @@ void InviteLinks::requestMyLinks(not_null<PeerData*> peer) {
 		const auto permanent = (i != end(_firstSlices))
 			? lookupMyPermanent(i->second)
 			: nullptr;
+		OrderFirstPage(slice, permanent != nullptr);
 		if (!permanent) {
-			BringPermanentToFront(slice);
 			const auto j = _firstSlices.emplace_or_assign(
 				peer,
 				std::move(slice)).first;
@@ -439,14 +467,16 @@ void InviteLinks::requestMyLinks(not_null<PeerData*> peer) {
 				editPermanentLink(peer, permanent->link);
 			}
 		} else {
-			RemovePermanent(slice);
 			auto &existing = i->second.links;
 			existing.erase(begin(existing) + 1, end(existing));
 			existing.insert(
 				end(existing),
 				begin(slice.links),
 				end(slice.links));
-			i->second.count = std::max(slice.count, int(existing.size()));
+			i->second.count = tdesktop_invite_links_page_count(
+				slice.count,
+				int(existing.size()),
+				true);
 		}
 		notify(peer);
 	}).fail([=] {
@@ -485,7 +515,10 @@ void InviteLinks::processRequest(
 			_api->chatParticipants().requestCountDelayed(channel);
 		}
 		_api->applyUpdates(result);
-		if (link.isEmpty() && approved) {
+		const auto action = tdesktop_invite_links_join_action(
+			approved,
+			link.isEmpty());
+		if (action == JoinAction::Invalidate) {
 			// We don't know the link that was used for this user.
 			// Prune all the cache.
 			for (auto i = begin(_firstJoined); i != end(_firstJoined);) {
@@ -496,7 +529,7 @@ void InviteLinks::processRequest(
 				}
 			}
 			_firstSlices.remove(peer);
-		} else if (approved) {
+		} else if (action == JoinAction::Prepend) {
 			const auto i = _firstJoined.find({ peer, link });
 			if (i != end(_firstJoined)) {
 				++i->second.count;
@@ -523,11 +556,7 @@ void InviteLinks::applyExternalUpdate(
 		not_null<PeerData*> peer,
 		InviteLink updated) {
 	if (const auto i = _firstSlices.find(peer); i != end(_firstSlices)) {
-		for (auto &link : i->second.links) {
-			if (link.link == updated.link) {
-				link = updated;
-			}
-		}
+		ReconcileLinks(i->second, updated.link, updated, true);
 	}
 	_updates.fire({
 		.peer = peer,
@@ -557,14 +586,16 @@ rpl::producer<JoinedByLinkSlice> InviteLinks::joinedFirstSliceValue(
 		int fullCount) {
 	const auto key = LinkKey{ peer, link };
 	auto current = lookupJoinedFirstSlice(key).value_or(JoinedByLinkSlice());
-	if (current.count == fullCount
-		&& (!fullCount || !current.users.empty())) {
+	const auto keep = tdesktop_invite_links_join_preview(
+		current.count,
+		int(current.users.size()),
+		fullCount);
+	if (keep < 0) {
 		return rpl::single(current);
 	}
 	current.count = fullCount;
-	const auto remove = int(current.users.size()) - current.count;
-	if (remove > 0) {
-		current.users.erase(end(current.users) - remove, end(current.users));
+	if (keep < int(current.users.size())) {
+		current.users.erase(begin(current.users) + keep, end(current.users));
 	}
 	requestJoinedFirstSlice(key);
 	using namespace rpl::mappers;
@@ -639,27 +670,30 @@ void InviteLinks::setMyPermanent(
 		.peer = peer,
 		.admin = peer->session().user(),
 	};
-	if (const auto permanent = lookupMyPermanent(links)) {
-		if (permanent->link == link->link) {
-			if (permanent->usage != link->usage) {
-				permanent->usage = link->usage;
-				_updates.fire(Update{
-					.peer = peer,
-					.admin = peer->session().user(),
-					.was = link->link,
-					.now = *permanent
-				});
-			}
-			return;
-		}
-		updateOldPermanent.was = permanent->link;
-		updateOldPermanent.now = *permanent;
-		updateOldPermanent.now->revoked = true;
-		links.links.erase(begin(links.links));
-		if (links.count > 0) {
-			--links.count;
-		}
+	const auto permanent = lookupMyPermanent(links);
+	const auto plan = tdesktop_invite_links_permanent(
+		PermanentOp::Set,
+		permanent != nullptr,
+		link->permanent,
+		permanent && permanent->link == link->link,
+		permanent && permanent->usage != link->usage,
+		links.count);
+	if (plan.action == PermanentAction::Usage) {
+		permanent->usage = link->usage;
+		_updates.fire(Update{
+			.peer = peer,
+			.admin = peer->session().user(),
+			.was = link->link,
+			.now = *permanent
+		});
+		return;
+	} else if (plan.action == PermanentAction::Ignore) {
+		return;
 	}
+	if (plan.retire) {
+		RetireFirstLink(links, updateOldPermanent);
+	}
+	links.count = plan.count;
 	links.links.insert(begin(links.links), *link);
 
 	editPermanentLink(peer, link->link);
@@ -681,8 +715,14 @@ void InviteLinks::clearMyPermanent(not_null<PeerData*> peer) {
 		return;
 	}
 	auto &links = i->second;
-	const auto permanent = lookupMyPermanent(links);
-	if (!permanent) {
+	const auto plan = tdesktop_invite_links_permanent(
+		PermanentOp::Clear,
+		lookupMyPermanent(links) != nullptr,
+		false,
+		false,
+		false,
+		links.count);
+	if (plan.action == PermanentAction::Ignore) {
 		return;
 	}
 
@@ -690,13 +730,8 @@ void InviteLinks::clearMyPermanent(not_null<PeerData*> peer) {
 		.peer = peer,
 		.admin = peer->session().user()
 	};
-	updateOldPermanent.was = permanent->link;
-	updateOldPermanent.now = *permanent;
-	updateOldPermanent.now->revoked = true;
-	links.links.erase(begin(links.links));
-	if (links.count > 0) {
-		--links.count;
-	}
+	RetireFirstLink(links, updateOldPermanent);
+	links.count = plan.count;
 
 	editPermanentLink(peer, QString());
 	notify(peer);

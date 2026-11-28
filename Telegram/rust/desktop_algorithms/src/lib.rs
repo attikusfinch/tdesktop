@@ -37,6 +37,7 @@ mod inline_bot_layout;
 mod inline_bot_panel;
 mod inline_bot_result;
 mod inline_bot_storage;
+mod invite_links;
 mod iv_article_selection;
 mod iv_article_structure;
 mod iv_article_table_layout;
