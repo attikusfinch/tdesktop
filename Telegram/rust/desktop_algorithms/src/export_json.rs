@@ -1,5 +1,8 @@
 mod buttons;
+mod keyboards;
 mod lists;
+mod poll_todos;
+mod reactions;
 mod tables;
 
 use std::ffi::c_void;

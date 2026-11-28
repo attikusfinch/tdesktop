@@ -12,6 +12,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "export/data/export_data_types.h"
 #include "core/utils.h"
 
+#include <array>
 #include <cmath>
 
 #include <QtCore/QDateTime>
@@ -169,6 +170,47 @@ Data::Utf8String FormatUsername(const Data::Utf8String &username) {
 
 QByteArray FormatFilePath(const Data::File &file) {
 	return file.relativePath.toUtf8();
+}
+
+QByteArray SerializeTodoItems(
+		Context &context,
+		const std::vector<Data::TodoListItem> &items,
+		const Data::TodoList *list = nullptr) {
+	const auto depth = context.nesting.size();
+	if (list) {
+		context.nesting.push_back(Context::kObject);
+	}
+	context.nesting.push_back(Context::kArray);
+	auto storage = std::vector<QByteArray>();
+	auto entries = std::vector<details::JsonTodoItem>();
+	storage.reserve(items.size());
+	entries.reserve(items.size());
+	for (const auto &item : items) {
+		const auto &text = storage.emplace_back(SerializeText(context, item.text));
+		entries.push_back({ BorrowJsonBytes(text), item.id });
+	}
+	context.nesting.pop_back();
+	auto result = QByteArray();
+	if (list) {
+		context.nesting.pop_back();
+		details::desktop_export_json_todo_list(
+			BorrowJsonBytes(SerializeText(context, list->title)),
+			list->othersCanAppend ? 1 : 0,
+			list->othersCanComplete ? 1 : 0,
+			entries.data(),
+			entries.size(),
+			depth,
+			WriteExportJson,
+			&result);
+	} else {
+		details::desktop_export_json_todo_items(
+			entries.data(),
+			entries.size(),
+			depth,
+			WriteExportJson,
+			&result);
+	}
+	return result;
 }
 
 QByteArray SerializeRichBool(bool value) {
@@ -1776,31 +1818,21 @@ QByteArray SerializeMessage(
 	}, [&](const ActionTodoCompletions &data) {
 		pushActor();
 		pushAction("todo_completions");
-		auto completed = QByteArrayList();
-		for (const auto index : data.completed) {
-			completed.push_back(QByteArray::number(index));
-		}
-		auto incompleted = QByteArrayList();
-		for (const auto index : data.incompleted) {
-			incompleted.push_back(QByteArray::number(index));
-		}
-		pushBare("completed", '[' + completed.join(',') + ']');
-		pushBare("incompleted", '[' + incompleted.join(',') + ']');
+		const auto serializeIds = [](const std::vector<int> &ids) {
+			auto result = QByteArray();
+			details::desktop_export_json_todo_completion_ids(
+				ids.data(),
+				ids.size(),
+				WriteExportJson,
+				&result);
+			return result;
+		};
+		pushBare("completed", serializeIds(data.completed));
+		pushBare("incompleted", serializeIds(data.incompleted));
 	}, [&](const ActionTodoAppendTasks &data) {
 		pushActor();
 		pushAction("todo_append_tasks");
-		const auto items = ranges::views::all(
-			data.items
-		) | ranges::views::transform([&](const TodoListItem &item) {
-			context.nesting.push_back(Context::kArray);
-			auto result = SerializeObject(context, {
-				{ "text", SerializeText(context, item.text) },
-				{ "id", NumberToString(item.id) },
-			});
-			context.nesting.pop_back();
-			return result;
-		}) | ranges::to_vector;
-		pushBare("items", SerializeArray(context, items));
+		pushBare("items", SerializeTodoItems(context, data.items));
 	}, [&](const ActionPollAppendAnswer &data) {
 		pushActor();
 		pushAction("poll_append_answer");
@@ -2013,52 +2045,37 @@ QByteArray SerializeMessage(
 		}));
 	}, [&](const Poll &data) {
 		context.nesting.push_back(Context::kObject);
-		const auto answers = ranges::views::all(
-			data.answers
-		) | ranges::views::transform([&](const Poll::Answer &answer) {
-			context.nesting.push_back(Context::kArray);
-			auto result = SerializeObject(context, {
-				{ "text", SerializeText(context, answer.text) },
-				{ "voters", NumberToString(answer.votes) },
-				{ "chosen", answer.my ? "true" : "false" },
+		context.nesting.push_back(Context::kArray);
+		auto storage = std::vector<QByteArray>();
+		auto answers = std::vector<details::JsonPollAnswer>();
+		storage.reserve(data.answers.size());
+		answers.reserve(data.answers.size());
+		for (const auto &answer : data.answers) {
+			const auto &text = storage.emplace_back(
+				SerializeText(context, answer.text));
+			answers.push_back({
+				BorrowJsonBytes(text),
+				answer.votes,
+				std::uint8_t(answer.my),
 			});
-			context.nesting.pop_back();
-			return result;
-		}) | ranges::to_vector;
-		const auto serialized = SerializeArray(context, answers);
+		}
+		context.nesting.pop_back();
 		context.nesting.pop_back();
 
-		pushBare("poll", SerializeObject(context, {
-			{ "question", SerializeText(context, data.question) },
-			{ "closed", data.closed ? "true" : "false" },
-			{ "total_voters", NumberToString(data.totalVotes) },
-			{ "answers", serialized }
-		}));
+		const auto question = SerializeText(context, data.question);
+		auto result = QByteArray();
+		details::desktop_export_json_poll(
+			BorrowJsonBytes(question),
+			data.closed ? 1 : 0,
+			data.totalVotes,
+			answers.data(),
+			answers.size(),
+			context.nesting.size(),
+			WriteExportJson,
+			&result);
+		pushBare("poll", result);
 	}, [&](const TodoList &data) {
-		context.nesting.push_back(Context::kObject);
-		const auto items = ranges::views::all(
-			data.items
-		) | ranges::views::transform([&](const TodoListItem &item) {
-			context.nesting.push_back(Context::kArray);
-			auto result = SerializeObject(context, {
-				{ "text", SerializeText(context, item.text) },
-				{ "id", NumberToString(item.id) },
-			});
-			context.nesting.pop_back();
-			return result;
-		}) | ranges::to_vector;
-		const auto serialized = SerializeArray(context, items);
-		context.nesting.pop_back();
-
-		pushBare("todo_list", SerializeObject(context, {
-			{ "title", SerializeText(context, data.title) },
-			{ "others_can_append", data.othersCanAppend ? "true" : "false" },
-			{
-				"others_can_complete",
-				data.othersCanComplete ? "true" : "false",
-			},
-			{ "answers", serialized }
-		}));
+		pushBare("todo_list", SerializeTodoItems(context, data.items, &data));
 	}, [&](const GiveawayStart &data) {
 		context.nesting.push_back(Context::kArray);
 		const auto channels = ranges::views::all(
@@ -2133,128 +2150,125 @@ QByteArray SerializeMessage(
 	}
 
 	if (!message.inlineButtonRows.empty()) {
-		const auto serializeRow = [&](
-				const std::vector<HistoryMessageMarkupButton> &row) {
-			context.nesting.push_back(Context::kArray);
-			const auto buttons = ranges::views::all(
-				row
-			) | ranges::views::transform([&](
-					const HistoryMessageMarkupButton &entry) {
-				auto pairs = std::vector<std::pair<QByteArray, QByteArray>>();
-				pairs.push_back({
-					"type",
-					SerializeString(
-						HistoryMessageMarkupButton::TypeToString(entry)),
-				});
-				if (!entry.text.isEmpty()) {
-					pairs.push_back({
-						"text",
-						SerializeString(entry.text.toUtf8()),
-					});
-				}
-				if (!entry.data.isEmpty()) {
-					using Type = HistoryMessageMarkupButton::Type;
-					const auto isCallback = (entry.type == Type::Callback)
-						|| (entry.type == Type::CallbackWithPassword);
-					const auto data = isCallback
-						? entry.data.toBase64(QByteArray::Base64UrlEncoding
-							| QByteArray::OmitTrailingEquals)
-						: entry.data;
-					if (isCallback) {
-						pairs.push_back({
-							"dataBase64",
-							SerializeString(data),
-						});
-						pairs.push_back({ "data", SerializeString({}) });
-					} else {
-						pairs.push_back({ "data", SerializeString(data) });
-					}
-				}
-				if (!entry.forwardText.isEmpty()) {
-					pairs.push_back({
-						"forward_text",
-						SerializeString(entry.forwardText.toUtf8()),
-					});
-				}
-				if (entry.buttonId) {
-					pairs.push_back({
-						"button_id",
-						NumberToString(entry.buttonId),
-					});
-				}
-				return SerializeObject(context, pairs);
-			}) | ranges::to_vector;
-			context.nesting.pop_back();
-			return SerializeArray(context, buttons);
+		auto rowSizes = std::vector<std::size_t>();
+		rowSizes.reserve(message.inlineButtonRows.size());
+		auto buttonCount = std::size_t(0);
+		for (const auto &row : message.inlineButtonRows) {
+			rowSizes.push_back(row.size());
+			buttonCount += row.size();
+		}
+		struct ButtonStrings {
+			QByteArray type;
+			QByteArray text;
+			QByteArray data;
+			QByteArray forwardText;
 		};
-		context.nesting.push_back(Context::kArray);
-		const auto rows = ranges::views::all(
-			message.inlineButtonRows
-		) | ranges::views::transform(serializeRow) | ranges::to_vector;
-		context.nesting.pop_back();
-		pushBare("inline_bot_buttons", SerializeArray(context, rows));
+		auto strings = std::vector<ButtonStrings>();
+		auto buttons = std::vector<details::JsonKeyboardButton>();
+		strings.reserve(buttonCount);
+		buttons.reserve(buttonCount);
+		for (const auto &row : message.inlineButtonRows) {
+			for (const auto &entry : row) {
+				using Type = HistoryMessageMarkupButton::Type;
+				const auto isCallback = (entry.type == Type::Callback)
+					|| (entry.type == Type::CallbackWithPassword);
+				const auto &values = strings.emplace_back(
+					ButtonStrings{
+						HistoryMessageMarkupButton::TypeToString(entry),
+						entry.text.toUtf8(),
+						isCallback
+							? entry.data.toBase64(QByteArray::Base64UrlEncoding
+								| QByteArray::OmitTrailingEquals)
+							: entry.data,
+						entry.forwardText.toUtf8(),
+					});
+				buttons.push_back({
+					.type = BorrowJsonBytes(values.type),
+					.text = BorrowJsonBytes(values.text),
+					.data = BorrowJsonBytes(values.data),
+					.forwardText = BorrowJsonBytes(values.forwardText),
+					.buttonId = entry.buttonId,
+					.isCallback = isCallback,
+				});
+			}
+		}
+		auto result = QByteArray();
+		details::desktop_export_json_keyboard_rows(
+			rowSizes.data(),
+			rowSizes.size(),
+			buttons.data(),
+			buttons.size(),
+			context.nesting.size(),
+			WriteExportJson,
+			&result);
+		pushBare("inline_bot_buttons", result);
 	}
 
 	if (!message.reactions.empty()) {
-		const auto serializeReaction = [&](const Reaction &reaction) {
-			context.nesting.push_back(Context::kObject);
-			const auto guard = gsl::finally([&] {
-				context.nesting.pop_back();
-			});
-
-			auto pairs = std::vector<std::pair<QByteArray, QByteArray>>();
-			pairs.push_back({
-				"type",
-				SerializeString(Reaction::TypeToString(reaction)),
-			});
-			pairs.push_back({
-				"count",
-				NumberToString(reaction.count),
-			});
+		auto recentCount = std::size_t(0);
+		for (const auto &reaction : message.reactions) {
+			recentCount += reaction.recent.size();
+		}
+		auto reactionBytes = std::vector<std::array<QByteArray, 2>>();
+		auto recentBytes = std::vector<std::array<QByteArray, 3>>();
+		auto reactions = std::vector<details::JsonReaction>();
+		auto recents = std::vector<details::JsonRecentReaction>();
+		reactionBytes.reserve(message.reactions.size());
+		recentBytes.reserve(recentCount);
+		reactions.reserve(message.reactions.size());
+		recents.reserve(recentCount);
+		for (const auto &reaction : message.reactions) {
+			auto key = details::JsonBytes{};
+			auto value = QByteArray();
 			switch (reaction.type) {
-				case Reaction::Type::Emoji:
-					pairs.push_back({
-						"emoji",
-						SerializeString(reaction.emoji.toUtf8()),
-					});
-					break;
-				case Reaction::Type::CustomEmoji:
-					pairs.push_back({
-						"document_id",
-						SerializeString(reaction.documentId),
-					});
-					break;
+			case Reaction::Type::Emoji:
+				key = { "emoji", sizeof("emoji") - 1 };
+				value = reaction.emoji.toUtf8();
+				break;
+			case Reaction::Type::CustomEmoji:
+				key = { "document_id", sizeof("document_id") - 1 };
+				value = reaction.documentId;
+				break;
+			case Reaction::Type::Empty:
+			case Reaction::Type::Paid:
+				break;
 			}
-
-			if (!reaction.recent.empty()) {
-				context.nesting.push_back(Context::kArray);
-				const auto recents = ranges::views::all(
-					reaction.recent
-				) | ranges::views::transform([&](
-						const Reaction::Recent &recent) {
-					context.nesting.push_back(Context::kArray);
-					const auto guard = gsl::finally([&] {
-						context.nesting.pop_back();
-					});
-					return SerializeObject(context, {
-						{ "from", wrapPeerName(recent.peerId) },
-						{ "from_id", wrapPeerId(recent.peerId) },
-						{ "date", SerializeDate(recent.date) },
-					});
-				}) | ranges::to_vector;
-				pairs.push_back({"recent", SerializeArray(context, recents)});
-				context.nesting.pop_back();
+			reactionBytes.push_back({
+				Reaction::TypeToString(reaction),
+				std::move(value),
+			});
+			const auto &bytes = reactionBytes.back();
+			reactions.push_back({
+				.type = BorrowJsonBytes(bytes[0]),
+				.valueKey = key,
+				.value = BorrowJsonBytes(bytes[1]),
+				.recentCount = reaction.recent.size(),
+				.count = reaction.count,
+			});
+			for (const auto &recent : reaction.recent) {
+				recentBytes.push_back({
+					wrapPeerName(recent.peerId),
+					wrapPeerId(recent.peerId),
+					SerializeDate(recent.date),
+				});
+				const auto &recentValues = recentBytes.back();
+				recents.push_back({
+					BorrowJsonBytes(recentValues[0]),
+					BorrowJsonBytes(recentValues[1]),
+					BorrowJsonBytes(recentValues[2]),
+				});
 			}
-
-			return SerializeObject(context, pairs);
-		};
-
-		context.nesting.push_back(Context::kArray);
-		const auto reactions = ranges::views::all(
-			message.reactions
-		) | ranges::views::transform(serializeReaction) | ranges::to_vector;
-		pushBare("reactions", SerializeArray(context, reactions));
-		context.nesting.pop_back();
+		}
+		auto result = QByteArray();
+		details::desktop_export_json_reactions(
+			reactions.data(),
+			reactions.size(),
+			recents.data(),
+			recents.size(),
+			context.nesting.size() + 1,
+			WriteExportJson,
+			&result);
+		pushBare("reactions", result);
 	}
 
 	return serialized();

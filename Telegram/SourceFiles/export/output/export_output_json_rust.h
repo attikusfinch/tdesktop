@@ -104,6 +104,40 @@ struct JsonTableCell {
 	std::uint8_t verticalAlignment;
 };
 
+struct JsonKeyboardButton {
+	JsonBytes type;
+	JsonBytes text;
+	JsonBytes data;
+	JsonBytes forwardText;
+	std::int64_t buttonId;
+	std::uint8_t isCallback;
+};
+
+struct JsonReaction {
+	JsonBytes type;
+	JsonBytes valueKey;
+	JsonBytes value;
+	std::size_t recentCount;
+	std::uint32_t count;
+};
+
+struct JsonRecentReaction {
+	JsonBytes from;
+	JsonBytes fromId;
+	JsonBytes date;
+};
+
+struct JsonPollAnswer {
+	JsonBytes text;
+	std::int32_t voters;
+	std::uint8_t chosen;
+};
+
+struct JsonTodoItem {
+	JsonBytes text;
+	std::int32_t id;
+};
+
 struct JsonRichNode {
 	JsonBytes text;
 	JsonBytes additional;
@@ -177,6 +211,54 @@ void desktop_export_json_table_rows(
 	const JsonTableCell *cells,
 	std::size_t cellCount,
 	std::size_t depth,
+	JsonWrite write,
+	void *context);
+void desktop_export_json_keyboard_rows(
+	const std::size_t *rowSizes,
+	std::size_t rowCount,
+	const JsonKeyboardButton *buttons,
+	std::size_t buttonCount,
+	std::size_t depth,
+	JsonWrite write,
+	void *context);
+void desktop_export_json_reactions(
+	const JsonReaction *reactions,
+	std::size_t reactionCount,
+	const JsonRecentReaction *recents,
+	std::size_t recentCount,
+	std::size_t depth,
+	JsonWrite write,
+	void *context);
+void desktop_export_json_poll(
+	JsonBytes question,
+	std::uint8_t closed,
+	std::int32_t totalVoters,
+	const JsonPollAnswer *answers,
+	std::size_t count,
+	std::size_t depth,
+	JsonWrite write,
+	void *context);
+
+void desktop_export_json_todo_list(
+	JsonBytes title,
+	std::uint8_t othersCanAppend,
+	std::uint8_t othersCanComplete,
+	const JsonTodoItem *items,
+	std::size_t count,
+	std::size_t depth,
+	JsonWrite write,
+	void *context);
+
+void desktop_export_json_todo_items(
+	const JsonTodoItem *items,
+	std::size_t count,
+	std::size_t depth,
+	JsonWrite write,
+	void *context);
+
+void desktop_export_json_todo_completion_ids(
+	const std::int32_t *ids,
+	std::size_t count,
 	JsonWrite write,
 	void *context);
 void desktop_export_json_item_start(
