@@ -31,6 +31,7 @@ PRIVATE
     export/output/export_output_html_gift_offer.cpp
     export/output/export_output_json.cpp
     export/output/export_output_json.h
+    export/output/export_output_json_rust.h
     export/output/export_output_result.h
     export/output/export_output_stats.cpp
     export/output/export_output_stats.h
@@ -43,6 +44,7 @@ PUBLIC
 
 target_link_libraries(td_export
 PUBLIC
+    tdesktop::desktop_algorithms
     desktop-app::lib_base
     tdesktop::td_scheme
 )

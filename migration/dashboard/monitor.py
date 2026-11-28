@@ -15,7 +15,9 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 BUILD = Path(os.environ.get("TELEGRAM_BUILD_LOG_DIR") or ROOT / ".pilot-win64")
 T3 = Path(os.environ.get("T3CODE_HOME") or (Path.home() / ".t3")) / "userdata"
-THREAD = os.environ.get("T3CODE_THREAD_ID")
+THREADS = tuple(value.strip() for value in (
+    os.environ.get("T3CODE_THREAD_IDS") or os.environ.get("T3CODE_THREAD_ID", "")
+).split(",") if value.strip())
 STEPS = {
     "rust-test": "Тесты Rust",
     "rust-static": "Статическая библиотека",
@@ -27,21 +29,22 @@ STEPS = {
 
 
 def agent_rows():
-    if not THREAD:
-        raise ValueError("Set T3CODE_THREAD_ID to the migration thread.")
-    sql = """
+    if not THREADS:
+        raise ValueError("Set T3CODE_THREAD_IDS to the migration thread IDs.")
+    placeholders = ", ".join("?" for _ in THREADS)
+    sql = f"""
         SELECT t.title, json_extract(t.payload_json, '$.modelSelection.model'),
                n.status, n.started_at, n.completed_at, t.thread_id
           FROM orchestration_v2_projection_nodes AS n
           JOIN orchestration_v2_projection_threads AS t
             ON t.thread_id = 'thread:' || substr(n.node_id, 6)
-         WHERE n.thread_id = ? AND n.kind = 'subagent'
+         WHERE n.thread_id IN ({placeholders}) AND n.kind = 'subagent'
          ORDER BY n.started_at DESC
     """
     uri = (T3 / "statev2.sqlite").as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
         return [dict(zip(("title", "model", "status", "start", "end", "id"), row))
-                for row in db.execute(sql, (THREAD,))]
+                for row in db.execute(sql, THREADS)]
 
 
 def logtext(path, limit=65536):
