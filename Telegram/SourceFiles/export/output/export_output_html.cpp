@@ -3785,6 +3785,17 @@ auto HtmlWriter::Wrap::pushMessage(
 		HtmlRust::tg_export_html_gift_action(input, &result, WriteHtmlBytes);
 		return result;
 	};
+	const auto formatPollAnswerAction = [&](
+			const QByteArray &option,
+			bool added) {
+		auto result = QByteArray();
+		HtmlRust::tg_export_html_poll_answer_action({
+			.from = serviceFrom,
+			.option = option,
+			.added = added,
+		}, &result, WriteHtmlBytes);
+		return result;
+	};
 	const auto serviceText = v::match(message.action.content, [&](
 			const ActionChatCreate &data) {
 		return serviceFrom
@@ -4111,57 +4122,36 @@ auto HtmlWriter::Wrap::pushMessage(
 			+ " Telegram Stars.";
 		return result;
 	}, [&](const ActionTodoCompletions &data) {
-		auto completed = QByteArrayList();
-		for (const auto index : data.completed) {
-			completed.push_back(QByteArray::number(index));
-		}
-		auto incompleted = QByteArrayList();
-		for (const auto index : data.incompleted) {
-			incompleted.push_back(QByteArray::number(index));
-		}
-		const auto list = [](const QByteArrayList &v) {
-			return v.isEmpty()
-				? QByteArray()
-				: (v.size() > 1)
-				? (v.mid(0, v.size() - 1).join(", ") + " and " + v.back())
-				: v.front();
-		};
-		if (completed.isEmpty() && !incompleted.isEmpty()) {
-			return serviceFrom
-				+ " marked "
-				+ list(incompleted)
-				+ " as not done yet in "
-				+ wrapReplyToLink("this todo list") + ".";
-		} else if (!completed.isEmpty() && incompleted.isEmpty()) {
-			return serviceFrom
-				+ " marked "
-				+ list(completed)
-				+ " as done in "
-				+ wrapReplyToLink("this todo list") + ".";
-		}
-		return serviceFrom
-			+ " marked "
-			+ list(completed)
-			+ " as done and "
-			+ list(incompleted)
-			+ " as not done yet in "
-			+ wrapReplyToLink("this todo list") + ".";
+		const auto reply = wrapReplyToLink("this todo list");
+		auto result = QByteArray();
+		HtmlRust::tg_export_html_todo_completions({
+			.from = serviceFrom,
+			.reply = reply,
+			.completed = data.completed.data(),
+			.completedCount = data.completed.size(),
+			.incompleted = data.incompleted.data(),
+			.incompletedCount = data.incompleted.size(),
+		}, &result, WriteHtmlBytes);
+		return result;
 	}, [&](const ActionTodoAppendTasks &data) {
-		auto tasks = QByteArrayList();
+		auto tasks = std::vector<QByteArray>();
+		tasks.reserve(data.items.size());
 		for (const auto &task : data.items) {
-			tasks.push_back("&quot;"
-				+ FormatText(task.text, internalLinksDomain, _base)
-				+ "&quot;");
+			tasks.push_back(FormatText(task.text, internalLinksDomain, _base));
 		}
-		return serviceFrom + " added tasks: " + tasks.join(", ");
+		const auto spans = std::vector<HtmlRust::Bytes>(
+			tasks.begin(), tasks.end());
+		auto result = QByteArray();
+		HtmlRust::tg_export_html_todo_append_tasks({
+			.from = serviceFrom,
+			.tasks = spans.data(),
+			.count = spans.size(),
+		}, &result, WriteHtmlBytes);
+		return result;
 	}, [&](const ActionPollAppendAnswer &data) {
-		return serviceFrom + " added &quot;"
-			+ SerializeString(data.option)
-			+ "&quot; to the poll.";
+		return formatPollAnswerAction(data.option, true);
 	}, [&](const ActionPollDeleteAnswer &data) {
-		return serviceFrom + " removed &quot;"
-			+ SerializeString(data.option)
-			+ "&quot; from the poll.";
+		return formatPollAnswerAction(data.option, false);
 	}, [&](const ActionSuggestedPostApproval &data) {
 		return serviceFrom
 			+ (data.rejected ? " rejected " : " approved ")
