@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/view/reactions/history_view_reactions_selector.h"
 
+#include "history/view/reactions/reaction_selector_bridge.h"
+
 #include "apiwrap.h"
 #include "base/call_delayed.h"
 #include "boxes/premium_preview_box.h"
@@ -50,8 +52,7 @@ constexpr auto kScaleDuration = crl::time(120);
 constexpr auto kFullDuration = kExpandDuration + kScaleDuration;
 constexpr auto kExpandDelay = crl::time(40);
 constexpr auto kAcceptClicksAfter = crl::time(300);
-constexpr auto kDefaultColumns = 8;
-constexpr auto kMinNonTransparentColumns = 7;
+using namespace SelectorBridge;
 
 class StripEmoji final : public Ui::Text::CustomEmoji {
 public:
@@ -298,47 +299,39 @@ int Selector::recentCount() const {
 }
 
 int Selector::countSkipLeft() const {
-	const auto addedToMax = _reactions.customAllowed;
-	const auto max = recentCount() + (addedToMax ? 1 : 0);
-	return std::max(
-		(st::reactStripMinWidth - (max * _size)) / 2,
+	return td_reaction_selector_skip_left(
+		recentCount(),
+		_reactions.customAllowed,
+		_size,
+		st::reactStripMinWidth,
 		st::reactStripSkip);
 }
 
 int Selector::countWidth(int desiredWidth, int maxWidth) {
-	const auto addedToMax = _reactions.customAllowed;
-	const auto max = recentCount() + (addedToMax ? 1 : 0);
-	const auto desiredColumns = std::max(
-		(desiredWidth - 2 * _skipx + _size - 1) / _size,
-		kMinNonTransparentColumns);
-	const auto possibleColumns = std::min(
-		desiredColumns,
-		(maxWidth - 2 * _skipx) / _size);
-	_columns = _strip ? std::min(possibleColumns, max) : kDefaultColumns;
-	_small = (possibleColumns - _columns > 1);
-	_recentRows = (recentCount() + _columns - 1) / _columns;
-	const auto added = (_columns < max || _reactions.customAllowed)
-		? Strip::AddedButton::Expand
-		: Strip::AddedButton::None;
+	const auto layout = td_reaction_selector_width(
+		desiredWidth,
+		maxWidth,
+		_skipx,
+		_size,
+		recentCount(),
+		_reactions.customAllowed,
+		_strip != nullptr);
+	_columns = layout.columns;
+	_small = layout.small;
+	_recentRows = layout.rows;
 	if (_strip) {
 		const auto &real = _reactions.recent;
 		auto list = std::vector<not_null<const Data::Reaction*>>();
 		list.reserve(_columns);
-		if (const auto cut = max - _columns) {
-			const auto from = begin(real);
-			const auto till = end(real) - (cut + (addedToMax ? 0 : 1));
-			for (auto i = from; i != till; ++i) {
-				list.push_back(&*i);
-			}
-		} else {
-			for (const auto &reaction : real) {
-				list.push_back(&reaction);
-			}
+		for (auto i = 0; i != layout.recentInStrip; ++i) {
+			list.push_back(&real[i]);
 		}
-		_strip->applyList(list, added);
+		_strip->applyList(list, layout.expand
+			? Strip::AddedButton::Expand
+			: Strip::AddedButton::None);
 		_strip->clearAppearAnimations(false);
 	}
-	return std::max(2 * _skipx + _columns * _size, desiredWidth);
+	return layout.width;
 }
 
 int Selector::effectPreviewHeight() const {
@@ -411,34 +404,28 @@ void Selector::setOpaqueHeightExpand(int expand, Fn<void(int)> apply) {
 }
 
 int Selector::minimalHeight(int fullWidth) const {
-	auto inner = _recentRows * _size;
-	if (const auto stickers = int(_reactions.stickers.size())) {
-		// See StickersListWidget.
-		const auto listWidth = fullWidth
-			- marginsForShadow().left()
-			- marginsForShadow().right()
-			- _st.margin.left()
-			- _st.margin.right();
-		const auto availableWidth = listWidth
-			- (st::stickerPanPadding - _st.margin.left());
-		const auto min = st::stickerEffectWidthMin;
-		if (const auto columns = availableWidth / min) {
-			const auto rows = (stickers + columns - 1) / columns;
-			const auto singleWidth = availableWidth / columns;
-			const auto singleHeight = singleWidth;
-			const auto stickersHeight = rows * singleHeight;
-			inner += _st.header + stickersHeight;
-		}
-	}
-	if (_listMode == ChatHelpers::EmojiListMode::MessageEffects) {
-		inner += _st.searchMargin.top()
-			+ _st.search.height
-			+ _st.searchMargin.bottom();
-	}
-	return _skipy
-		+ std::min(inner, st::emojiPanMinHeight)
-		+ st::emojiPanRadius
-		+ _st.padding.bottom();
+	const auto margins = marginsForShadow();
+	// See StickersListWidget.
+	const auto availableWidth = fullWidth
+		- margins.left()
+		- margins.right()
+		- _st.margin.right()
+		- st::stickerPanPadding;
+	const auto search = (_listMode == ChatHelpers::EmojiListMode::MessageEffects)
+		? (_st.searchMargin.top() + _st.search.height + _st.searchMargin.bottom())
+		: 0;
+	return td_reaction_selector_minimal_height(
+		_recentRows,
+		_size,
+		int(_reactions.stickers.size()),
+		availableWidth,
+		st::stickerEffectWidthMin,
+		_st.header,
+		search,
+		_skipy,
+		st::emojiPanMinHeight,
+		st::emojiPanRadius,
+		_st.padding.bottom());
 }
 
 void Selector::setSpecialExpandTopSkip(int skip) {
@@ -466,33 +453,37 @@ void Selector::setLowersAfterAppearance(bool low) {
 void Selector::initGeometry(int innerTop) {
 	const auto margins = marginsForShadow();
 	const auto parent = parentWidget()->rect();
-	const auto innerWidth = 2 * _skipx + _columns * _size;
-	const auto innerHeight = st::reactStripHeight;
-	const auto width = _useTransparency
-		? (innerWidth + margins.left() + margins.right())
-		: parent.width();
+	const auto width = td_reaction_selector_initial_width(
+		parent.width(),
+		_skipx,
+		_columns,
+		_size,
+		margins.left() + margins.right(),
+		_useTransparency);
 	const auto forAbout = width - margins.left() - margins.right();
 	const auto categoriesAndAboutTop = _useTransparency
 		? (extendTopForCategoriesAndAbout(forAbout) + _specialExpandTopSkip)
 		: opaqueExtendTopAbout(forAbout);
-	_collapsedTopSkip = _expandDown ? _aboutExtend : categoriesAndAboutTop;
-	_topAddOnExpand = categoriesAndAboutTop - _aboutExtend;
-	const auto height = margins.top()
-		+ _aboutExtend
-		+ innerHeight
-		+ margins.bottom();
-	const auto left = style::RightToLeft() ? 0 : (parent.width() - width);
-	const auto top = innerTop
-		- margins.top()
-		- (_useTransparency ? _collapsedTopSkip : 0);
-	const auto add = _useTransparency
-		? (_st.icons.stripBubble.height() - margins.bottom())
-		: 0;
-	_outer = QRect(0, _collapsedTopSkip - _aboutExtend, width, height);
-	_outerWithBubble = _outer.marginsAdded({ 0, 0, 0, add });
+	const auto geometry = td_reaction_selector_initial_geometry(
+		parent.width(),
+		width,
+		innerTop,
+		st::reactStripHeight,
+		margins.top(),
+		margins.bottom(),
+		_aboutExtend,
+		categoriesAndAboutTop,
+		_st.icons.stripBubble.height(),
+		_useTransparency,
+		_expandDown,
+		style::RightToLeft());
+	_collapsedTopSkip = geometry.collapsedTopSkip;
+	_topAddOnExpand = geometry.topAddOnExpand;
+	_outer = QRect(0, geometry.outerTop, geometry.width, geometry.height);
+	_outerWithBubble = _outer.marginsAdded({ 0, 0, 0, geometry.bubbleBottom });
 	setGeometry(_outerWithBubble.marginsAdded(
-		{ 0, _outer.y(), 0, 0}
-	).translated(left, top));
+		{ 0, _outer.y(), 0, 0 }
+	).translated(geometry.left, geometry.top));
 	if (!_about) {
 		setMask(QRect(QPoint(0, _outer.y()), _outerWithBubble.size()));
 	}
@@ -528,31 +519,33 @@ void Selector::updateShowState(
 		float64 opacity,
 		bool appearing,
 		bool toggling) {
-	if (_useTransparency
-		&& _appearing
-		&& !appearing
-		&& !_paintBuffer.isNull()) {
+	const auto about = td_reaction_selector_about(
+		_useTransparency,
+		_appearing,
+		appearing,
+		!_paintBuffer.isNull(),
+		_about != nullptr);
+	if (about == About::Restore) {
 		paintBackgroundToBuffer();
 		if (_about && _about->isHidden()) {
 			_about->show();
 		}
-	} else if (_useTransparency
-		&& !_appearing
-		&& appearing
-		&& _about) {
+	} else if (about == About::Hide) {
 		_about->hide();
 	}
 	_appearing = appearing;
 	_toggling = toggling;
 	_appearProgress = progress;
 	_appearOpacity = opacity;
-	if (_appearing && isHidden()) {
+	const auto visibility = td_reaction_selector_visibility(
+		_appearing, _toggling, isHidden());
+	if (visibility == Visibility::ShowAndRaise) {
 		show();
 		raise();
-	} else if (_toggling && !isHidden()) {
+	} else if (visibility == Visibility::Hide) {
 		hide();
 	}
-	if (!_appearing && !_low && _lowersAfterAppearance) {
+	if (td_reaction_selector_lower(_appearing, _low, _lowersAfterAppearance)) {
 		_low = true;
 		lower();
 	}
@@ -718,16 +711,16 @@ void Selector::paintExpanding(Painter &p, float64 progress) {
 }
 
 Selector::ExpandingRects Selector::updateExpandingRects(float64 progress) {
-	progress = (progress >= kExpandDuration)
-		? 1.
-		: (progress / kExpandDuration);
+	const auto animation = td_reaction_selector_animation(
+		progress,
+		kExpandDuration,
+		st::reactStripHeight,
+		st::emojiPanRadius,
+		_reactions.customAllowed);
+	progress = animation.progress;
 	constexpr auto kFramesCount = Ui::RoundAreaWithShadow::kFramesCount;
 	const auto frame = int(base::SafeRound(progress * (kFramesCount - 1)));
-	const auto radiusStart = st::reactStripHeight / 2.;
-	const auto radiusEnd = st::emojiPanRadius;
-	const auto radius = _reactions.customAllowed
-		? (radiusStart + progress * (radiusEnd - radiusStart))
-		: radiusStart;
+	const auto radius = animation.radius;
 	const auto margins = marginsForShadow();
 	const auto expanding = anim::easeOutCirc(1., progress);
 	const auto expandUp = anim::interpolate(0, _topAddOnExpand, expanding);
@@ -753,10 +746,8 @@ Selector::ExpandingRects Selector::updateExpandingRects(float64 progress) {
 			0 });
 	_shadowTop = list.y();
 	const auto categories = list.y() - inner.y();
-	_shadowSkip = (_useTransparency && categories < radius)
-		? int(base::SafeRound(
-			radius - sqrt(categories * (2 * radius - categories))))
-		: 0;
+	_shadowSkip = int(base::SafeRound(td_reaction_selector_shadow_skip(
+		_useTransparency, categories, radius)));
 
 	if (!_useTransparency && _opaqueApplyHeightExpand) {
 		Ui::PostponeCall(this, [=] {
@@ -868,15 +859,22 @@ void Selector::paintBubble(QPainter &p, int innerWidth) {
 
 void Selector::paintEvent(QPaintEvent *e) {
 	auto p = Painter(this);
-	if (_strip && _appearing && _useTransparency) {
+	switch (td_reaction_selector_paint(
+			_strip != nullptr, _appearing, _useTransparency, _expanded)) {
+	case Paint::Appearing:
 		paintAppearing(p);
-	} else if (_strip && !_expanded) {
+		break;
+	case Paint::Collapsed:
 		paintCollapsed(p);
-	} else if (const auto progress = _expanding.value(kFullDuration)
-		; progress < kFullDuration) {
-		paintExpanding(p, progress);
-	} else {
-		paintExpanded(p);
+		break;
+	case Paint::Expansion:
+		if (const auto progress = _expanding.value(kFullDuration)
+			; progress < kFullDuration) {
+			paintExpanding(p, progress);
+		} else {
+			paintExpanded(p);
+		}
+		break;
 	}
 }
 
@@ -902,26 +900,25 @@ void Selector::mouseMoveEvent(QMouseEvent *e) {
 }
 
 bool Selector::inVisibleArea(QPoint position) const {
-	return !_strip
-		|| _expandScheduled
-		|| _outerWithBubble.isEmpty()
-		|| _outerWithBubble.contains(position);
+	return td_reaction_selector_visible(
+		_strip != nullptr,
+		_expandScheduled,
+		position.x() - _outerWithBubble.x(),
+		position.y() - _outerWithBubble.y(),
+		_outerWithBubble.width(),
+		_outerWithBubble.height());
 }
 
 int Selector::lookupSelectedIndex(QPoint position) const {
 	const auto p = position - _inner.topLeft() - QPoint(_skipx, _skipy);
-	const auto max = _strip->count();
-	const auto index = p.x() / _size;
-	if (p.x() >= 0 && p.y() >= 0 && p.y() < _inner.height() && index < max) {
-		return index;
-	}
-	return -1;
+	return td_reaction_selector_hit(
+		p.x(), p.y(), _size, _inner.height(), _strip->count());
 }
 
 void Selector::setSelected(int index) {
 	Expects(_strip != nullptr);
 
-	if (index >= 0 && _expandScheduled) {
+	if (!td_reaction_selector_select(index, _expandScheduled)) {
 		return;
 	}
 	_strip->setSelected(index);
@@ -961,21 +958,26 @@ void Selector::mouseReleaseEvent(QMouseEvent *e) {
 		return;
 	} else if (!_strip) {
 		return;
-	} else if (e->button() == Qt::RightButton
-		&& crl::now() < _shownAt + kAcceptClicksAfter) {
-		_pressed = -1;
-		return;
 	}
-	if (_pressed != lookupSelectedIndex(e->pos())) {
+	const auto right = e->button() == Qt::RightButton;
+	const auto earlyRight = right && crl::now() < _shownAt + kAcceptClicksAfter;
 #ifdef Q_OS_UNIX
-		if (!_over || e->button() != Qt::RightButton) {
-			return;
-		}
+	const auto rightOver = _over && right;
 #else
+	constexpr auto rightOver = false;
+#endif
+	const auto release = td_reaction_selector_release(
+		earlyRight,
+		_pressed,
+		earlyRight ? -1 : lookupSelectedIndex(e->pos()),
+		rightOver);
+	if (release == Release::Ignore) {
 		return;
-#endif // !Q_OS_UNIX
 	}
 	_pressed = -1;
+	if (release == Release::Reset) {
+		return;
+	}
 	const auto selected = _strip->selected();
 	if (selected == Strip::AddedButton::Expand) {
 		expand();
@@ -996,13 +998,11 @@ ChosenReaction Selector::lookupChosen(const Data::ReactionId &id) const {
 	if (result.icon.isNull()) {
 		return result;
 	}
-	const auto rect = QRect(_skipx + index * _size, _skipy, _size, _size);
 	const auto imageSize = _strip->computeOverSize();
+	const auto origin = td_reaction_selector_chosen_origin(
+		_inner.x(), _inner.y(), _skipx, _skipy, index, _size, imageSize);
 	result.globalGeometry = mapToGlobal(QRect(
-		_inner.x() + rect.x() + (rect.width() - imageSize) / 2,
-		_inner.y() + rect.y() + (rect.height() - imageSize) / 2,
-		imageSize,
-		imageSize));
+		origin.x, origin.y, imageSize, imageSize));
 	return result;
 }
 
@@ -1040,38 +1040,30 @@ void Selector::expand() {
 	const auto shift = _bubbleUp ? -skipYBubbleUpShift() : 0;
 	const auto parentGrown = parentWidget()->y() - parentTopBefore;
 	const auto additionalTop = _expandDown ? _topAddOnExpand : 0;
-	const auto willBeHeight = std::min(
-		parent.height()
-			- y()
-			+ opaqueAdded
-			+ additionalTop
-			- shift
-			- parentGrown,
-		margins.top() + heightLimit + margins.bottom());
-	const auto additionalBottom = willBeHeight - height();
-	const auto additional = _specialExpandTopSkip + additionalBottom;
-	if (additionalBottom < 0 || additional <= 0) {
+	const auto expansion = td_reaction_selector_expansion(
+		parent.height(),
+		y(),
+		height(),
+		opaqueAdded,
+		additionalTop,
+		shift,
+		parentGrown,
+		margins.top() + heightLimit + margins.bottom(),
+		_specialExpandTopSkip);
+	if (!expansion.allowed) {
 		_expandScheduled = false;
 		return;
-	} else if (additionalBottom > 0 || additionalTop > 0) {
-		setGeometry(
-			x(),
-			y() - additionalTop + shift + parentGrown,
-			width(),
-			height()
-				+ additionalTop
-				+ additionalBottom
-				- shift
-				- parentGrown);
+	} else if (expansion.resize) {
+		setGeometry(x(), expansion.y, width(), expansion.height);
 		raise();
-		if (additionalTop > 0) {
-			_outer.translate(0, additionalTop);
-			_outerWithBubble.translate(0, additionalTop);
-			_inner.translate(0, additionalTop);
+		if (expansion.top > 0) {
+			_outer.translate(0, expansion.top);
+			_outerWithBubble.translate(0, expansion.top);
+			_inner.translate(0, expansion.top);
 			if (_about) {
 				_about->move(
 					_about->x(),
-					_about->y() + additionalTop - shift);
+					_about->y() + expansion.top - shift);
 			}
 		}
 	}
@@ -1327,13 +1319,11 @@ bool AdjustMenuGeometryForSelector(
 	const auto minimalHeight = std::max(
 		margins.top() + selector->minimalHeight(width) + margins.bottom(),
 		selector->effectPreviewHeight());
-	const auto willBeHeightWithoutBottomPadding = fullTop
-		+ height
-		- Ui::BoxShadow::ExtendFor(menu->st().shadow).top();
-	const auto additionalPaddingBottom
-		= (willBeHeightWithoutBottomPadding >= minimalHeight
-			? 0
-			: (minimalHeight - willBeHeightWithoutBottomPadding));
+	const auto additionalPaddingBottom = td_reaction_selector_menu_bottom(
+		fullTop,
+		height,
+		Ui::BoxShadow::ExtendFor(menu->st().shadow).top(),
+		minimalHeight);
 	menu->setAdditionalMenuPadding(QMargins(
 		margins.left() + extend.left(),
 		fullTop,

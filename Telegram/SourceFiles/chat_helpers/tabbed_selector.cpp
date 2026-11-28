@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "chat_helpers/tabbed_selector.h"
+#include "chat_helpers/tabbed_selector_bridge.h"
 
 #include "apiwrap.h"
 #include "boxes/premium_preview_box.h"
@@ -44,6 +45,20 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "styles/style_chat_helpers.h"
 
 namespace ChatHelpers {
+
+using namespace TabbedSelectorBridge;
+
+static_assert(int(SelectorTab::Emoji) == 0);
+static_assert(int(SelectorTab::Stickers) == 1);
+static_assert(int(SelectorTab::Gifs) == 2);
+static_assert(int(SelectorTab::Masks) == 3);
+static_assert(int(TabbedSelectorMode::Full) == 0);
+static_assert(int(TabbedSelectorMode::CustomEmojiAndGifs) == 4);
+static_assert(int(TabbedSelectorMode::StickersOnly) == 5);
+static_assert(int(TabbedSelectorMode::StickersAndGifs) == 6);
+static_assert(int(TabbedSelectorMode::MediaEditor) == 7);
+static_assert(int(TabbedSelectorMode::StoriesEditor) == 8);
+static_assert(int(TabbedSelectorMode::ChatIntro) == 15);
 
 class TabbedSelector::SlideAnimation : public Ui::RoundShadowAnimation {
 public:
@@ -391,47 +406,17 @@ TabbedSelector::TabbedSelector(
 , _bottomShadow(this)
 , _scroll(this, _st.scroll)
 , _tabs([&] {
+	const auto layout = td_tabbed_selector_tabs(_mode);
 	std::vector<Tab> tabs;
-	if (full()) {
-		tabs.reserve(3);
-		tabs.push_back(createTab(SelectorTab::Emoji, 0));
-		tabs.push_back(createTab(SelectorTab::Stickers, 1));
-		tabs.push_back(createTab(SelectorTab::Gifs, 2));
-	} else if (_mode == Mode::StoriesEditor) {
-		tabs.reserve(3);
-		tabs.push_back(createTab(SelectorTab::Stickers, 0));
-		tabs.push_back(createTab(SelectorTab::Emoji, 1));
-		tabs.push_back(createTab(SelectorTab::Gifs, 2));
-	} else if (mediaEditor()) {
-		tabs.reserve(2);
-		tabs.push_back(createTab(SelectorTab::Stickers, 0));
-		tabs.push_back(createTab(SelectorTab::Masks, 1));
-	} else if (_mode == Mode::StickersOnly || _mode == Mode::ChatIntro) {
-		tabs.reserve(1);
-		tabs.push_back(createTab(SelectorTab::Stickers, 0));
-	} else if (_mode == Mode::StickersAndGifs) {
-		tabs.reserve(2);
-		tabs.push_back(createTab(SelectorTab::Stickers, 0));
-		tabs.push_back(createTab(SelectorTab::Gifs, 1));
-	} else if (_mode == Mode::CustomEmojiAndGifs) {
-		tabs.reserve(2);
-		tabs.push_back(createTab(SelectorTab::Emoji, 0));
-		tabs.push_back(createTab(SelectorTab::Gifs, 1));
-	} else {
-		tabs.reserve(1);
-		tabs.push_back(createTab(SelectorTab::Emoji, 0));
+	tabs.reserve(layout.count);
+	for (auto i = 0; i != layout.count; ++i) {
+		tabs.push_back(createTab(layout.tabs[i], i));
 	}
 	return tabs;
 }())
 , _currentTabType(full()
 	? session().settings().selectorTab()
-	: (mediaEditor()
-		|| _mode == Mode::StoriesEditor
-		|| _mode == Mode::StickersOnly
-		|| _mode == Mode::StickersAndGifs
-		|| _mode == Mode::ChatIntro)
-	? SelectorTab::Stickers
-	: SelectorTab::Emoji)
+	: _tabs.front().type())
 , _hasEmojiTab(ranges::contains(_tabs, SelectorTab::Emoji, &Tab::type))
 , _hasStickersTab(ranges::contains(_tabs, SelectorTab::Stickers, &Tab::type))
 , _hasGifsTab(ranges::contains(_tabs, SelectorTab::Gifs, &Tab::type))
@@ -457,10 +442,12 @@ TabbedSelector::TabbedSelector(
 
 		widget->scrollToRequests(
 		) | rpl::on_next([=, tab = &tab](int y) {
-			if (tab == currentTab()) {
-				scrollToY(y);
+			const auto target = td_tabbed_selector_scroll_request(
+				tab->type(), _currentTabType, y);
+			if (target.live) {
+				scrollToY(target.offset);
 			} else {
-				tab->saveScrollTop(y);
+				tab->saveScrollTop(target.offset);
 			}
 		}, widget->lifetime());
 
@@ -593,15 +580,14 @@ void TabbedSelector::reinstallSwipe(not_null<Inner*> widget) {
 		}
 		const auto activeSection = _tabsSlider->activeSection();
 		const auto isToLeft = data.direction == Qt::RightToLeft;
-		if ((isToLeft && activeSection > 0)
-			|| (!isToLeft && activeSection < _tabs.size() - 1)) {
+		const auto target = td_tabbed_selector_swipe(
+			activeSection, int(_tabs.size()), isToLeft);
+		if (target >= 0) {
 			return Ui::Controls::DefaultSwipeBackHandlerFinishData([=] {
 				if (_tabsSlider
 					&& _tabsSlider->activeSection() == activeSection) {
 					_swipeBackData = {};
-					_tabsSlider->setActiveSection(isToLeft
-						? activeSection - 1
-						: activeSection + 1);
+					_tabsSlider->setActiveSection(target);
 				}
 			});
 		}
@@ -835,9 +821,8 @@ void TabbedSelector::updateTabsSliderGeometry() {
 	if (!_tabsSlider) {
 		return;
 	}
-	const auto w = (mediaEditor() && hasMasksTab() && masks()->mySetsEmpty())
-		? width() / 2
-		: width();
+	const auto w = td_tabbed_selector_slider_width(
+		width(), mediaEditor() && hasMasksTab() && masks()->mySetsEmpty());
 	_tabsSlider->resizeToWidth(w);
 	_tabsSlider->moveToLeft(0, 0);
 }
@@ -862,24 +847,27 @@ void TabbedSelector::contextMenuEvent(QContextMenuEvent *e) {
 }
 
 void TabbedSelector::updateScrollGeometry(QSize oldSize) {
-	auto scrollWidth = width() - st::emojiPanRadius;
-	auto scrollHeight = height() - scrollTop() - scrollBottom();
-	auto inner = currentTab()->widget();
-	auto innerWidth = scrollWidth - _st.scroll.width;
+	const auto offsets = panelOffsets();
+	const auto metrics = td_tabbed_selector_scroll_geometry(
+		width(), height(), oldSize.height(), st::emojiPanRadius,
+		_st.scroll.width, offsets.scrollTop, offsets.scrollBottom);
+	const auto inner = currentTab()->widget();
 	auto setScrollGeometry = [&] {
+		// Resample the top after any synchronous inner resize.
 		_scroll->setGeometryToLeft(
 			st::emojiPanRadius,
 			scrollTop(),
-			scrollWidth,
-			scrollHeight);
+			metrics.width,
+			metrics.height);
 	};
 	auto setInnerGeometry = [&] {
 		auto scrollTop = _scroll->scrollTop();
-		auto scrollBottom = scrollTop + scrollHeight;
-		inner->setMinimalHeight(innerWidth, scrollHeight);
+		auto scrollBottom = td_tabbed_selector_visible_bottom(
+			scrollTop, metrics.height);
+		inner->setMinimalHeight(metrics.innerWidth, metrics.height);
 		inner->setVisibleTopBottom(scrollTop, scrollBottom);
 	};
-	if (oldSize.height() > height()) {
+	if (metrics.scrollFirst) {
 		setScrollGeometry();
 		setInnerGeometry();
 	} else {
@@ -888,17 +876,14 @@ void TabbedSelector::updateScrollGeometry(QSize oldSize) {
 	}
 	_bottomShadow->setGeometry(
 		0,
-		_scroll->y() + (_dropDown ? 0 : (_scroll->height() - st::lineWidth)),
+		td_tabbed_selector_shadow_top(
+			_scroll->y(), _scroll->height(), st::lineWidth, _dropDown),
 		width(),
 		st::lineWidth);
 }
 
 void TabbedSelector::updateFooterGeometry() {
-	_footerTop = _dropDown
-		? tabsSliderHeight()
-		: _noFooter
-		? (height() - _roundRadius)
-		: (height() - _st.footer);
+	_footerTop = panelOffsets().footerTop;
 	for (auto &tab : _tabs) {
 		if (tab.hasFooter()) {
 			tab.footer()->resizeToWidth(width());
@@ -1006,8 +991,9 @@ void TabbedSelector::paintContent(QPainter &p) {
 		p.fillRect(0, _footerTop, width(), _st.footer, footerBg);
 	}
 
-	auto sidesTop = marginTop();
-	auto sidesHeight = height() - sidesTop - marginBottom();
+	const auto offsets = panelOffsets();
+	auto sidesTop = offsets.marginTop;
+	auto sidesHeight = height() - sidesTop - offsets.marginBottom;
 	if (_restrictedLabel) {
 		p.fillRect(0, sidesTop, width(), sidesHeight, st::emojiPanBg);
 	} else {
@@ -1028,28 +1014,26 @@ int TabbedSelector::tabsSliderHeight() const {
 	return _tabsSlider ? (_tabsSlider->height() - st::lineWidth) : 0;
 }
 
+PanelOffsets TabbedSelector::panelOffsets() const {
+	return td_tabbed_selector_offsets(
+		height(), tabsSliderHeight(), _roundRadius, _st.footer,
+		bool(_tabsSlider), tabbed(), _dropDown, _noFooter);
+}
+
 int TabbedSelector::marginTop() const {
-	return (_dropDown && !_noFooter)
-		? (tabsSliderHeight() + _st.footer)
-		: _tabsSlider
-		? tabsSliderHeight()
-		: _roundRadius;
+	return panelOffsets().marginTop;
 }
 
 int TabbedSelector::scrollTop() const {
-	return tabbed()
-		? marginTop()
-		: (_dropDown && !_noFooter)
-		? _st.footer
-		: 0;
+	return panelOffsets().scrollTop;
 }
 
 int TabbedSelector::marginBottom() const {
-	return (_dropDown || _noFooter) ? _roundRadius : _st.footer;
+	return panelOffsets().marginBottom;
 }
 
 int TabbedSelector::scrollBottom() const {
-	return (_dropDown || _noFooter) ? 0 : marginBottom();
+	return panelOffsets().scrollBottom;
 }
 
 void TabbedSelector::refreshStickers() {
@@ -1312,7 +1296,8 @@ void TabbedSelector::hideForSliding() {
 
 void TabbedSelector::handleScroll() {
 	auto scrollTop = _scroll->scrollTop();
-	auto scrollBottom = scrollTop + _scroll->height();
+	auto scrollBottom = td_tabbed_selector_visible_bottom(
+		scrollTop, _scroll->height());
 	currentTab()->widget()->setVisibleTopBottom(scrollTop, scrollBottom);
 }
 
@@ -1353,9 +1338,8 @@ void TabbedSelector::fillTabsSliderSections() {
 	const auto sections = ranges::views::all(
 		_tabs
 	) | ranges::views::filter([&](const Tab &tab) {
-		return (tab.type() == SelectorTab::Masks)
-			? !masks()->mySetsEmpty()
-			: true;
+		return td_tabbed_selector_section_visible(
+			tab.type(), tab.type() == SelectorTab::Masks && masks()->mySetsEmpty());
 	}) | ranges::views::transform([&](const Tab &tab) {
 		return [&] {
 			switch (tab.type()) {
@@ -1384,12 +1368,14 @@ void TabbedSelector::switchTab() {
 	const auto tab = _tabsSlider->activeSection();
 	Assert(tab >= 0 && tab < _tabs.size());
 	const auto newTabType = typeByIndex(tab);
-	if (_currentTabType == newTabType) {
-		_scroll->scrollToY(0);
+	const auto transition = td_tabbed_selector_transition(
+		_currentTabType, newTabType, hasSectionIcons(), _dropDown);
+	if (!transition.changeTab) {
+		_scroll->scrollToY(transition.resetOffset);
 		return;
 	}
 
-	const auto wasSectionIcons = hasSectionIcons() && !_dropDown;
+	const auto wasSectionIcons = transition.sectionIcons;
 	const auto wasIndex = indexByType(_currentTabType);
 	currentTab()->saveScrollTop();
 
@@ -1415,19 +1401,17 @@ void TabbedSelector::switchTab() {
 
 	auto nowCache = grabForAnimation();
 
-	auto direction = (wasIndex > indexByType(_currentTabType))
+	const auto slide = td_tabbed_selector_slide(
+		wasIndex, indexByType(_currentTabType), _dropDown, _footerTop,
+		_scroll->y(), width(), height(), style::DevicePixelRatio());
+	const auto direction = slide.leftToRight
 		? SlideAnimation::Direction::LeftToRight
 		: SlideAnimation::Direction::RightToLeft;
-	if (direction == SlideAnimation::Direction::LeftToRight) {
+	if (slide.leftToRight) {
 		std::swap(wasCache, nowCache);
 	}
 	_slideAnimation = std::make_unique<SlideAnimation>();
-	const auto slidingTop = _dropDown ? _footerTop : _scroll->y();
-	const auto slidingRect = QRect(
-		0,
-		slidingTop * style::DevicePixelRatio(),
-		width() * style::DevicePixelRatio(),
-		(height() - slidingTop) * style::DevicePixelRatio());
+	const auto slidingRect = QRect(0, slide.top, slide.width, slide.height);
 	_slideAnimation->setFinalImages(
 		direction,
 		std::move(wasCache),

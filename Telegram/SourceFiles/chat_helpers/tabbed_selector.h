@@ -54,6 +54,10 @@ class StickersListWidget;
 class GifsListWidget;
 enum class PauseReason;
 
+namespace TabbedSelectorBridge {
+struct PanelOffsets;
+} // namespace TabbedSelectorBridge
+
 enum class SelectorTab {
 	Emoji,
 	Stickers,
@@ -301,6 +305,7 @@ private:
 	void fillTabsSliderSections();
 	void updateTabsSliderGeometry();
 	[[nodiscard]] int tabsSliderHeight() const;
+	[[nodiscard]] TabbedSelectorBridge::PanelOffsets panelOffsets() const;
 	void switchTab();
 
 	not_null<Tab*> getTab(int index);
