@@ -1,5 +1,6 @@
 pub use iv_table_grid;
 
+mod album_layout;
 mod dialogs_main;
 mod dialogs_pinned;
 mod iv_lists;

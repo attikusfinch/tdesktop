@@ -38,6 +38,8 @@ include(cmake/lib_fido2.cmake)
 include(cmake/lib_zxcvbn.cmake)
 include(cmake/lib_widget_renderer.cmake)
 include(cmake/lib_widget_sandbox.cmake)
+include(cmake/lib_iv_table_grid.cmake)
+add_library(tdesktop::desktop_algorithms ALIAS iv_table_grid_rust)
 include(cmake/td_export.cmake)
 include(cmake/td_gram.cmake)
 include(cmake/td_iv.cmake)
@@ -93,6 +95,7 @@ PRIVATE
     tdesktop::td_export
     tdesktop::td_gram
     tdesktop::td_iv
+    tdesktop::desktop_algorithms
     tdesktop::td_lang
     tdesktop::td_mtproto
     tdesktop::td_scheme
