@@ -134,6 +134,7 @@ mod sticker_set_box;
 mod stickers_box;
 mod stickers_list_footer;
 mod storage_document_codec;
+mod storage_media_prepare;
 mod storage_peer_codec;
 mod storage_user_photos;
 mod stories;
