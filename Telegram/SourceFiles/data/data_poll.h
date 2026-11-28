@@ -143,10 +143,6 @@ struct PollData {
 	static constexpr auto kMaxOptions = 32;
 
 private:
-	bool applyResultToAnswers(
-		const MTPPollAnswerVoters &result,
-		bool isMinResults);
-
 	const not_null<Data::Session*> _owner;
 	Flags _flags = Flags();
 	VoteRestriction _voteRestriction = VoteRestriction::None;
