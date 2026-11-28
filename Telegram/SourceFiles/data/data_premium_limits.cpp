@@ -7,248 +7,250 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "data/data_premium_limits.h"
 
+#include "data/data_premium_limits_rust.h"
+
 #include "main/main_app_config.h"
 #include "main/main_session.h"
 
 namespace Data {
+
+namespace {
+
+int ReadLimit(
+		not_null<Main::Session*> session,
+		PremiumLimitsRust::Method method) {
+	using namespace PremiumLimitsRust;
+	const auto id = static_cast<std::uint32_t>(method);
+	auto result = Plan{};
+	if (tg_premium_limit_plan(id, 0, &result) != 0) {
+		Unexpected("Premium or level limit method.");
+	}
+
+	auto observations = std::uint8_t(0);
+	if (result.decision == NeedPremium) {
+		observations = HavePremium | (session->premium() ? IsPremium : 0);
+	} else if (result.decision == NeedTestMode) {
+		observations = HaveTestMode
+			| (session->isTestMode() ? IsTestMode : 0);
+	}
+	if (observations && tg_premium_limit_plan(id, observations, &result) != 0) {
+		Unexpected("Premium or level limit observation.");
+	}
+	if (result.decision != Lookup) {
+		Unexpected("Premium or level limit decision.");
+	}
+	return session->appConfig().get<int>(
+		QString::fromLatin1(result.key),
+		result.fallback);
+}
+
+} // namespace
 
 PremiumLimits::PremiumLimits(not_null<Main::Session*> session)
 : _session(session) {
 }
 
 int PremiumLimits::channelsDefault() const {
-	return appConfigLimit("channels_limit_default", 500);
+	return ReadLimit(_session, PremiumLimitsRust::Method::channelsDefault);
 }
 int PremiumLimits::channelsPremium() const {
-	return appConfigLimit("channels_limit_premium", 1000);
+	return ReadLimit(_session, PremiumLimitsRust::Method::channelsPremium);
 }
 
 int PremiumLimits::similarChannelsDefault() const {
-	return appConfigLimit("recommended_channels_limit_default", 10);
+	return ReadLimit(_session, PremiumLimitsRust::Method::similarChannelsDefault);
 }
 int PremiumLimits::similarChannelsPremium() const {
-	return appConfigLimit("recommended_channels_limit_premium", 100);
+	return ReadLimit(_session, PremiumLimitsRust::Method::similarChannelsPremium);
 }
 
 int PremiumLimits::gifsDefault() const {
-	return appConfigLimit("saved_gifs_limit_default", 200);
+	return ReadLimit(_session, PremiumLimitsRust::Method::gifsDefault);
 }
 int PremiumLimits::gifsPremium() const {
-	return appConfigLimit("saved_gifs_limit_premium", 400);
+	return ReadLimit(_session, PremiumLimitsRust::Method::gifsPremium);
 }
 int PremiumLimits::gifsCurrent() const {
-	return isPremium()
-		? gifsPremium()
-		: gifsDefault();
+	return ReadLimit(_session, PremiumLimitsRust::Method::gifsCurrent);
 }
 
 int PremiumLimits::stickersFavedDefault() const {
-	return appConfigLimit("stickers_faved_limit_default", 5);
+	return ReadLimit(_session, PremiumLimitsRust::Method::stickersFavedDefault);
 }
 int PremiumLimits::stickersFavedPremium() const {
-	return appConfigLimit("stickers_faved_limit_premium", 10);
+	return ReadLimit(_session, PremiumLimitsRust::Method::stickersFavedPremium);
 }
 int PremiumLimits::stickersFavedCurrent() const {
-	return isPremium()
-		? stickersFavedPremium()
-		: stickersFavedDefault();
+	return ReadLimit(_session, PremiumLimitsRust::Method::stickersFavedCurrent);
 }
 
 int PremiumLimits::dialogFiltersDefault() const {
-	return appConfigLimit("dialog_filters_limit_default", 10);
+	return ReadLimit(_session, PremiumLimitsRust::Method::dialogFiltersDefault);
 }
 int PremiumLimits::dialogFiltersPremium() const {
-	return appConfigLimit("dialog_filters_limit_premium", 30);
+	return ReadLimit(_session, PremiumLimitsRust::Method::dialogFiltersPremium);
 }
 int PremiumLimits::dialogFiltersCurrent() const {
-	return isPremium()
-		? dialogFiltersPremium()
-		: dialogFiltersDefault();
+	return ReadLimit(_session, PremiumLimitsRust::Method::dialogFiltersCurrent);
 }
 
 int PremiumLimits::dialogShareableFiltersDefault() const {
-	return appConfigLimit("chatlists_joined_limit_default", 2);
+	return ReadLimit(_session, PremiumLimitsRust::Method::dialogShareableFiltersDefault);
 }
 int PremiumLimits::dialogShareableFiltersPremium() const {
-	return appConfigLimit("chatlists_joined_limit_premium", 20);
+	return ReadLimit(_session, PremiumLimitsRust::Method::dialogShareableFiltersPremium);
 }
 
 int PremiumLimits::dialogFiltersChatsDefault() const {
-	return appConfigLimit("dialog_filters_chats_limit_default", 100);
+	return ReadLimit(_session, PremiumLimitsRust::Method::dialogFiltersChatsDefault);
 }
 int PremiumLimits::dialogFiltersChatsPremium() const {
-	return appConfigLimit("dialog_filters_chats_limit_premium", 200);
+	return ReadLimit(_session, PremiumLimitsRust::Method::dialogFiltersChatsPremium);
 }
 int PremiumLimits::dialogFiltersChatsCurrent() const {
-	return isPremium()
-		? dialogFiltersChatsPremium()
-		: dialogFiltersChatsDefault();
+	return ReadLimit(_session, PremiumLimitsRust::Method::dialogFiltersChatsCurrent);
 }
 
 int PremiumLimits::dialogFiltersLinksDefault() const {
-	return appConfigLimit("chatlist_invites_limit_default", 3);
+	return ReadLimit(_session, PremiumLimitsRust::Method::dialogFiltersLinksDefault);
 }
 int PremiumLimits::dialogFiltersLinksPremium() const {
-	return appConfigLimit("chatlist_invites_limit_premium", 20);
+	return ReadLimit(_session, PremiumLimitsRust::Method::dialogFiltersLinksPremium);
 }
 
 int PremiumLimits::dialogsPinnedDefault() const {
-	return appConfigLimit("dialogs_pinned_limit_default", 5);
+	return ReadLimit(_session, PremiumLimitsRust::Method::dialogsPinnedDefault);
 }
 int PremiumLimits::dialogsPinnedPremium() const {
-	return appConfigLimit("dialogs_pinned_limit_premium", 10);
+	return ReadLimit(_session, PremiumLimitsRust::Method::dialogsPinnedPremium);
 }
 int PremiumLimits::dialogsPinnedCurrent() const {
-	return isPremium()
-		? dialogsPinnedPremium()
-		: dialogsPinnedDefault();
+	return ReadLimit(_session, PremiumLimitsRust::Method::dialogsPinnedCurrent);
 }
 
 int PremiumLimits::dialogsFolderPinnedDefault() const {
-	return appConfigLimit("dialogs_folder_pinned_limit_default", 100);
+	return ReadLimit(_session, PremiumLimitsRust::Method::dialogsFolderPinnedDefault);
 }
 int PremiumLimits::dialogsFolderPinnedPremium() const {
-	return appConfigLimit("dialogs_folder_pinned_limit_premium", 200);
+	return ReadLimit(_session, PremiumLimitsRust::Method::dialogsFolderPinnedPremium);
 }
 int PremiumLimits::dialogsFolderPinnedCurrent() const {
-	return isPremium()
-		? dialogsFolderPinnedPremium()
-		: dialogsFolderPinnedDefault();
+	return ReadLimit(_session, PremiumLimitsRust::Method::dialogsFolderPinnedCurrent);
 }
 
 int PremiumLimits::topicsPinnedCurrent() const {
-	return appConfigLimit("topics_pinned_limit", 5);
+	return ReadLimit(_session, PremiumLimitsRust::Method::topicsPinnedCurrent);
 }
 
 int PremiumLimits::savedSublistsPinnedDefault() const {
-	return appConfigLimit("saved_dialogs_pinned_limit_default", 5);
+	return ReadLimit(_session, PremiumLimitsRust::Method::savedSublistsPinnedDefault);
 }
 int PremiumLimits::savedSublistsPinnedPremium() const {
-	return appConfigLimit("saved_dialogs_pinned_limit_premium", 100);
+	return ReadLimit(_session, PremiumLimitsRust::Method::savedSublistsPinnedPremium);
 }
 int PremiumLimits::savedSublistsPinnedCurrent() const {
-	return isPremium()
-		? savedSublistsPinnedPremium()
-		: savedSublistsPinnedDefault();
+	return ReadLimit(_session, PremiumLimitsRust::Method::savedSublistsPinnedCurrent);
 }
 
 int PremiumLimits::channelsPublicDefault() const {
-	return appConfigLimit("channels_public_limit_default", 10);
+	return ReadLimit(_session, PremiumLimitsRust::Method::channelsPublicDefault);
 }
 int PremiumLimits::channelsPublicPremium() const {
-	return appConfigLimit("channels_public_limit_premium", 20);
+	return ReadLimit(_session, PremiumLimitsRust::Method::channelsPublicPremium);
 }
 
 int PremiumLimits::captionLengthDefault() const {
-	return appConfigLimit("caption_length_limit_default", 1024);
+	return ReadLimit(_session, PremiumLimitsRust::Method::captionLengthDefault);
 }
 int PremiumLimits::captionLengthPremium() const {
-	return appConfigLimit("caption_length_limit_premium", 2048);
+	return ReadLimit(_session, PremiumLimitsRust::Method::captionLengthPremium);
 }
 int PremiumLimits::captionLengthCurrent() const {
-	return isPremium()
-		? captionLengthPremium()
-		: captionLengthDefault();
+	return ReadLimit(_session, PremiumLimitsRust::Method::captionLengthCurrent);
 }
 
 int PremiumLimits::messageLengthDefault() const {
-	return appConfigLimit("message_length_limit_default", 4096);
+	return ReadLimit(_session, PremiumLimitsRust::Method::messageLengthDefault);
 }
 
 int PremiumLimits::messageLengthPremium() const {
-	return appConfigLimit("message_length_limit_premium", 8192);
+	return ReadLimit(_session, PremiumLimitsRust::Method::messageLengthPremium);
 }
 
 int PremiumLimits::messageLengthCurrent() const {
-	return isPremium()
-		? messageLengthPremium()
-		: messageLengthDefault();
+	return ReadLimit(_session, PremiumLimitsRust::Method::messageLengthCurrent);
 }
 
 int PremiumLimits::uploadMaxDefault() const {
-	return appConfigLimit("upload_max_fileparts_default", 4000);
+	return ReadLimit(_session, PremiumLimitsRust::Method::uploadMaxDefault);
 }
 int PremiumLimits::uploadMaxPremium() const {
-	return appConfigLimit("upload_max_fileparts_premium", 8000);
+	return ReadLimit(_session, PremiumLimitsRust::Method::uploadMaxPremium);
 }
 
 int PremiumLimits::aboutLengthDefault() const {
-	return appConfigLimit("about_length_limit_default", 70);
+	return ReadLimit(_session, PremiumLimitsRust::Method::aboutLengthDefault);
 }
 int PremiumLimits::aboutLengthPremium() const {
-	return appConfigLimit("about_length_limit_premium", 140);
+	return ReadLimit(_session, PremiumLimitsRust::Method::aboutLengthPremium);
 }
 
 int PremiumLimits::contactNoteLengthCurrent() const {
-	return appConfigLimit("contact_note_length_limit", 128);
+	return ReadLimit(_session, PremiumLimitsRust::Method::contactNoteLengthCurrent);
 }
 
 int PremiumLimits::maxBoostLevel() const {
-	return appConfigLimit(
-		u"boosts_channel_level_max"_q,
-		_session->isTestMode() ? 9 : 99);
+	return ReadLimit(_session, PremiumLimitsRust::Method::maxBoostLevel);
 }
 
 int PremiumLimits::botsCreateDefault() const {
-	return appConfigLimit("bots_create_limit_default", 20);
+	return ReadLimit(_session, PremiumLimitsRust::Method::botsCreateDefault);
 }
 int PremiumLimits::botsCreatePremium() const {
-	return appConfigLimit("bots_create_limit_premium", 40);
+	return ReadLimit(_session, PremiumLimitsRust::Method::botsCreatePremium);
 }
 
 int PremiumLimits::aiComposeSavedTonesDefault() const {
-	return appConfigLimit("aicompose_tone_saved_limit_default", 5);
+	return ReadLimit(_session, PremiumLimitsRust::Method::aiComposeSavedTonesDefault);
 }
 int PremiumLimits::aiComposeSavedTonesPremium() const {
-	return appConfigLimit("aicompose_tone_saved_limit_premium", 20);
+	return ReadLimit(_session, PremiumLimitsRust::Method::aiComposeSavedTonesPremium);
 }
 
 int PremiumLimits::storyCaptionLengthDefault() const {
-	return appConfigLimit("story_caption_length_limit_default", 200);
+	return ReadLimit(_session, PremiumLimitsRust::Method::storyCaptionLengthDefault);
 }
 
 int PremiumLimits::storyCaptionLengthPremium() const {
-	return appConfigLimit("story_caption_length_limit_premium", 2048);
+	return ReadLimit(_session, PremiumLimitsRust::Method::storyCaptionLengthPremium);
 }
 
 int PremiumLimits::storyCaptionLengthCurrent() const {
-	return isPremium()
-		? storyCaptionLengthPremium()
-		: storyCaptionLengthDefault();
+	return ReadLimit(_session, PremiumLimitsRust::Method::storyCaptionLengthCurrent);
 }
 
 int PremiumLimits::storiesExpiringDefault() const {
-	return appConfigLimit("story_expiring_limit_default", 50);
+	return ReadLimit(_session, PremiumLimitsRust::Method::storiesExpiringDefault);
 }
 
 int PremiumLimits::storiesExpiringPremium() const {
-	return appConfigLimit("story_expiring_limit_premium", 100);
+	return ReadLimit(_session, PremiumLimitsRust::Method::storiesExpiringPremium);
 }
 
 int PremiumLimits::storiesSentWeeklyDefault() const {
-	return appConfigLimit("stories_sent_weekly_limit_default", 7);
+	return ReadLimit(_session, PremiumLimitsRust::Method::storiesSentWeeklyDefault);
 }
 
 int PremiumLimits::storiesSentWeeklyPremium() const {
-	return appConfigLimit("stories_sent_weekly_limit_premium", 70);
+	return ReadLimit(_session, PremiumLimitsRust::Method::storiesSentWeeklyPremium);
 }
 
 int PremiumLimits::storiesSentMonthlyDefault() const {
-	return appConfigLimit("stories_sent_monthly_limit_default", 30);
+	return ReadLimit(_session, PremiumLimitsRust::Method::storiesSentMonthlyDefault);
 }
 
 int PremiumLimits::storiesSentMonthlyPremium() const {
-	return appConfigLimit("stories_sent_monthly_limit_premium", 300);
-}
-
-int PremiumLimits::appConfigLimit(
-		const QString &key,
-		int fallback) const {
-	return _session->appConfig().get<int>(key, fallback);
-}
-
-bool PremiumLimits::isPremium() const {
-	return _session->premium();
+	return ReadLimit(_session, PremiumLimitsRust::Method::storiesSentMonthlyPremium);
 }
 
 LevelLimits::LevelLimits(not_null<Main::Session*> session)
@@ -256,81 +258,55 @@ LevelLimits::LevelLimits(not_null<Main::Session*> session)
 }
 
 int LevelLimits::channelBgIconLevelMin() const {
-	return _session->appConfig().get<int>(
-		u"channel_bg_icon_level_min"_q,
-		4);
+	return ReadLimit(_session, PremiumLimitsRust::Method::channelBgIconLevelMin);
 }
 
 int LevelLimits::channelProfileBgIconLevelMin() const {
-	return _session->appConfig().get<int>(
-		u"channel_profile_bg_icon_level_min"_q,
-		7);
+	return ReadLimit(_session, PremiumLimitsRust::Method::channelProfileBgIconLevelMin);
 }
 
 int LevelLimits::channelEmojiStatusLevelMin() const {
-	return _session->appConfig().get<int>(
-		u"channel_emoji_status_level_min"_q,
-		8);
+	return ReadLimit(_session, PremiumLimitsRust::Method::channelEmojiStatusLevelMin);
 }
 
 int LevelLimits::channelWallpaperLevelMin() const {
-	return _session->appConfig().get<int>(
-		u"channel_wallpaper_level_min"_q,
-		9);
+	return ReadLimit(_session, PremiumLimitsRust::Method::channelWallpaperLevelMin);
 }
 
 int LevelLimits::channelCustomWallpaperLevelMin() const {
-	return _session->appConfig().get<int>(
-		u"channel_custom_wallpaper_level_min"_q,
-		10);
+	return ReadLimit(_session, PremiumLimitsRust::Method::channelCustomWallpaperLevelMin);
 }
 
 int LevelLimits::channelRestrictSponsoredLevelMin() const {
-	return _session->appConfig().get<int>(
-		u"channel_restrict_sponsored_level_min"_q,
-		20);
+	return ReadLimit(_session, PremiumLimitsRust::Method::channelRestrictSponsoredLevelMin);
 }
 
 int LevelLimits::channelAutoTranslateLevelMin() const {
-	return _session->appConfig().get<int>(
-		u"channel_autotranslation_level_min"_q,
-		3);
+	return ReadLimit(_session, PremiumLimitsRust::Method::channelAutoTranslateLevelMin);
 }
 
 int LevelLimits::groupTranscribeLevelMin() const {
-	return _session->appConfig().get<int>(
-		u"group_transcribe_level_min"_q,
-		6);
+	return ReadLimit(_session, PremiumLimitsRust::Method::groupTranscribeLevelMin);
 }
 
 int LevelLimits::groupEmojiStickersLevelMin() const {
-	return _session->appConfig().get<int>(
-		u"group_emoji_stickers_level_min"_q,
-		4);
+	return ReadLimit(_session, PremiumLimitsRust::Method::groupEmojiStickersLevelMin);
 }
 
 int LevelLimits::groupProfileBgIconLevelMin() const {
-	return _session->appConfig().get<int>(
-		u"group_profile_bg_icon_level_min"_q,
-		5);
+	return ReadLimit(_session, PremiumLimitsRust::Method::groupProfileBgIconLevelMin);
 }
 
 int LevelLimits::groupEmojiStatusLevelMin() const {
-	return _session->appConfig().get<int>(
-		u"group_emoji_status_level_min"_q,
-		8);
+	return ReadLimit(_session, PremiumLimitsRust::Method::groupEmojiStatusLevelMin);
 }
 
 int LevelLimits::groupWallpaperLevelMin() const {
-	return _session->appConfig().get<int>(
-		u"group_wallpaper_level_min"_q,
-		9);
+	return ReadLimit(_session, PremiumLimitsRust::Method::groupWallpaperLevelMin);
 }
 
 int LevelLimits::groupCustomWallpaperLevelMin() const {
-	return _session->appConfig().get<int>(
-		u"group_custom_wallpaper_level_min"_q,
-		10);
+	return ReadLimit(_session, PremiumLimitsRust::Method::groupCustomWallpaperLevelMin);
 }
 
 } // namespace Data

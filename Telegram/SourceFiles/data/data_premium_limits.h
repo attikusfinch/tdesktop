@@ -99,11 +99,6 @@ public:
 	[[nodiscard]] int storiesSentMonthlyPremium() const;
 
 private:
-	[[nodiscard]] int appConfigLimit(
-		const QString &key,
-		int fallback) const;
-	[[nodiscard]] bool isPremium() const;
-
 	const not_null<Main::Session*> _session;
 
 };
