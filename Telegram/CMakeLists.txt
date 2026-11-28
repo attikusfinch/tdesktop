@@ -250,6 +250,7 @@ PRIVATE
     api/api_suggest_post.h
     api/api_text_entities.cpp
     api/api_text_entities.h
+    api/api_text_entities_bridge.h
     api/api_rich_tasks.cpp
     api/api_rich_tasks.h
     api/api_todo_lists.cpp

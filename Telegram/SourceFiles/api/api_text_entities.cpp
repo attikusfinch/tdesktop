@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "api/api_text_entities.h"
 
+#include "api/api_text_entities_bridge.h"
+
 #include "data/stickers/data_custom_emoji.h"
 #include "data/stickers/data_stickers_set.h"
 #include "data/data_document.h"
@@ -21,6 +23,61 @@ namespace Api {
 namespace {
 
 using namespace TextUtilities;
+using namespace MessageEntitiesBridge;
+
+[[nodiscard]] EntityType LocalType(Kind kind) {
+	switch (kind) {
+	case Kind::Mention: return EntityType::Mention;
+	case Kind::Hashtag: return EntityType::Hashtag;
+	case Kind::BotCommand: return EntityType::BotCommand;
+	case Kind::Url: return EntityType::Url;
+	case Kind::Email: return EntityType::Email;
+	case Kind::Bold: return EntityType::Bold;
+	case Kind::Italic: return EntityType::Italic;
+	case Kind::Code: return EntityType::Code;
+	case Kind::Phone: return EntityType::Phone;
+	case Kind::Cashtag: return EntityType::Cashtag;
+	case Kind::Underline: return EntityType::Underline;
+	case Kind::StrikeOut: return EntityType::StrikeOut;
+	case Kind::BankCard: return EntityType::BankCard;
+	case Kind::TonAddress: return EntityType::TonAddress;
+	case Kind::Spoiler: return EntityType::Spoiler;
+	case Kind::Pre: return EntityType::Pre;
+	case Kind::CustomUrl: return EntityType::CustomUrl;
+	case Kind::MentionName: return EntityType::MentionName;
+	case Kind::CustomEmoji: return EntityType::CustomEmoji;
+	case Kind::Blockquote: return EntityType::Blockquote;
+	case Kind::FormattedDate: return EntityType::FormattedDate;
+	default: return EntityType::Invalid;
+	}
+}
+
+[[nodiscard]] Kind LocalKind(EntityType type) {
+	switch (type) {
+	case EntityType::Mention: return Kind::Mention;
+	case EntityType::Hashtag: return Kind::Hashtag;
+	case EntityType::BotCommand: return Kind::BotCommand;
+	case EntityType::Url: return Kind::Url;
+	case EntityType::Email: return Kind::Email;
+	case EntityType::Bold: return Kind::Bold;
+	case EntityType::Italic: return Kind::Italic;
+	case EntityType::Code: return Kind::Code;
+	case EntityType::Phone: return Kind::Phone;
+	case EntityType::Cashtag: return Kind::Cashtag;
+	case EntityType::Underline: return Kind::Underline;
+	case EntityType::StrikeOut: return Kind::StrikeOut;
+	case EntityType::BankCard: return Kind::BankCard;
+	case EntityType::TonAddress: return Kind::TonAddress;
+	case EntityType::Spoiler: return Kind::Spoiler;
+	case EntityType::Pre: return Kind::Pre;
+	case EntityType::CustomUrl: return Kind::CustomUrl;
+	case EntityType::MentionName: return Kind::MentionName;
+	case EntityType::CustomEmoji: return Kind::CustomEmoji;
+	case EntityType::Blockquote: return Kind::Blockquote;
+	case EntityType::FormattedDate: return Kind::FormattedDate;
+	default: return Kind::Ignore;
+	}
+}
 
 [[nodiscard]] QString CustomEmojiEntityData(
 		const MTPDmessageEntityCustomEmoji &data) {
@@ -32,7 +89,7 @@ using namespace TextUtilities;
 		MTPint length,
 		const QString &data) {
 	const auto parsed = Data::ParseCustomEmojiData(data);
-	if (!parsed) {
+	if (!td_message_entity_keep_emoji(parsed)) {
 		return {};
 	}
 	return MTP_messageEntityCustomEmoji(
@@ -47,25 +104,35 @@ using namespace TextUtilities;
 		MTPint length,
 		const QString &data) {
 	const auto parsed = MentionNameDataToFields(data);
-	if (!parsed.userId || parsed.selfId != session->userId().bare) {
+	if (!td_message_entity_valid_mention(
+			parsed.userId,
+			parsed.selfId,
+			parsed.userId ? session->userId().bare : 0)) {
 		return {};
 	}
 	const auto user = session->data().user(UserId(parsed.userId));
 	const auto item = user->isLoaded()
 		? nullptr
 		: user->owner().messageWithPeer(user->id);
-	const auto input = item
-		? MTP_inputUserFromMessage(
-			item->history()->peer->input(),
-			MTP_int(item->id.bare),
-			MTP_long(parsed.userId))
-		: (parsed.userId == parsed.selfId)
-		? MTP_inputUserSelf()
-		: user->isLoaded()
-		? user->inputUser()
-		: MTP_inputUser(
-			MTP_long(parsed.userId),
-			MTP_long(parsed.accessHash));
+	const auto input = [&] {
+		switch (td_message_entity_mention_input(
+				item != nullptr,
+				parsed.userId == parsed.selfId,
+				!item && parsed.userId != parsed.selfId && user->isLoaded())) {
+		case MentionInput::FromMessage:
+			return MTP_inputUserFromMessage(
+				item->history()->peer->input(),
+				MTP_int(item->id.bare),
+				MTP_long(parsed.userId));
+		case MentionInput::Self: return MTP_inputUserSelf();
+		case MentionInput::Loaded: return user->inputUser();
+		case MentionInput::Fields:
+			return MTP_inputUser(
+				MTP_long(parsed.userId),
+				MTP_long(parsed.accessHash));
+		}
+		Unexpected("Message entity mention input.");
+	}();
 	return MTP_inputMessageEntityMentionName(offset, length, input);
 }
 
@@ -85,175 +152,94 @@ EntitiesInText EntitiesFromMTP(
 	result.reserve(entities.size());
 
 	for (const auto &entity : entities) {
-		entity.match([&](const MTPDmessageEntityUnknown &d) {
-		}, [&](const MTPDmessageEntityMention &d) {
-			result.push_back({
-				EntityType::Mention,
-				d.voffset().v,
-				d.vlength().v,
-			});
-		}, [&](const MTPDmessageEntityHashtag &d) {
-			result.push_back({
-				EntityType::Hashtag,
-				d.voffset().v,
-				d.vlength().v,
-			});
-		}, [&](const MTPDmessageEntityBotCommand &d) {
-			result.push_back({
-				EntityType::BotCommand,
-				d.voffset().v,
-				d.vlength().v,
-			});
-		}, [&](const MTPDmessageEntityUrl &d) {
-			result.push_back({
-				EntityType::Url,
-				d.voffset().v,
-				d.vlength().v,
-			});
-		}, [&](const MTPDmessageEntityEmail &d) {
-			result.push_back({
-				EntityType::Email,
-				d.voffset().v,
-				d.vlength().v,
-			});
-		}, [&](const MTPDmessageEntityBold &d) {
-			result.push_back({
-				EntityType::Bold,
-				d.voffset().v,
-				d.vlength().v,
-			});
-		}, [&](const MTPDmessageEntityItalic &d) {
-			result.push_back({
-				EntityType::Italic,
-				d.voffset().v,
-				d.vlength().v,
-			});
-		}, [&](const MTPDmessageEntityCode &d) {
-			result.push_back({
-				EntityType::Code,
-				d.voffset().v,
-				d.vlength().v,
-			});
-		}, [&](const MTPDmessageEntityPre &d) {
-			result.push_back({
-				EntityType::Pre,
-				d.voffset().v,
-				d.vlength().v,
-				qs(d.vlanguage()),
-			});
-		}, [&](const MTPDmessageEntityTextUrl &d) {
-			const auto url = qs(d.vurl());
-			if (IsInternalUrl(url)) {
-				return;
+		const auto kind = entity.match(
+			[](const MTPDmessageEntityUnknown &) { return Kind::Ignore; },
+			[](const MTPDmessageEntityMention &) { return Kind::Mention; },
+			[](const MTPDmessageEntityHashtag &) { return Kind::Hashtag; },
+			[](const MTPDmessageEntityBotCommand &) { return Kind::BotCommand; },
+			[](const MTPDmessageEntityUrl &) { return Kind::Url; },
+			[](const MTPDmessageEntityEmail &) { return Kind::Email; },
+			[](const MTPDmessageEntityBold &) { return Kind::Bold; },
+			[](const MTPDmessageEntityItalic &) { return Kind::Italic; },
+			[](const MTPDmessageEntityCode &) { return Kind::Code; },
+			[](const MTPDmessageEntityPre &) { return Kind::Pre; },
+			[](const MTPDmessageEntityTextUrl &) { return Kind::CustomUrl; },
+			[](const MTPDmessageEntityMentionName &) { return Kind::MentionName; },
+			[](const MTPDinputMessageEntityMentionName &) {
+				return Kind::InputMentionName;
+			},
+			[](const MTPDmessageEntityPhone &) { return Kind::Phone; },
+			[](const MTPDmessageEntityCashtag &) { return Kind::Cashtag; },
+			[](const MTPDmessageEntityUnderline &) { return Kind::Underline; },
+			[](const MTPDmessageEntityStrike &) { return Kind::StrikeOut; },
+			[](const MTPDmessageEntityBankCard &) { return Kind::BankCard; },
+			[](const MTPDmessageEntityTonAddress &) { return Kind::TonAddress; },
+			[](const MTPDmessageEntitySpoiler &) { return Kind::Spoiler; },
+			[](const MTPDmessageEntityCustomEmoji &) { return Kind::CustomEmoji; },
+			[](const MTPDmessageEntityBlockquote &) { return Kind::Blockquote; },
+			[](const MTPDmessageEntityFormattedDate &) { return Kind::FormattedDate; },
+			[](const MTPDmessageEntityDiffInsert &) { return Kind::Ignore; },
+			[](const MTPDmessageEntityDiffReplace &) { return Kind::Ignore; },
+			[](const MTPDmessageEntityDiffDelete &) { return Kind::Ignore; });
+		const auto type = LocalType(
+			td_message_entity_from(kind, session != nullptr));
+		if (type == EntityType::Invalid) {
+			continue;
+		}
+		const auto [offset, length] = entity.match([](const auto &d) {
+			return std::pair(d.voffset().v, d.vlength().v);
+		});
+		auto data = QString();
+		switch (kind) {
+		case Kind::Pre:
+			data = qs(entity.c_messageEntityPre().vlanguage());
+			break;
+		case Kind::CustomUrl:
+			data = qs(entity.c_messageEntityTextUrl().vurl());
+			if (!td_message_entity_keep_url(IsInternalUrl(data))) {
+				continue;
 			}
-			result.push_back({
-				EntityType::CustomUrl,
-				d.voffset().v,
-				d.vlength().v,
-				url,
-			});
-		}, [&](const MTPDmessageEntityMentionName &d) {
-			if (!session) {
-				return;
-			}
+			break;
+		case Kind::MentionName: {
+			const auto &d = entity.c_messageEntityMentionName();
 			const auto userId = UserId(d.vuser_id());
 			const auto user = session->data().userLoaded(userId);
-			const auto data = MentionNameDataFromFields({
+			data = MentionNameDataFromFields({
 				.selfId = session->userId().bare,
 				.userId = userId.bare,
 				.accessHash = user ? user->accessHash() : 0,
 			});
-			result.push_back({
-				EntityType::MentionName,
-				d.voffset().v,
-				d.vlength().v,
-				data,
-			});
-		}, [&](const MTPDinputMessageEntityMentionName &d) {
-			if (!session) {
-				return;
+		} break;
+		case Kind::InputMentionName: {
+			data = entity.c_inputMessageEntityMentionName().vuser_id().match(
+				[&](const MTPDinputUserSelf &) {
+					return MentionNameDataFromFields({
+						.selfId = session->userId().bare,
+						.userId = session->userId().bare,
+						.accessHash = session->user()->accessHash(),
+					});
+				}, [&](const MTPDinputUser &user) {
+					return MentionNameDataFromFields({
+						.selfId = session->userId().bare,
+						.userId = UserId(user.vuser_id()).bare,
+						.accessHash = user.vaccess_hash().v,
+					});
+				}, [](const auto &) { return QString(); });
+			if (data.isEmpty()) {
+				continue;
 			}
-			const auto data = d.vuser_id().match([&](
-					const MTPDinputUserSelf &) {
-				return MentionNameDataFromFields({
-					.selfId = session->userId().bare,
-					.userId = session->userId().bare,
-					.accessHash = session->user()->accessHash(),
-				});
-			}, [&](const MTPDinputUser &data) {
-				return MentionNameDataFromFields({
-					.selfId = session->userId().bare,
-					.userId = UserId(data.vuser_id()).bare,
-					.accessHash = data.vaccess_hash().v,
-				});
-			}, [](const auto &) {
-				return QString();
-			});
-			if (!data.isEmpty()) {
-				result.push_back({
-					EntityType::MentionName,
-					d.voffset().v,
-					d.vlength().v,
-					data,
-				});
-			}
-		}, [&](const MTPDmessageEntityPhone &d) {
-			result.push_back({
-				EntityType::Phone,
-				d.voffset().v,
-				d.vlength().v,
-			});
-		}, [&](const MTPDmessageEntityCashtag &d) {
-			result.push_back({
-				EntityType::Cashtag,
-				d.voffset().v,
-				d.vlength().v,
-			});
-		}, [&](const MTPDmessageEntityUnderline &d) {
-			result.push_back({
-				EntityType::Underline,
-				d.voffset().v,
-				d.vlength().v,
-			});
-		}, [&](const MTPDmessageEntityStrike &d) {
-			result.push_back({
-				EntityType::StrikeOut,
-				d.voffset().v,
-				d.vlength().v,
-			});
-		}, [&](const MTPDmessageEntityBankCard &d) {
-			result.push_back({
-				EntityType::BankCard,
-				d.voffset().v,
-				d.vlength().v,
-			});
-		}, [&](const MTPDmessageEntityTonAddress &d) {
-			result.push_back({
-				EntityType::TonAddress,
-				d.voffset().v,
-				d.vlength().v,
-			});
-		}, [&](const MTPDmessageEntitySpoiler &d) {
-			result.push_back({
-				EntityType::Spoiler,
-				d.voffset().v,
-				d.vlength().v,
-			});
-		}, [&](const MTPDmessageEntityCustomEmoji &d) {
-			result.push_back({
-				EntityType::CustomEmoji,
-				d.voffset().v,
-				d.vlength().v,
-				CustomEmojiEntityData(d),
-			});
-		}, [&](const MTPDmessageEntityBlockquote &d) {
-			result.push_back({
-				EntityType::Blockquote,
-				d.voffset().v,
-				d.vlength().v,
-				d.is_collapsed() ? u"1"_q : QString(),
-			});
-		}, [&](const MTPDmessageEntityFormattedDate &d) {
+		} break;
+		case Kind::CustomEmoji:
+			data = CustomEmojiEntityData(entity.c_messageEntityCustomEmoji());
+			break;
+		case Kind::Blockquote:
+			data = td_message_entity_quote_marker(
+				entity.c_messageEntityBlockquote().is_collapsed())
+				? u"1"_q
+				: QString();
+			break;
+		case Kind::FormattedDate: {
+			const auto &d = entity.c_messageEntityFormattedDate();
 			auto flags = FormattedDateFlags();
 			if (d.is_relative()) {
 				flags |= FormattedDateFlag::Relative;
@@ -273,16 +259,11 @@ EntitiesInText EntitiesFromMTP(
 			if (d.is_day_of_week()) {
 				flags |= FormattedDateFlag::DayOfWeek;
 			}
-			result.push_back({
-				EntityType::FormattedDate,
-				d.voffset().v,
-				d.vlength().v,
-				SerializeFormattedDateData(d.vdate().v, flags),
-			});
-		}, [&](const MTPDmessageEntityDiffInsert &) {
-		}, [&](const MTPDmessageEntityDiffReplace &) {
-		}, [&](const MTPDmessageEntityDiffDelete &) {
-		});
+			data = SerializeFormattedDateData(d.vdate().v, flags);
+		} break;
+		default: break;
+		}
+		result.push_back({ type, offset, length, data });
 	}
 	return result;
 }
@@ -294,65 +275,55 @@ MTPVector<MTPMessageEntity> EntitiesToMTP(
 	auto v = QVector<MTPMessageEntity>();
 	v.reserve(entities.size());
 	for (const auto &entity : entities) {
-		if (entity.length() <= 0) {
-			continue;
-		}
-		if (option == ConvertOption::SkipLocal
-			&& entity.type() != EntityType::Bold
-			//&& entity.type() != EntityType::Semibold // Not in API.
-			&& entity.type() != EntityType::Italic
-			&& entity.type() != EntityType::Underline
-			&& entity.type() != EntityType::StrikeOut
-			&& entity.type() != EntityType::Code // #TODO entities
-			&& entity.type() != EntityType::Pre
-			&& entity.type() != EntityType::Blockquote
-			&& entity.type() != EntityType::Spoiler
-			&& entity.type() != EntityType::MentionName
-			&& entity.type() != EntityType::CustomUrl
-			&& entity.type() != EntityType::CustomEmoji
-			&& entity.type() != EntityType::FormattedDate) {
+		const auto kind = td_message_entity_to(
+			LocalKind(entity.type()),
+			entity.length(),
+			option == ConvertOption::SkipLocal);
+		if (kind == Kind::Ignore) {
 			continue;
 		}
 
 		auto offset = MTP_int(entity.offset());
 		auto length = MTP_int(entity.length());
-		switch (entity.type()) {
-		case EntityType::Url: {
+		switch (kind) {
+		case Kind::Url: {
 			v.push_back(MTP_messageEntityUrl(offset, length));
 		} break;
-		case EntityType::CustomUrl: {
+		case Kind::CustomUrl: {
 			const auto external = UrlClickHandler::ExternalUrlFromInternalUrl(
 				entity.data());
-			const auto url = external.isEmpty() ? entity.data() : external;
-			if (!IsInternalUrl(url)) {
+			const auto &url = td_message_entity_use_external_url(external.isEmpty())
+				? external
+				: entity.data();
+			if (td_message_entity_keep_url(IsInternalUrl(url))) {
 				v.push_back(MTP_messageEntityTextUrl(
 					offset,
 					length,
 					MTP_string(url)));
 			}
 		} break;
-		case EntityType::Email: {
+		case Kind::Email: {
 			v.push_back(MTP_messageEntityEmail(offset, length));
 		} break;
-		case EntityType::Phone: {
+		case Kind::Phone: {
 			v.push_back(MTP_messageEntityPhone(offset, length));
 		} break;
-		case EntityType::BankCard: {
+		case Kind::BankCard: {
 			v.push_back(MTP_messageEntityBankCard(offset, length));
 		} break;
-		case EntityType::TonAddress: {
+		case Kind::TonAddress: {
 			v.push_back(MTP_messageEntityTonAddress(offset, length));
 		} break;
-		case EntityType::Hashtag: {
+		case Kind::Hashtag: {
 			v.push_back(MTP_messageEntityHashtag(offset, length));
 		} break;
-		case EntityType::Cashtag: {
+		case Kind::Cashtag: {
 			v.push_back(MTP_messageEntityCashtag(offset, length));
 		} break;
-		case EntityType::Mention: {
+		case Kind::Mention: {
 			v.push_back(MTP_messageEntityMention(offset, length));
 		} break;
-		case EntityType::MentionName: {
+		case Kind::MentionName: {
 			Assert(session != nullptr);
 			const auto valid = MentionNameEntity(
 				session,
@@ -363,45 +334,45 @@ MTPVector<MTPMessageEntity> EntitiesToMTP(
 				v.push_back(*valid);
 			}
 		} break;
-		case EntityType::BotCommand: {
+		case Kind::BotCommand: {
 			v.push_back(MTP_messageEntityBotCommand(offset, length));
 		} break;
-		case EntityType::Bold: {
+		case Kind::Bold: {
 			v.push_back(MTP_messageEntityBold(offset, length));
 		} break;
-		case EntityType::Italic: {
+		case Kind::Italic: {
 			v.push_back(MTP_messageEntityItalic(offset, length));
 		} break;
-		case EntityType::Underline: {
+		case Kind::Underline: {
 			v.push_back(MTP_messageEntityUnderline(offset, length));
 		} break;
-		case EntityType::StrikeOut: {
+		case Kind::StrikeOut: {
 			v.push_back(MTP_messageEntityStrike(offset, length));
 		} break;
-		case EntityType::Code: {
+		case Kind::Code: {
 			// #TODO entities.
 			v.push_back(MTP_messageEntityCode(offset, length));
 		} break;
-		case EntityType::Pre: {
+		case Kind::Pre: {
 			v.push_back(
 				MTP_messageEntityPre(
 					offset,
 					length,
 					MTP_string(entity.data())));
 		} break;
-		case EntityType::Blockquote: {
+		case Kind::Blockquote: {
 			using Flag = MTPDmessageEntityBlockquote::Flag;
-			const auto collapsed = !entity.data().isEmpty();
+			const auto collapsed = td_message_entity_collapsed(entity.data().isEmpty());
 			v.push_back(
 				MTP_messageEntityBlockquote(
 					MTP_flags(collapsed ? Flag::f_collapsed : Flag()),
 					offset,
 					length));
 		} break;
-		case EntityType::Spoiler: {
+		case Kind::Spoiler: {
 			v.push_back(MTP_messageEntitySpoiler(offset, length));
 		} break;
-		case EntityType::CustomEmoji: {
+		case Kind::CustomEmoji: {
 			const auto valid = CustomEmojiEntity(
 				offset,
 				length,
@@ -410,10 +381,12 @@ MTPVector<MTPMessageEntity> EntitiesToMTP(
 				v.push_back(*valid);
 			}
 		} break;
-		case EntityType::FormattedDate: {
-			const auto [date, dateFlags] = DeserializeFormattedDateData(
+		case Kind::FormattedDate: {
+			const auto [date, rawFlags] = DeserializeFormattedDateData(
 				entity.data());
-			if (date) {
+			if (td_message_entity_keep_date(date)) {
+				const auto dateFlags = FormattedDateFlags::from_raw(
+					td_message_entity_date_flags(rawFlags.value()));
 				using Flag = MTPDmessageEntityFormattedDate::Flag;
 				auto mtpFlags = MTPDmessageEntityFormattedDate::Flags();
 				if (dateFlags & FormattedDateFlag::Relative) {
@@ -441,6 +414,7 @@ MTPVector<MTPMessageEntity> EntitiesToMTP(
 					MTP_int(date)));
 			}
 		} break;
+		default: break;
 		}
 	}
 	return MTP_vector<MTPMessageEntity>(std::move(v));
