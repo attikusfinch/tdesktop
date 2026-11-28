@@ -475,12 +475,20 @@ struct JsonMembershipAction {
 	std::uint8_t kind;
 };
 
-struct JsonGroupPhotoAction {
+enum class JsonMessagePhotoKind : std::uint8_t {
+	Media = 0,
+	GroupEdit = 1,
+	Suggestion = 2,
+};
+
+struct JsonMessagePhotoFields {
 	JsonBytes path;
 	std::int64_t size;
+	std::int64_t ttl;
 	std::int32_t width;
 	std::int32_t height;
 	std::uint8_t spoilered;
+	JsonMessagePhotoKind kind;
 };
 
 struct JsonMessageOrigins {
@@ -989,8 +997,8 @@ void desktop_export_json_membership_action(
 	JsonWriteFields write,
 	void *context);
 
-void desktop_export_json_group_photo_action(
-	const JsonGroupPhotoAction *input,
+void desktop_export_json_message_photo_fields(
+	const JsonMessagePhotoFields *input,
 	JsonWriteFields write,
 	void *context);
 void desktop_export_json_message_origins(

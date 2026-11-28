@@ -1423,12 +1423,6 @@ QByteArray SerializeMessage(
 				QByteArray(value.data, qsizetype(value.size)));
 		}
 	};
-	const auto pushTTL = [&](
-			const QByteArray &label = "self_destruct_period_seconds") {
-		if (const auto ttl = message.media.ttl) {
-			push(label, ttl);
-		}
-	};
 
 	using SkipReason = Data::File::SkipReason;
 	const auto formatPath = [](
@@ -1451,21 +1445,26 @@ QByteArray SerializeMessage(
 		}
 		Unexpected("Skip reason while writing file path.");
 	};
-	const auto pushPath = [&](const Data::File &file, const QByteArray &label) {
-		push(label, formatPath(file));
-	};
-	const auto pushPhoto = [&](const Image &image) {
-		pushPath(image.file, "photo");
-		push("photo_file_size", image.file.size);
-		if (image.width && image.height) {
-			push("width", image.width);
-			push("height", image.height);
-		}
-	};
-	const auto pushSpoiler = [&](const auto &media) {
-		if (media.spoilered) {
-			push("media_spoiler", true);
-		}
+	const auto pushPhotoFields = [&](
+			const Photo &photo,
+			details::JsonMessagePhotoKind kind) {
+		const auto &image = photo.image;
+		const auto path = formatPath(image.file);
+		const auto input = details::JsonMessagePhotoFields{
+			.path = BorrowJsonBytes(path),
+			.size = image.file.size,
+			.ttl = (kind == details::JsonMessagePhotoKind::Media)
+				? message.media.ttl
+				: 0,
+			.width = image.width,
+			.height = image.height,
+			.spoilered = std::uint8_t(photo.spoilered),
+			.kind = kind,
+		};
+		details::desktop_export_json_message_photo_fields(
+			&input,
+			appendFields,
+			&values);
 	};
 
 	const auto pushMembership = [&](const details::JsonMembershipAction &input) {
@@ -1491,19 +1490,7 @@ QByteArray SerializeMessage(
 		});
 	}, [&](const ActionChatEditPhoto &data) {
 		pushActor();
-		const auto &image = data.photo.image;
-		const auto path = formatPath(image.file);
-		const auto input = details::JsonGroupPhotoAction{
-			BorrowJsonBytes(path),
-			image.file.size,
-			image.width,
-			image.height,
-			std::uint8_t(data.photo.spoilered),
-		};
-		details::desktop_export_json_group_photo_action(
-			&input,
-			appendFields,
-			&values);
+		pushPhotoFields(data.photo, details::JsonMessagePhotoKind::GroupEdit);
 	}, [&](const ActionChatDeletePhoto &data) {
 		pushActor();
 		pushAction("delete_group_photo");
@@ -1723,9 +1710,7 @@ QByteArray SerializeMessage(
 		}
 	}, [&](const ActionSuggestProfilePhoto &data) {
 		pushActor();
-		pushAction("suggest_profile_photo");
-		pushPhoto(data.photo.image);
-		pushSpoiler(data.photo);
+		pushPhotoFields(data.photo, details::JsonMessagePhotoKind::Suggestion);
 	}, [&](const ActionRequestedPeer &data) {
 		pushActor();
 		auto peers = std::vector<std::uint64_t>();
@@ -2028,9 +2013,7 @@ QByteArray SerializeMessage(
 	}
 
 	v::match(message.media.content, [&](const Photo &photo) {
-		pushPhoto(photo.image);
-		pushSpoiler(photo);
-		pushTTL();
+		pushPhotoFields(photo, details::JsonMessagePhotoKind::Media);
 	}, [&](const Document &data) {
 		const auto filePath = formatPath(data.file);
 		const auto thumbnailPath = (data.thumb.width > 0)

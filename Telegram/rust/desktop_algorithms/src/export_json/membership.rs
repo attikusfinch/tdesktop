@@ -12,13 +12,19 @@ pub struct MembershipAction {
 }
 
 #[repr(C)]
-pub struct GroupPhotoAction {
+pub struct MessagePhotoFields {
     path: Bytes,
     size: i64,
+    ttl: i64,
     width: i32,
     height: i32,
     spoilered: u8,
+    kind: u8,
 }
+
+const PHOTO_MEDIA: u8 = 0;
+const PHOTO_GROUP_EDIT: u8 = 1;
+const PHOTO_SUGGESTION: u8 = 2;
 
 const CREATE_GROUP: u8 = 0;
 const EDIT_GROUP_TITLE: u8 = 1;
@@ -71,15 +77,23 @@ pub unsafe extern "C" fn desktop_export_json_membership_action(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn desktop_export_json_group_photo_action(
-    input: *const GroupPhotoAction,
+pub unsafe extern "C" fn desktop_export_json_message_photo_fields(
+    input: *const MessagePhotoFields,
     write: WriteFields,
     context: *mut c_void,
 ) {
     let input = unsafe { &*input };
     let path = unsafe { borrow(input.path.data, input.path.size) };
     let mut fields: Vec<ActionField<'_>> = Vec::with_capacity(6);
-    fields.push((b"action", raw(br#""edit_group_photo""#)));
+    let action: &[u8] = match input.kind {
+        PHOTO_MEDIA => b"",
+        PHOTO_GROUP_EDIT => br#""edit_group_photo""#,
+        PHOTO_SUGGESTION => br#""suggest_profile_photo""#,
+        _ => return,
+    };
+    if !action.is_empty() {
+        fields.push((b"action", raw(action)));
+    }
     if !path.is_empty() {
         fields.push((b"photo", quoted(path)));
     }
@@ -90,6 +104,9 @@ pub unsafe extern "C" fn desktop_export_json_group_photo_action(
     }
     if input.spoilered != 0 {
         fields.push((b"media_spoiler", boolean(input.spoilered)));
+    }
+    if input.kind == PHOTO_MEDIA && input.ttl != 0 {
+        fields.push((b"self_destruct_period_seconds", number(input.ttl)));
     }
     write_fields(&fields, write, context);
 }

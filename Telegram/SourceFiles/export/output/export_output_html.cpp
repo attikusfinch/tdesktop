@@ -4520,54 +4520,35 @@ QByteArray HtmlWriter::Wrap::pushMedia(
 }
 
 QByteArray HtmlWriter::Wrap::pushGenericMedia(const MediaData &data) {
-	auto result = pushDiv("media_wrap clearfix");
-	if (data.link.isEmpty()) {
-		result.append(pushDiv("media clearfix pull_left " + data.classes));
-	} else {
-		result.append(pushTag("a", {
-			{
-				"class",
-				"media clearfix pull_left block_link " + data.classes
-			},
-			{
-				"href",
-				(IsGlobalLink(data.link)
-					? data.link.toUtf8()
-					: relativePath(data.link).toUtf8())
-			}
-		}));
-	}
-	if (data.thumb.isEmpty()) {
-		result.append(pushDiv("fill pull_left"));
-		result.append(popTag());
-	} else {
-		result.append(pushTag("img", {
-			{ "class", "thumb pull_left" },
-			{ "src", relativePath(data.thumb).toUtf8() },
-			{ "empty", "" }
-		}));
-	}
-	result.append(pushDiv("body"));
-	if (!data.title.isEmpty()) {
-		result.append(pushDiv("title bold"));
-		result.append(SerializeString(data.title));
-		result.append(popTag());
-	}
-	if (!data.description.isEmpty()) {
-		result.append(pushDiv("description"));
-		result.append(SerializeString(data.description));
-		result.append(popTag());
-	}
-	if (!data.status.isEmpty()) {
-		result.append(pushDiv("status details"));
-		result.append(SerializeString(data.status));
-		result.append(popTag());
-	}
-	result.append(popTag());
-	result.append(popTag());
-	result.append(popTag());
+	const auto hasLink = !data.link.isEmpty();
+	const auto hasThumb = !data.thumb.isEmpty();
+	auto result = QByteArray();
+	HtmlRust::tg_export_html_generic_media({
+		data.classes,
+		hasLink
+			? (IsGlobalLink(data.link) ? data.link : relativePath(data.link))
+				.toUtf8()
+			: QByteArray(),
+		hasThumb ? relativePath(data.thumb).toUtf8() : QByteArray(),
+		data.title,
+		data.description,
+		data.status,
+		std::size_t(indent().size()),
+		hasLink,
+		hasThumb,
+	}, &result, WriteHtmlBytes);
 	return result;
 }
+
+namespace {
+
+QByteArray RenderLinkedMedia(const HtmlRust::LinkedMediaInput &input) {
+	auto result = QByteArray();
+	HtmlRust::tg_export_html_linked_media(input, &result, WriteHtmlBytes);
+	return result;
+}
+
+} // namespace
 
 QByteArray HtmlWriter::Wrap::pushStickerMedia(
 		const Data::Document &data,
@@ -4598,24 +4579,16 @@ QByteArray HtmlWriter::Wrap::pushStickerMedia(
 		generic.classes = "media_photo";
 		return pushGenericMedia(generic);
 	}
-	auto result = pushDiv("media_wrap clearfix");
-	result.append(pushTag("a", {
-		{ "class", "sticker_wrap clearfix pull_left" },
-		{
-			"href",
-			relativePath(data.file.relativePath).toUtf8()
-		}
-	}));
+	const auto link = relativePath(data.file.relativePath).toUtf8();
 	const auto sizeStyle = ThumbnailSizeStyle(size);
-	result.append(pushTag("img", {
-		{ "class", "sticker" },
-		{ "style", sizeStyle },
-		{ "src", relativePath(thumb).toUtf8() },
-		{ "empty", "" }
-	}));
-	result.append(popTag());
-	result.append(popTag());
-	return result;
+	return RenderLinkedMedia({
+		link,
+		relativePath(thumb).toUtf8(),
+		sizeStyle,
+		{},
+		std::size_t(indent().size()),
+		HtmlRust::LinkedMediaKind::Sticker,
+	});
 }
 
 QByteArray HtmlWriter::Wrap::pushAnimatedMedia(
@@ -4640,29 +4613,16 @@ QByteArray HtmlWriter::Wrap::pushAnimatedMedia(
 		generic.classes = "media_video";
 		return pushGenericMedia(generic);
 	}
-	auto result = pushDiv("media_wrap clearfix");
-	result.append(pushTag("a", {
-		{ "class", "animated_wrap clearfix pull_left" },
-		{
-			"href",
-			relativePath(data.file.relativePath).toUtf8()
-		}
-	}));
-	result.append(pushDiv("video_play_bg"));
-	result.append(pushDiv("gif_play"));
-	result.append("GIF");
-	result.append(popTag());
-	result.append(popTag());
+	const auto link = relativePath(data.file.relativePath).toUtf8();
 	const auto sizeStyle = ThumbnailSizeStyle(thumbSize);
-	result.append(pushTag("img", {
-		{ "class", "animated" },
-		{ "style", sizeStyle },
-		{ "src", relativePath(data.thumb.file.relativePath).toUtf8() },
-		{ "empty", "" }
-	}));
-	result.append(popTag());
-	result.append(popTag());
-	return result;
+	return RenderLinkedMedia({
+		link,
+		relativePath(data.thumb.file.relativePath).toUtf8(),
+		sizeStyle,
+		{},
+		std::size_t(indent().size()),
+		HtmlRust::LinkedMediaKind::Animated,
+	});
 }
 
 QByteArray HtmlWriter::Wrap::pushVideoFileMedia(
@@ -4691,31 +4651,17 @@ QByteArray HtmlWriter::Wrap::pushVideoFileMedia(
 		generic.classes = "media_video";
 		return pushGenericMedia(generic);
 	}
-	auto result = pushDiv("media_wrap clearfix");
-	result.append(pushTag("a", {
-		{ "class", "video_file_wrap clearfix pull_left" },
-		{
-			"href",
-			relativePath(data.file.relativePath).toUtf8()
-		}
-	}));
-	result.append(pushDiv("video_play_bg"));
-	result.append(pushDiv("video_play"));
-	result.append(popTag());
-	result.append(popTag());
-	result.append(pushDiv("video_duration"));
-	result.append(FormatDuration(data.duration));
-	result.append(popTag());
+	const auto link = relativePath(data.file.relativePath).toUtf8();
+	const auto duration = FormatDuration(data.duration);
 	const auto sizeStyle = ThumbnailSizeStyle(thumbSize);
-	result.append(pushTag("img", {
-		{ "class", "video_file" },
-		{ "style", sizeStyle },
-		{ "src", relativePath(data.thumb.file.relativePath).toUtf8() },
-		{ "empty", "" }
-	}));
-	result.append(popTag());
-	result.append(popTag());
-	return result;
+	return RenderLinkedMedia({
+		link,
+		relativePath(data.thumb.file.relativePath).toUtf8(),
+		sizeStyle,
+		duration,
+		std::size_t(indent().size()),
+		HtmlRust::LinkedMediaKind::VideoFile,
+	});
 }
 
 QByteArray HtmlWriter::Wrap::pushPhotoMedia(
@@ -4743,24 +4689,16 @@ QByteArray HtmlWriter::Wrap::pushPhotoMedia(
 		generic.classes = "media_photo";
 		return pushGenericMedia(generic);
 	}
-	auto result = pushDiv("media_wrap clearfix");
-	result.append(pushTag("a", {
-		{ "class", "photo_wrap clearfix pull_left" },
-		{
-			"href",
-			relativePath(data.image.file.relativePath).toUtf8()
-		}
-	}));
+	const auto link = relativePath(data.image.file.relativePath).toUtf8();
 	const auto sizeStyle = ThumbnailSizeStyle(size);
-	result.append(pushTag("img", {
-		{ "class", "photo" },
-		{ "style", sizeStyle },
-		{ "src", relativePath(thumb).toUtf8() },
-		{ "empty", "" }
-	}));
-	result.append(popTag());
-	result.append(popTag());
-	return result;
+	return RenderLinkedMedia({
+		link,
+		relativePath(thumb).toUtf8(),
+		sizeStyle,
+		{},
+		std::size_t(indent().size()),
+		HtmlRust::LinkedMediaKind::Photo,
+	});
 }
 
 QByteArray HtmlWriter::Wrap::pushRichPhotoMedia(
