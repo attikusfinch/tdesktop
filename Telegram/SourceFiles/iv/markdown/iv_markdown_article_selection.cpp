@@ -7,6 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "iv/markdown/iv_markdown_article_selection.h"
 
+#include "iv/markdown/iv_markdown_article_selection_ffi.h"
 #include "iv/markdown/iv_markdown_prepare_links.h"
 #include "ui/text/text_utilities.h"
 #include "ui/widgets/fields/input_field.h"
@@ -19,7 +20,15 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace Iv::Markdown {
 namespace {
 
-constexpr auto kCodeTabColumns = 4;
+using namespace ArticleSelectionBridge;
+
+[[nodiscard]] Position BridgePosition(MarkdownArticleSelectionPosition p) {
+	return { p.segment, p.offset };
+}
+
+[[nodiscard]] Selection BridgeSelection(MarkdownArticleSelection selection) {
+	return { BridgePosition(selection.from), BridgePosition(selection.to) };
+}
 const auto kPhotoCopyLabel = u"Photo"_q;
 
 [[nodiscard]] TextForMimeData CopyTextForMathSource(QString source) {
@@ -35,55 +44,11 @@ const auto kPhotoCopyLabel = u"Photo"_q;
 	return result;
 }
 
-struct TableCopySlot {
-	const LaidOutTableCell *cell = nullptr;
-	bool origin = false;
-};
-
-[[nodiscard]] auto BuildTableCopyGrid(const LaidOutBlock &block)
--> std::vector<std::vector<TableCopySlot>> {
-	const auto rowCount = int(block.tableRows.size());
-	const auto columnCount = int(block.tableColumnWidths.size());
-	auto result = std::vector<std::vector<TableCopySlot>>(
-		std::max(rowCount, 0),
-		std::vector<TableCopySlot>(std::max(columnCount, 0)));
-	for (auto rowIndex = 0; rowIndex != rowCount; ++rowIndex) {
-		for (const auto &cell : block.tableRows[rowIndex].cells) {
-			const auto fromRow = std::clamp(rowIndex, 0, rowCount);
-			const auto toRow = std::clamp(rowIndex + cell.rowspan, 0, rowCount);
-			const auto fromColumn = std::clamp(cell.column, 0, columnCount);
-			const auto toColumn = std::clamp(
-				cell.column + cell.colspan,
-				0,
-				columnCount);
-			for (auto currentRow = fromRow; currentRow != toRow; ++currentRow) {
-				for (auto currentColumn = fromColumn;
-					currentColumn != toColumn;
-					++currentColumn) {
-					auto &slot = result[currentRow][currentColumn];
-					slot.cell = &cell;
-					slot.origin = (currentRow == rowIndex)
-						&& (currentColumn == cell.column);
-				}
-			}
-		}
-	}
-	return result;
-}
-
 [[nodiscard]] QRect ClipRectHorizontally(QRect rect, QRect clip) {
-	if (rect.isEmpty() || clip.isEmpty()) {
-		return QRect();
-	}
-	const auto left = std::max(rect.x(), clip.x());
-	const auto right = std::min(
-		rect.x() + rect.width(),
-		clip.x() + clip.width());
-	return QRect(
-		left,
-		rect.y(),
-		std::max(right - left, 0),
-		rect.height());
+	const auto result = iv_article_selection_clip(
+		{ rect.x(), rect.y(), rect.width(), rect.height() },
+		{ clip.x(), clip.y(), clip.width(), clip.height() });
+	return QRect(result.x, result.y, result.width, result.height);
 }
 
 [[nodiscard]] QRect VisibleTextRect(QRect textRect, QRect outerRect) {
@@ -170,40 +135,18 @@ void RefreshBlockSegmentRect(
 		}
 		return TextForMimeData::Rich(std::move(rich));
 	}
-	auto from = 0;
-	auto to = 0;
-	auto displayPosition = 0;
-	auto column = 0;
-	auto found = false;
 	const auto &text = block.codeText.text;
-	for (auto i = 0, count = int(text.size()); i != count; ++i) {
-		const auto ch = text[i];
-		const auto width = (ch == QChar::Tabulation)
-			? (kCodeTabColumns - (column % kCodeTabColumns))
-			: 1;
-		const auto nextDisplayPosition = displayPosition + width;
-		if (selection.to <= displayPosition) {
-			break;
-		}
-		if (selection.from < nextDisplayPosition
-			&& selection.to > displayPosition) {
-			if (!found) {
-				from = i;
-				found = true;
-			}
-			to = i + 1;
-		}
-		displayPosition = nextDisplayPosition;
-		if (Ui::Text::IsNewline(ch)) {
-			column = 0;
-		} else {
-			column += width;
-		}
-	}
-	if (!found || to <= from) {
+	const auto range = iv_article_selection_code_range(
+		text.utf16(),
+		text.size(),
+		{ selection.from, selection.to });
+	if (range.from >= range.till) {
 		return TextForMimeData();
 	}
-	auto rich = Ui::Text::Mid(block.codeText, from, to - from);
+	auto rich = Ui::Text::Mid(
+		block.codeText,
+		range.from,
+		range.till - range.from);
 	if (!rich.text.isEmpty()) {
 		rich.entities.push_back(EntityInText(
 			EntityType::Pre,
@@ -215,32 +158,72 @@ void RefreshBlockSegmentRect(
 	return TextForMimeData::Rich(std::move(rich));
 }
 
-[[nodiscard]] TextForMimeData CopyTextForTable(const LaidOutBlock &block) {
+[[nodiscard]] TextForMimeData CopyTable(
+		const LaidOutBlock &block,
+		Interval rows,
+		Interval columns,
+		bool whole) {
 	const auto rowCount = int(block.tableRows.size());
 	const auto columnCount = int(block.tableColumnWidths.size());
+	const auto bounds = [whole](Interval range, int limit) {
+		return whole ? Interval{ 0, limit } : Interval{
+			std::clamp(range.from, 0, limit),
+			std::clamp(range.till, 0, limit),
+		};
+	};
+	rows = bounds(rows, rowCount);
+	columns = bounds(columns, columnCount);
+	const auto height = std::size_t(std::max(rows.till - rows.from, 0));
+	const auto width = std::size_t(std::max(columns.till - columns.from, 0));
+	auto slots = std::vector<std::size_t>();
+	if ((!whole && (!width || !height))
+		|| (width && height > slots.max_size() / width)) {
+		return {};
+	}
+	slots.resize(height * width);
+	auto cells = std::vector<Cell>();
+	auto leaves = std::vector<const Ui::Text::String*>();
+	for (auto row = 0; row != rowCount; ++row) {
+		for (const auto &cell : block.tableRows[row].cells) {
+			cells.push_back({ row, cell.column, cell.rowspan, cell.colspan });
+			leaves.push_back(&cell.leaf);
+		}
+	}
+	const auto grid = iv_article_selection_table_copy(
+		rowCount,
+		columnCount,
+		cells.data(),
+		cells.size(),
+		rows,
+		columns,
+		whole,
+		slots.data());
 	auto result = TextForMimeData();
-	const auto grid = BuildTableCopyGrid(block);
-	if (!block.leaf.isEmpty()) {
+	if (whole && !block.leaf.isEmpty()) {
 		result.append(block.leaf.toTextForMimeData());
-		if (rowCount > 0 && columnCount > 0) {
+		if (grid.height > 0 && grid.width > 0) {
 			result.append(u"\n"_q);
 		}
 	}
-	for (auto rowIndex = 0; rowIndex != rowCount; ++rowIndex) {
-		if (rowIndex) {
+	auto slot = slots.begin();
+	for (auto row = 0; row != grid.height; ++row) {
+		if (row) {
 			result.append(u"\n"_q);
 		}
-		for (auto column = 0; column != columnCount; ++column) {
+		for (auto column = 0; column != grid.width; ++column) {
 			if (column) {
 				result.append(u"\t"_q);
 			}
-			const auto &slot = grid[rowIndex][column];
-			if (slot.origin && slot.cell) {
-				result.append(slot.cell->leaf.toTextForMimeData());
+			if (const auto id = *slot++) {
+				result.append(leaves[id - 1]->toTextForMimeData());
 			}
 		}
 	}
 	return result;
+}
+
+[[nodiscard]] TextForMimeData CopyTextForTable(const LaidOutBlock &block) {
+	return CopyTable(block, {}, {}, true);
 }
 
 [[nodiscard]] TextForMimeData CopyTextForTableRange(
@@ -249,38 +232,7 @@ void RefreshBlockSegmentRect(
 		int rowTill,
 		int columnFrom,
 		int columnTill) {
-	const auto rowCount = int(block.tableRows.size());
-	const auto columnCount = int(block.tableColumnWidths.size());
-	rowFrom = std::clamp(rowFrom, 0, rowCount);
-	rowTill = std::clamp(rowTill, 0, rowCount);
-	columnFrom = std::clamp(columnFrom, 0, columnCount);
-	columnTill = std::clamp(columnTill, 0, columnCount);
-	if (rowTill <= rowFrom || columnTill <= columnFrom) {
-		return TextForMimeData();
-	}
-	const auto grid = BuildTableCopyGrid(block);
-	auto result = TextForMimeData();
-	auto emitted = std::vector<const LaidOutTableCell*>();
-	for (auto rowIndex = rowFrom; rowIndex != rowTill; ++rowIndex) {
-		if (rowIndex != rowFrom) {
-			result.append(u"\n"_q);
-		}
-		for (auto column = columnFrom; column != columnTill; ++column) {
-			if (column != columnFrom) {
-				result.append(u"\t"_q);
-			}
-			const auto &slot = grid[rowIndex][column];
-			if (slot.cell
-				&& (std::find(
-					emitted.begin(),
-					emitted.end(),
-					slot.cell) == emitted.end())) {
-				result.append(slot.cell->leaf.toTextForMimeData());
-				emitted.push_back(slot.cell);
-			}
-		}
-	}
-	return result;
+	return CopyTable(block, { rowFrom, rowTill }, { columnFrom, columnTill }, false);
 }
 
 [[nodiscard]] TextForMimeData CopyTextForMediaBlock(
@@ -422,54 +374,36 @@ struct TableEndpointCell {
 	};
 }
 
+[[nodiscard]] Interval SegmentInterval(
+		const SelectableSegment &segment,
+		MarkdownArticleSelection selection) {
+	const auto input = Segment{ segment.index, SegmentLength(segment) };
+	auto result = Interval();
+	iv_article_selection_intervals(
+		BridgeSelection(selection),
+		&input,
+		1,
+		&result);
+	return result;
+}
+
 [[nodiscard]] std::optional<TextSelection> BaseTextSelectionForSegment(
 		const SelectableSegment &segment,
 		MarkdownArticleSelection selection) {
-	if (selection.empty() || !segment.isTextLeaf()) {
+	if (!segment.isTextLeaf()) {
 		return std::nullopt;
 	}
-	selection = NormalizeSelection(selection);
-	if (selection.empty()
-		|| selection.from.segment > segment.index
-		|| selection.to.segment < segment.index) {
-		return std::nullopt;
-	}
-	auto from = 0;
-	auto to = SegmentLength(segment);
-	if (selection.from.segment == segment.index) {
-		from = selection.from.offset;
-	}
-	if (selection.to.segment == segment.index) {
-		to = selection.to.offset;
-	}
-	from = std::clamp(from, 0, SegmentLength(segment));
-	to = std::clamp(to, 0, SegmentLength(segment));
-	if (from >= to) {
-		return std::nullopt;
-	}
-	return TextSelection(uint16(from), uint16(to));
+	const auto range = SegmentInterval(segment, selection);
+	return (range.from < range.till)
+		? std::make_optional(TextSelection(uint16(range.from), uint16(range.till)))
+		: std::nullopt;
 }
 
 [[nodiscard]] bool RangeSelectsWholeSegment(
 		const SelectableSegment &segment,
 		MarkdownArticleSelection selection) {
-	selection = NormalizeSelection(selection);
-	if (selection.empty()
-		|| selection.from.segment > segment.index
-		|| selection.to.segment < segment.index) {
-		return false;
-	}
-	auto from = 0;
-	auto to = SegmentLength(segment);
-	if (selection.from.segment == segment.index) {
-		from = selection.from.offset;
-	}
-	if (selection.to.segment == segment.index) {
-		to = selection.to.offset;
-	}
-	from = std::clamp(from, 0, SegmentLength(segment));
-	to = std::clamp(to, 0, SegmentLength(segment));
-	return (from < to);
+	const auto range = SegmentInterval(segment, selection);
+	return range.from < range.till;
 }
 
 struct RichPageSliceEndpoint {
@@ -477,16 +411,6 @@ struct RichPageSliceEndpoint {
 	int listItem = -1;
 	std::optional<PreparedEditLeafSource> trimLeaf;
 };
-
-[[nodiscard]] bool SegmentContributesToSelection(
-		const SelectableSegment &segment,
-		MarkdownArticleSelection selection) {
-	if (segment.isTextLeaf()) {
-		const auto text = BaseTextSelectionForSegment(segment, selection);
-		return text && !text->empty();
-	}
-	return RangeSelectsWholeSegment(segment, selection);
-}
 
 [[nodiscard]] auto ResolveRichPageSliceEndpoint(
 		const RichPage &page,
@@ -565,14 +489,18 @@ struct RichPageSliceEndpoint {
 }
 
 void ApplyRichPageSliceStartTrim(TextWithEntities *target, int offset) {
-	const auto from = std::clamp(offset, 0, int(target->text.size()));
+	const auto from = iv_article_selection_trim(
+		{ offset, 0 },
+		int(target->text.size())).from;
 	if (from > 0) {
 		*target = Ui::Text::Mid(*target, from);
 	}
 }
 
 void ApplyRichPageSliceEndTrim(TextWithEntities *target, int offset) {
-	const auto to = std::clamp(offset, 0, int(target->text.size()));
+	const auto to = iv_article_selection_trim(
+		{ 0, offset },
+		int(target->text.size())).till;
 	if (to < int(target->text.size())) {
 		*target = Ui::Text::Mid(*target, 0, to);
 	}
@@ -877,24 +805,16 @@ void ApplyRichPageSliceEndTrim(TextWithEntities *target, int offset) {
 int CompareSelectionPositions(
 		MarkdownArticleSelectionPosition a,
 		MarkdownArticleSelectionPosition b) {
-	if (a.segment != b.segment) {
-		return (a.segment < b.segment) ? -1 : 1;
-	}
-	if (a.offset != b.offset) {
-		return (a.offset < b.offset) ? -1 : 1;
-	}
-	return 0;
+	return iv_article_selection_compare(BridgePosition(a), BridgePosition(b));
 }
 
 MarkdownArticleSelection NormalizeSelection(
 		MarkdownArticleSelection selection) {
-	if (selection.empty()) {
-		return {};
-	}
-	if (CompareSelectionPositions(selection.from, selection.to) > 0) {
-		std::swap(selection.from, selection.to);
-	}
-	return selection;
+	const auto result = iv_article_selection_normalize(BridgeSelection(selection));
+	return {
+		{ result.from.segment, result.from.offset },
+		{ result.to.segment, result.to.offset },
+	};
 }
 
 MarkdownArticleSelectionEndpoint MakeSelectionEndpoint(
@@ -1426,8 +1346,9 @@ PaintSearchSegmentRanges PaintSearchRangesForSegmentIndex(
 		} else if (match.segment != index) {
 			continue;
 		}
-		const auto from = std::clamp(match.from, 0, length);
-		const auto to = std::clamp(match.to, 0, length);
+		const auto [from, to] = iv_article_selection_trim(
+			{ match.from, match.to },
+			length);
 		if (from >= to) {
 			continue;
 		}
@@ -1584,11 +1505,33 @@ std::vector<RichPage::Block> RichPageBlocksForSelectedSegments(
 	if (selection.empty() || page.blocks.empty()) {
 		return {};
 	}
+	const auto first = selection.from.segment;
+	const auto last = std::min(selection.to.segment, int(segments.size()) - 1);
+	if (first > last) {
+		return {};
+	}
+	auto inputs = std::vector<Segment>();
+	inputs.reserve(last - first + 1);
+	for (auto i = first; i <= last; ++i) {
+		inputs.push_back({ segments[i].index, SegmentLength(segments[i]) });
+	}
+	auto intervals = std::vector<Interval>(inputs.size());
+	iv_article_selection_intervals(
+		BridgeSelection(selection),
+		inputs.data(),
+		inputs.size(),
+		intervals.data());
+	const auto contributes = [&](int i) {
+		const auto range = intervals[i - first];
+		return (range.from < range.till)
+			&& (!segments[i].isTextLeaf()
+				|| !TextSelection(uint16(range.from), uint16(range.till)).empty());
+	};
 	auto start = std::optional<RichPageSliceEndpoint>();
 	auto startSegment = -1;
-	for (auto i = selection.from.segment; i <= selection.to.segment; ++i) {
+	for (auto i = first; i <= last; ++i) {
 		const auto segment = FindSegment(&segments, i);
-		if (!segment || !SegmentContributesToSelection(*segment, selection)) {
+		if (!contributes(i)) {
 			continue;
 		}
 		if (auto resolved = ResolveRichPageSliceEndpoint(page, *segment)) {
@@ -1599,9 +1542,9 @@ std::vector<RichPage::Block> RichPageBlocksForSelectedSegments(
 	}
 	auto end = std::optional<RichPageSliceEndpoint>();
 	auto endSegment = -1;
-	for (auto i = selection.to.segment; i >= selection.from.segment; --i) {
+	for (auto i = last; i >= first; --i) {
 		const auto segment = FindSegment(&segments, i);
-		if (!segment || !SegmentContributesToSelection(*segment, selection)) {
+		if (!contributes(i)) {
 			continue;
 		}
 		if (auto resolved = ResolveRichPageSliceEndpoint(page, *segment)) {
@@ -1633,9 +1576,13 @@ std::vector<RichPage::Block> RichPageBlocksForSelectedSegments(
 		: nullptr;
 	if (startTarget && startTarget == endTarget) {
 		const auto size = int(startTarget->text.size());
-		const auto from = std::clamp(selection.from.offset, 0, size);
-		const auto to = std::clamp(selection.to.offset, from, size);
-		*startTarget = Ui::Text::Mid(*startTarget, from, to - from);
+		const auto range = iv_article_selection_trim(
+			{ selection.from.offset, selection.to.offset },
+			size);
+		*startTarget = Ui::Text::Mid(
+			*startTarget,
+			range.from,
+			std::max(range.till - range.from, 0));
 	} else {
 		if (startTarget) {
 			ApplyRichPageSliceStartTrim(startTarget, selection.from.offset);

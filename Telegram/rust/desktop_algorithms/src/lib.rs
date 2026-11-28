@@ -24,6 +24,7 @@ mod inline_bot_layout;
 mod inline_bot_panel;
 mod inline_bot_result;
 mod inline_bot_storage;
+mod iv_article_selection;
 mod iv_lists;
 mod iv_markdown_math;
 mod iv_markdown_validation;
