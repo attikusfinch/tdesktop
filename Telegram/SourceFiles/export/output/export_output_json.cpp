@@ -416,80 +416,60 @@ QByteArray SerializeRichButtonAction(
 		Context &context,
 		const Data::InlineButtonAction &action) {
 	using Type = Data::InlineButtonAction::Type;
-	auto values = std::vector<std::pair<QByteArray, QByteArray>>{
-		{
-			"type",
-			SerializeString(Data::InlineButtonAction::TypeToString(action)),
-		},
-	};
-	{
-		context.nesting.push_back(Context::kObject);
-		const auto guard = gsl::finally([&] {
-			context.nesting.pop_back();
-		});
-		switch (action.type) {
-		case Type::Url:
-		case Type::WebView:
-			values.emplace_back("url", SerializeString(action.url));
-			break;
-		case Type::Auth:
-			values.emplace_back("url", SerializeString(action.url));
-			if (action.forwardText) {
-				values.emplace_back(
-					"forward_text",
-					SerializeString(*action.forwardText));
+	const auto type = Data::InlineButtonAction::TypeToString(action);
+	auto callback = QByteArray();
+	auto text = &action.url;
+	auto peerNames = std::vector<QByteArray>();
+	switch (action.type) {
+	case Type::Callback:
+	case Type::CallbackWithPassword:
+		callback = action.callbackData.toBase64(
+			QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals);
+		text = &callback;
+		break;
+	case Type::SwitchInline:
+	case Type::SwitchInlineSame:
+		text = &action.query;
+		if (action.peerTypes) {
+			peerNames.reserve(action.peerTypes->size());
+			for (const auto peer : *action.peerTypes) {
+				peerNames.push_back(Data::InlineButtonPeerTypeToString(peer));
 			}
-			values.emplace_back(
-				"button_id",
-				Data::NumberToString(action.buttonId));
-			break;
-		case Type::Callback:
-		case Type::CallbackWithPassword:
-			values.emplace_back(
-				"requires_password",
-				SerializeRichBool(action.requiresPassword));
-			values.emplace_back(
-				"dataBase64",
-				SerializeString(action.callbackData.toBase64(
-					QByteArray::Base64UrlEncoding
-					| QByteArray::OmitTrailingEquals)));
-			values.emplace_back("data", SerializeString({}));
-			break;
-		case Type::Game:
-		case Type::Buy:
-		case Type::Disabled:
-			break;
-		case Type::SwitchInline:
-		case Type::SwitchInlineSame:
-			values.emplace_back("query", SerializeString(action.query));
-			values.emplace_back(
-				"same_peer",
-				SerializeRichBool(action.samePeer));
-			if (action.peerTypes) {
-				values.emplace_back(
-					"peer_types",
-					SerializeRichArray(
-						context,
-						*action.peerTypes,
-						[](Data::InlineButtonPeerType type) {
-							return SerializeString(
-								Data::InlineButtonPeerTypeToString(type));
-						}));
-			}
-			break;
-		case Type::UserProfile:
-			values.emplace_back(
-				"user_id",
-				SerializeRichNumberString(action.userId));
-			break;
-		case Type::CopyText:
-			values.emplace_back(
-				"copy_text",
-				SerializeString(action.copyText));
-			break;
 		}
+		break;
+	case Type::CopyText:
+		text = &action.copyText;
+		break;
+	default:
+		break;
 	}
-	return SerializeObject(context, values);
+	auto peers = std::vector<details::JsonBytes>();
+	peers.reserve(peerNames.size());
+	for (const auto &name : peerNames) {
+		peers.push_back(BorrowJsonBytes(name));
+	}
+	const auto input = details::JsonButtonAction{
+		.type = BorrowJsonBytes(type),
+		.text = BorrowJsonBytes(*text),
+		.forwardText = action.forwardText
+			? BorrowJsonBytes(*action.forwardText)
+			: details::JsonBytes{},
+		.peers = peers.data(),
+		.peerCount = peers.size(),
+		.userId = action.userId,
+		.buttonId = action.buttonId,
+		.hasForwardText = std::uint8_t(action.forwardText.has_value()),
+		.hasPeerTypes = std::uint8_t(action.peerTypes.has_value()),
+		.requiresPassword = std::uint8_t(action.requiresPassword),
+		.samePeer = std::uint8_t(action.samePeer),
+	};
+	auto result = QByteArray();
+	details::desktop_export_json_button_action(
+		&input,
+		context.nesting.size(),
+		WriteExportJson,
+		&result);
+	return result;
 }
 
 struct RichTextInput {
@@ -641,16 +621,6 @@ QByteArray SerializeRichCaption(
 	return SerializeObject(context.json, values);
 }
 
-QByteArray RichTaskStateToString(Data::RichTaskState state) {
-	using State = Data::RichTaskState;
-	switch (state) {
-	case State::None: return "none";
-	case State::Unchecked: return "unchecked";
-	case State::Checked: return "checked";
-	}
-	Unexpected("State in RichTaskState.");
-}
-
 QByteArray RichListKindToString(Data::RichListKind kind) {
 	using Kind = Data::RichListKind;
 	switch (kind) {
@@ -660,15 +630,6 @@ QByteArray RichListKindToString(Data::RichListKind kind) {
 	Unexpected("Kind in RichListKind.");
 }
 
-QByteArray RichListItemContentToString(Data::RichListItemContent content) {
-	using Content = Data::RichListItemContent;
-	switch (content) {
-	case Content::Text: return "text";
-	case Content::Blocks: return "blocks";
-	}
-	Unexpected("Content in RichListItemContent.");
-}
-
 QByteArray RichQuoteContentToString(Data::RichQuoteContent content) {
 	using Content = Data::RichQuoteContent;
 	switch (content) {
@@ -676,27 +637,6 @@ QByteArray RichQuoteContentToString(Data::RichQuoteContent content) {
 	case Content::Blocks: return "blocks";
 	}
 	Unexpected("Content in RichQuoteContent.");
-}
-
-QByteArray RichTableAlignmentToString(Data::RichTableAlignment alignment) {
-	using Alignment = Data::RichTableAlignment;
-	switch (alignment) {
-	case Alignment::Left: return "left";
-	case Alignment::Center: return "center";
-	case Alignment::Right: return "right";
-	}
-	Unexpected("Alignment in RichTableAlignment.");
-}
-
-QByteArray RichTableVerticalAlignmentToString(
-		Data::RichTableVerticalAlignment alignment) {
-	using Alignment = Data::RichTableVerticalAlignment;
-	switch (alignment) {
-	case Alignment::Top: return "top";
-	case Alignment::Middle: return "middle";
-	case Alignment::Bottom: return "bottom";
-	}
-	Unexpected("Alignment in RichTableVerticalAlignment.");
 }
 
 QByteArray RichChannelSourceToString(Data::RichChannel::Source source) {
@@ -732,133 +672,110 @@ QByteArray SerializeRichBlocks(
 		RichSerializeContext &context,
 		const std::vector<Data::RichBlock> &data);
 
-QByteArray SerializeRichListItem(
-		RichSerializeContext &context,
-		const Data::RichListItem &data) {
-	using Content = Data::RichListItemContent;
-	auto values = std::vector<std::pair<QByteArray, QByteArray>>{
-		{
-			"task_state",
-			SerializeString(RichTaskStateToString(data.taskState)),
-		},
-		{
-			"content",
-			SerializeString(RichListItemContentToString(data.content)),
-		},
-	};
-	{
-		context.json.nesting.push_back(Context::kObject);
-		const auto guard = gsl::finally([&] {
-			context.json.nesting.pop_back();
-		});
-		switch (data.content) {
-		case Content::Text:
-			if (data.text) {
-				values.emplace_back(
-					"text",
-					SerializeRichText(context, *data.text));
-			} else {
-				values.emplace_back(
-					"text",
-					SerializeRichText(context, Data::RichText()));
-			}
-			break;
-		case Content::Blocks:
-			values.emplace_back(
-				"blocks",
-				SerializeRichBlocks(context, data.blocks));
-			break;
-		}
-	}
-	if (data.num) {
-		values.emplace_back("num", SerializeString(*data.num));
-	}
-	if (data.value) {
-		values.emplace_back("value", Data::NumberToString(*data.value));
-	}
-	if (data.type) {
-		values.emplace_back("item_type", SerializeString(*data.type));
-	}
-	return SerializeObject(context.json, values);
-}
-
 QByteArray SerializeRichListItems(
 		RichSerializeContext &context,
 		const std::vector<Data::RichListItem> &data) {
-	return SerializeRichArray(
-		context.json,
-		data,
-		[&](const Data::RichListItem &item) {
-			return SerializeRichListItem(context, item);
-		});
-}
-
-QByteArray SerializeRichTableCell(
-		RichSerializeContext &context,
-		const Data::RichTableCell &data) {
-	auto values = std::vector<std::pair<QByteArray, QByteArray>>();
-	if (data.text) {
-		context.json.nesting.push_back(Context::kObject);
-		const auto guard = gsl::finally([&] {
-			context.json.nesting.pop_back();
-		});
-		values.emplace_back(
-			"text",
-			SerializeRichText(context, *data.text));
-	}
-	if (data.colspan) {
-		values.emplace_back("colspan", Data::NumberToString(*data.colspan));
-	}
-	if (data.rowspan) {
-		values.emplace_back("rowspan", Data::NumberToString(*data.rowspan));
-	}
-	values.emplace_back("header", SerializeRichBool(data.header));
-	values.emplace_back(
-		"align",
-		SerializeString(RichTableAlignmentToString(data.alignment)));
-	values.emplace_back(
-		"vertical_align",
-		SerializeString(RichTableVerticalAlignmentToString(
-			data.verticalAlignment)));
-	return SerializeObject(context.json, values);
-}
-
-QByteArray SerializeRichTableCells(
-		RichSerializeContext &context,
-		const std::vector<Data::RichTableCell> &data) {
-	return SerializeRichArray(
-		context.json,
-		data,
-		[&](const Data::RichTableCell &cell) {
-			return SerializeRichTableCell(context, cell);
-		});
-}
-
-QByteArray SerializeRichTableRow(
-		RichSerializeContext &context,
-		const Data::RichTableRow &data) {
-	auto cells = QByteArray();
+	using Content = Data::RichListItemContent;
+	const auto empty = Data::RichText();
+	const auto borrowOptional = [](const std::optional<QByteArray> &value) {
+		return !value
+			? details::JsonBytes{}
+			: value->isEmpty()
+			? details::JsonBytes{ "", 0 }
+			: BorrowJsonBytes(*value);
+	};
+	auto contents = std::vector<QByteArray>();
+	auto items = std::vector<details::JsonRichListItem>();
+	contents.reserve(data.size());
+	items.reserve(data.size());
 	{
-		context.json.nesting.push_back(Context::kObject);
-		const auto guard = gsl::finally([&] {
+		context.json.nesting.push_back(Context::kArray);
+		const auto arrayGuard = gsl::finally([&] {
 			context.json.nesting.pop_back();
 		});
-		cells = SerializeRichTableCells(context, data.cells);
+		context.json.nesting.push_back(Context::kObject);
+		const auto objectGuard = gsl::finally([&] {
+			context.json.nesting.pop_back();
+		});
+		for (const auto &item : data) {
+			const auto blocks = (item.content == Content::Blocks);
+			const auto &content = contents.emplace_back(blocks
+				? SerializeRichBlocks(context, item.blocks)
+				: SerializeRichText(context, item.text ? *item.text : empty));
+			items.push_back({
+				.content = BorrowJsonBytes(content),
+				.num = borrowOptional(item.num),
+				.itemType = borrowOptional(item.type),
+				.value = item.value.value_or(0),
+				.taskState = std::uint8_t(item.taskState),
+				.hasBlocks = std::uint8_t(blocks),
+				.hasValue = std::uint8_t(item.value.has_value()),
+			});
+		}
 	}
-	return SerializeObject(context.json, {
-		{ "cells", cells },
-	});
+	auto result = QByteArray();
+	details::desktop_export_json_list_items(
+		items.data(),
+		items.size(),
+		context.json.nesting.size(),
+		WriteExportJson,
+		&result);
+	return result;
 }
 
 QByteArray SerializeRichTableRows(
 		RichSerializeContext &context,
 		const std::vector<Data::RichTableRow> &data) {
-	return SerializeRichArray(
-		context.json,
-		data,
-		[&](const Data::RichTableRow &row) {
-			return SerializeRichTableRow(context, row);
+	auto rowSizes = std::vector<std::size_t>();
+	rowSizes.reserve(data.size());
+	auto cellCount = std::size_t(0);
+	for (const auto &row : data) {
+		rowSizes.push_back(row.cells.size());
+		cellCount += row.cells.size();
+	}
+	auto texts = std::vector<QByteArray>();
+	auto cells = std::vector<details::JsonTableCell>();
+	texts.reserve(cellCount);
+	cells.reserve(cellCount);
+	auto &nesting = context.json.nesting;
+	const auto depth = nesting.size();
+	{
+		nesting.insert(nesting.end(), {
+			Context::kArray,
+			Context::kObject,
+			Context::kArray,
+			Context::kObject,
 		});
+		const auto guard = gsl::finally([&] { nesting.resize(depth); });
+		for (const auto &row : data) {
+			for (const auto &cell : row.cells) {
+				const auto text = cell.text
+					? BorrowJsonBytes(texts.emplace_back(
+						SerializeRichText(context, *cell.text)))
+					: details::JsonBytes{};
+				cells.push_back({
+					.text = text,
+					.colspan = cell.colspan.value_or(0),
+					.rowspan = cell.rowspan.value_or(0),
+					.hasColspan = cell.colspan.has_value(),
+					.hasRowspan = cell.rowspan.has_value(),
+					.header = cell.header,
+					.alignment = std::uint8_t(cell.alignment),
+					.verticalAlignment = std::uint8_t(cell.verticalAlignment),
+				});
+			}
+		}
+	}
+	auto result = QByteArray();
+	details::desktop_export_json_table_rows(
+		rowSizes.data(),
+		rowSizes.size(),
+		cells.data(),
+		cells.size(),
+		depth,
+		WriteExportJson,
+		&result);
+	return result;
 }
 
 QByteArray SerializeRichRelatedArticle(

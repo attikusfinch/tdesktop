@@ -69,6 +69,41 @@ enum class JsonRichKind : std::uint8_t {
 	Button = 31,
 };
 
+struct JsonButtonAction {
+	JsonBytes type;
+	JsonBytes text;
+	JsonBytes forwardText;
+	const JsonBytes *peers;
+	std::size_t peerCount;
+	std::uint64_t userId;
+	std::int32_t buttonId;
+	std::uint8_t hasForwardText;
+	std::uint8_t hasPeerTypes;
+	std::uint8_t requiresPassword;
+	std::uint8_t samePeer;
+};
+
+struct JsonRichListItem {
+	JsonBytes content;
+	JsonBytes num;
+	JsonBytes itemType;
+	std::int32_t value;
+	std::uint8_t taskState;
+	std::uint8_t hasBlocks;
+	std::uint8_t hasValue;
+};
+
+struct JsonTableCell {
+	JsonBytes text;
+	std::int32_t colspan;
+	std::int32_t rowspan;
+	std::uint8_t hasColspan;
+	std::uint8_t hasRowspan;
+	std::uint8_t header;
+	std::uint8_t alignment;
+	std::uint8_t verticalAlignment;
+};
+
 struct JsonRichNode {
 	JsonBytes text;
 	JsonBytes additional;
@@ -123,6 +158,25 @@ void desktop_export_json_rich_text(
 	std::uint64_t extraCount,
 	std::uint64_t depth,
 	std::uint8_t omitType,
+	JsonWrite write,
+	void *context);
+void desktop_export_json_button_action(
+	const JsonButtonAction *action,
+	std::size_t depth,
+	JsonWrite write,
+	void *context) noexcept;
+void desktop_export_json_list_items(
+	const JsonRichListItem *items,
+	std::size_t count,
+	std::size_t depth,
+	JsonWrite write,
+	void *context) noexcept;
+void desktop_export_json_table_rows(
+	const std::size_t *rowSizes,
+	std::size_t rowCount,
+	const JsonTableCell *cells,
+	std::size_t cellCount,
+	std::size_t depth,
 	JsonWrite write,
 	void *context);
 void desktop_export_json_item_start(
