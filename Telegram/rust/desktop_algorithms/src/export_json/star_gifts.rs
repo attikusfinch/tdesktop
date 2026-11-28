@@ -1,7 +1,8 @@
 use std::borrow::Cow;
 use std::ffi::c_void;
 
-use super::{append_string, borrow, Bytes, Field};
+use super::action_fields::{boolean, number, raw, write_fields, ActionField, WriteFields};
+use super::{append_string, borrow, Bytes};
 
 #[repr(C)]
 pub struct ActionPrice {
@@ -31,39 +32,6 @@ pub struct SuggestedPostApproval {
     comment: Bytes,
     scheduled_date: i64,
     rejected: u8,
-}
-
-type WriteFields = extern "C" fn(*mut c_void, *const Field, usize);
-type ActionField<'a> = (&'static [u8], Cow<'a, [u8]>);
-
-fn borrowed(value: &[u8]) -> Bytes {
-    Bytes {
-        data: value.as_ptr(),
-        size: value.len(),
-    }
-}
-
-fn write_fields(fields: &[ActionField<'_>], write: WriteFields, context: *mut c_void) {
-    let fields: Vec<_> = fields
-        .iter()
-        .map(|(key, value)| Field {
-            key: borrowed(key),
-            value: borrowed(value),
-        })
-        .collect();
-    write(context, fields.as_ptr(), fields.len());
-}
-
-fn raw(value: &[u8]) -> Cow<'_, [u8]> {
-    Cow::Borrowed(value)
-}
-
-fn boolean(value: u8) -> Cow<'static, [u8]> {
-    raw(if value != 0 { b"true" } else { b"false" })
-}
-
-fn number(value: impl ToString) -> Cow<'static, [u8]> {
-    Cow::Owned(value.to_string().into_bytes())
 }
 
 fn price_fields(price: &ActionPrice) -> [ActionField<'static>; 3] {

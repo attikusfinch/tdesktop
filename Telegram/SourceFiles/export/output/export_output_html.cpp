@@ -4095,32 +4095,21 @@ auto HtmlWriter::Wrap::pushMessage(
 			+ QByteArray::number(data.stars)
 			+ " Telegram Stars.";
 	}, [&](const ActionPaidMessagesRefunded &data) {
-		auto result = message.out
-			? ("You refunded "
-				+ QString::number(data.stars).toUtf8()
-				+ " Stars for "
-				+ QString::number(data.messages).toUtf8()
-				+ " messages to "
-				+ peers.wrapPeerName(dialog.peerId))
-			: (peers.wrapPeerName(dialog.peerId)
-				+ " refunded "
-				+ QString::number(data.stars).toUtf8()
-				+ " Stars for "
-				+ QString::number(data.messages).toUtf8()
-				+ " messages to you");
+		auto result = QByteArray();
+		HtmlRust::tg_export_html_paid_messages_refunded({
+			.peer = peers.wrapPeerName(dialog.peerId),
+			.stars = QString::number(data.stars).toUtf8(),
+			.messages = QString::number(data.messages).toUtf8(),
+			.out = message.out,
+		}, &result, WriteHtmlBytes);
 		return result;
 	}, [&](const ActionPaidMessagesPrice &data) {
-		if (isChannel) {
-			auto result = !data.broadcastAllowed
-				? "Direct messages were disabled."
-				: ("Price per direct message changed to "
-					+ QString::number(data.stars).toUtf8()
-					+ " Telegram Stars.");
-			return result;
-		}
-		auto result = "Price per message changed to "
-			+ QString::number(data.stars).toUtf8()
-			+ " Telegram Stars.";
+		auto result = QByteArray();
+		HtmlRust::tg_export_html_paid_messages_price({
+			.stars = QString::number(data.stars).toUtf8(),
+			.channel = isChannel,
+			.broadcastAllowed = data.broadcastAllowed,
+		}, &result, WriteHtmlBytes);
 		return result;
 	}, [&](const ActionTodoCompletions &data) {
 		const auto reply = wrapReplyToLink("this todo list");
@@ -4154,34 +4143,35 @@ auto HtmlWriter::Wrap::pushMessage(
 	}, [&](const ActionPollDeleteAnswer &data) {
 		return formatPollAnswerAction(data.option, false);
 	}, [&](const ActionSuggestedPostApproval &data) {
-		return serviceFrom
-			+ (data.rejected ? " rejected " : " approved ")
-			+ "your suggested post"
-			+ (data.price
-				? (", for "
-					+ QString::number(data.price.value()).toUtf8()
-					+ (data.price.ton() ? " TON" : " stars"))
-				: "")
-			+ (data.scheduleDate
-				? (", "
-					+ FormatDateText(data.scheduleDate)
-					+ " at "
-					+ FormatTimeText(data.scheduleDate))
-				: "")
-			+ (data.rejectComment.isEmpty()
-				? "."
-				: (", with comment: &quot;"
-					+ SerializeString(data.rejectComment)
-					+ "&quot;"));
+		const auto scheduled = (data.scheduleDate != 0);
+		auto result = QByteArray();
+		HtmlRust::tg_export_html_suggested_post_approval({
+			.from = serviceFrom,
+			.price = data.price
+				? QString::number(data.price.value()).toUtf8()
+				: QByteArray(),
+			.date = scheduled ? FormatDateText(data.scheduleDate) : QByteArray(),
+			.time = scheduled ? FormatTimeText(data.scheduleDate) : QByteArray(),
+			.comment = data.rejectComment,
+			.rejected = data.rejected,
+			.ton = data.price.ton(),
+			.scheduled = scheduled,
+		}, &result, WriteHtmlBytes);
+		return result;
 	}, [&](const ActionSuggestedPostSuccess &data) {
-		return "The paid post was shown for 24 hours and "
-			+ QString::number(data.price.value()).toUtf8()
-			+ (data.price.ton() ? " TON" : " stars")
-			+ " were transferred to the channel.";
+		auto result = QByteArray();
+		HtmlRust::tg_export_html_suggested_post_success({
+			.price = QString::number(data.price.value()).toUtf8(),
+			.ton = data.price.ton(),
+		}, &result, WriteHtmlBytes);
+		return result;
 	}, [&](const ActionSuggestedPostRefund &data) {
-		return QByteArray() + (data.payerInitiated
-			? "The user refunded the payment, post was deleted."
-			: "The admin deleted the post early, the payment was refunded.");
+		auto result = QByteArray();
+		HtmlRust::tg_export_html_suggested_post_refund(
+			data.payerInitiated,
+			&result,
+			WriteHtmlBytes);
+		return result;
 	}, [&](const ActionSuggestBirthday &data) {
 		return serviceFrom
 			+ " suggests to add a date of birth: "
@@ -4229,54 +4219,43 @@ auto HtmlWriter::Wrap::pushMessage(
 			+ peers.wrapUserName(data.botId);
 	}, [&](const ActionGramTransfer &data) {
 		const auto amount = FormatGramsAmount(data.amount);
-		const auto address = data.peerAddress.isEmpty()
-			? QByteArray()
-			: (" (" + SerializeString(data.peerAddress) + ")");
 		// td_export can't see PeerData::isNotificationsUser(), same ids.
 		const auto hidden = (dialog.peerId == peerFromUser(333000))
 			|| (dialog.peerId == peerFromUser(777000));
-		const auto sender = hidden ? QByteArray("Someone") : serviceFrom;
-		auto result = message.out
-			? ("You sent "
-				+ amount
-				+ " to "
-				+ peers.wrapPeerName(dialog.peerId)
-				+ address)
-			: !data.onrampProviderName.isEmpty()
-			? ("You topped up "
-				+ amount
-				+ " via "
-				+ SerializeString(data.onrampProviderName)
-				+ address)
-			: (sender + address + " sent you " + amount);
-		if (!data.transactionId.isEmpty()) {
-			result += ", transaction "
-				+ SerializeString(data.transactionId);
-		}
+		const auto peer = message.out
+			? peers.wrapPeerName(dialog.peerId)
+			: (hidden ? QByteArray("Someone") : serviceFrom);
+		auto encryptedOpen = QByteArray();
+		auto encryptedClose = QByteArray();
 		if (data.commentEncrypted) {
-			result += ", with an ";
-			result += pushTag("span", {
+			encryptedOpen = pushTag("span", {
 				{ "class", "gram_transfer_encrypted_comment" },
 				{ "data-encrypted-comment", data.comment },
 				{ "inline", QByteArray() },
 			});
-			result += "encrypted comment";
-			result += popTag();
-		} else if (!data.comment.isEmpty()) {
-			result += ", with comment: &laquo;"
-				+ SerializeString(data.comment)
-				+ "&raquo;";
+			encryptedClose = popTag();
 		}
+		auto result = QByteArray();
+		HtmlRust::tg_export_html_gram_transfer({
+			.amount = amount,
+			.peer = peer,
+			.address = data.peerAddress,
+			.provider = data.onrampProviderName,
+			.transactionId = data.transactionId,
+			.comment = data.comment,
+			.encryptedOpen = encryptedOpen,
+			.encryptedClose = encryptedClose,
+			.out = message.out,
+		}, &result, WriteHtmlBytes);
 		return result;
 	}, [&](const ActionWalletTonConnectRequest &data) {
-		const auto topic = data.topic.isEmpty()
-			? QByteArray()
-			: (" &laquo;" + SerializeString(data.topic) + "&raquo;");
-		return data.accepted
-			? ("You approved a TON Connect request" + topic + ".")
-			: data.declined
-			? ("You declined a TON Connect request" + topic + ".")
-			: ("You received a TON Connect request" + topic + ".");
+		auto result = QByteArray();
+		HtmlRust::tg_export_html_wallet_ton_connect_request({
+			.topic = data.topic,
+			.accepted = data.accepted,
+			.declined = data.declined,
+		}, &result, WriteHtmlBytes);
+		return result;
 	}, [&](const ActionNoPaidMessagesTokenUsed &data) {
 		return serviceFrom + " started a chat via a free messages link";
 	}, [&](const ActionBotInvite &data) {

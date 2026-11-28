@@ -1,3 +1,4 @@
+mod action_fields;
 mod articles;
 mod buttons;
 mod contacts;
@@ -14,6 +15,7 @@ mod sessions;
 mod star_gifts;
 mod story_slices;
 mod tables;
+mod wallet_actions;
 
 use std::ffi::c_void;
 use std::slice;
