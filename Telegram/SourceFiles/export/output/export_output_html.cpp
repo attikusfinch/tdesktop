@@ -390,6 +390,19 @@ QByteArray HtmlContext::pushTag(
 	return result;
 }
 
+QByteArray HtmlContext::pushPageShell(const QByteArray &base) {
+	auto result = QByteArray();
+	HtmlRust::tg_export_html_open_page_shell(
+		base + "css/style.css",
+		base + "js/script.js",
+		&result,
+		WriteHtmlBytes);
+	_tags.push_back({ "html" });
+	_tags.push_back({ "body" });
+	_tags.push_back({ "div" });
+	return result;
+}
+
 QByteArray HtmlContext::pushRichButton(
 		const QByteArray &tag,
 		const HtmlRust::ButtonInput &input,
@@ -442,6 +455,57 @@ QByteArray HtmlContext::pushRichTable(bool bordered, bool striped, bool compact)
 
 void HtmlContext::pushRichTableCell(bool header) {
 	_tags.push_back({ QByteArray(header ? "th" : "td") });
+}
+
+QByteArray HtmlContext::pushRichQuote(bool pullquote, bool blocks) {
+	auto result = QByteArray();
+	HtmlRust::tg_export_html_open_rich_quote(
+		pullquote,
+		blocks,
+		_tags.size(),
+		&result,
+		WriteHtmlBytes);
+	_tags.push_back({ pullquote ? "aside" : "blockquote" });
+	_tags.push_back({ "div" });
+	return result;
+}
+
+QByteArray HtmlContext::pushRichDetails(bool open) {
+	auto result = QByteArray();
+	HtmlRust::tg_export_html_open_rich_details(
+		open,
+		_tags.size(),
+		&result,
+		WriteHtmlBytes);
+	_tags.push_back({ "details" });
+	_tags.push_back({ "summary" });
+	return result;
+}
+
+QByteArray HtmlContext::pushRichList(const HtmlRust::ListInput &input) {
+	auto result = QByteArray();
+	const auto tag = HtmlRust::tg_export_html_open_rich_list(
+		input,
+		_tags.size(),
+		&result,
+		WriteHtmlBytes);
+	_tags.push_back({ QByteArray(tag) });
+	return result;
+}
+
+QByteArray HtmlContext::pushRichListItem(
+		const HtmlRust::ListItemInput &input,
+		bool ordered) {
+	auto result = QByteArray();
+	const auto contentTag = HtmlRust::tg_export_html_open_rich_list_item(
+		input,
+		ordered,
+		_tags.size(),
+		&result,
+		WriteHtmlBytes);
+	_tags.push_back({ QByteArray("li") });
+	_tags.push_back({ QByteArray(contentTag), false });
+	return result;
 }
 
 QByteArray HtmlContext::popTag() {
@@ -625,7 +689,7 @@ private:
 	[[nodiscard]] QByteArray renderList(const Data::RichBlock &block);
 	[[nodiscard]] QByteArray renderListItem(
 		const Data::RichListItem &item,
-		const HtmlRust::ListItemPlan &plan);
+		bool ordered);
 	[[nodiscard]] QByteArray renderQuote(const Data::RichBlock &block);
 	[[nodiscard]] QByteArray renderDetails(const Data::RichBlock &block);
 	[[nodiscard]] QByteArray renderTable(const Data::RichBlock &block);
@@ -2608,54 +2672,24 @@ QByteArray RichHtmlRenderer::renderCode(const Data::RichBlock &block) {
 	return result;
 }
 
-QByteArray RichHtmlRenderer::renderList(const Data::RichBlock &block) {
-	using Content = Data::RichListItemContent;
-	using State = Data::RichTaskState;
+HtmlRust::Bytes OptionalListBytes(const std::optional<Data::Utf8String> &value) {
+	return !value ? HtmlRust::Bytes()
+		: value->isEmpty() ? HtmlRust::Bytes("")
+		: HtmlRust::Bytes(*value);
+}
 
+QByteArray RichHtmlRenderer::renderList(const Data::RichBlock &block) {
 	const auto ordered = (block.listKind == Data::RichListKind::Ordered);
-	auto items = std::vector<HtmlRust::ListItemInput>();
-	items.reserve(block.listItems.size());
-	for (const auto &item : block.listItems) {
-		items.push_back({
-			item.num && !item.num->isEmpty(),
-			item.content == Content::Blocks,
-			item.taskState != State::None,
-			item.taskState == State::Checked,
-		});
-	}
-	auto plans = std::vector<HtmlRust::ListItemPlan>(items.size());
-	auto plan = HtmlRust::ListPlan();
-	HtmlRust::tg_export_html_plan_list(
+	const auto &list = block.orderedList;
+	auto result = _context.pushRichList({
+		OptionalListBytes(list.type),
+		list.start.value_or(0),
 		ordered,
-		!block.orderedList.type
-			? HtmlRust::Bytes()
-			: block.orderedList.type->isEmpty()
-			? HtmlRust::Bytes("")
-			: HtmlRust::Bytes(*block.orderedList.type),
-		items.data(),
-		items.size(),
-		&plan,
-		plans.data());
-	auto attributes = RichBlockAttributes(
-		"rich_list",
-		plan.kind);
-	if (ordered) {
-		if (block.orderedList.reversed) {
-			attributes.emplace("reversed", QByteArray());
-		}
-		if (block.orderedList.start) {
-			attributes.emplace(
-				"start",
-				Data::NumberToString(*block.orderedList.start));
-		}
-		if (plan.typeAttribute) {
-			attributes.emplace(plan.typeAttribute, *block.orderedList.type);
-		}
-	}
-	auto result = _context.pushTag(plan.tag, std::move(attributes));
-	auto next = plans.begin();
+		list.reversed,
+		list.start.has_value(),
+	});
 	for (const auto &item : block.listItems) {
-		result += renderListItem(item, *next++);
+		result += renderListItem(item, ordered);
 	}
 	result += _context.popTag();
 	return result;
@@ -2663,44 +2697,19 @@ QByteArray RichHtmlRenderer::renderList(const Data::RichBlock &block) {
 
 QByteArray RichHtmlRenderer::renderListItem(
 		const Data::RichListItem &item,
-		const HtmlRust::ListItemPlan &plan) {
+		bool ordered) {
 	using Content = Data::RichListItemContent;
+	using State = Data::RichTaskState;
 
-	auto attributes = std::map<QByteArray, QByteArray>{
-		{ "class", plan.classes },
-		{ "data-rich-content", plan.contentKind },
-	};
-	if (item.num) {
-		attributes.emplace("data-num", *item.num);
-	}
-	if (item.type) {
-		attributes.emplace("data-item-type", *item.type);
-	}
-	if (item.value) {
-		attributes.emplace("value", Data::NumberToString(*item.value));
-	}
-	auto result = _context.pushTag("li", std::move(attributes));
-	if (plan.markerClass) {
-		auto markerAttributes = std::map<QByteArray, QByteArray>{
-			{ "class", plan.markerClass },
-			{ "inline", QByteArray() },
-		};
-		if (plan.ariaChecked) {
-			markerAttributes.emplace("aria-checked", plan.ariaChecked);
-			markerAttributes.emplace("role", "checkbox");
-		}
-		result += _context.pushTag("span", std::move(markerAttributes));
-		result += plan.taskGlyph
-			? QByteArray(plan.taskGlyph)
-			: SerializeString(*item.num);
-		result += _context.popTag();
-	}
-	result += _context.pushTag(
-		plan.contentTag,
-		{
-			{ "class", "rich_list_content" },
-			{ "inline", QByteArray() },
-		});
+	auto result = _context.pushRichListItem({
+		OptionalListBytes(item.num),
+		OptionalListBytes(item.type),
+		item.value.value_or(0),
+		item.value.has_value(),
+		item.content == Content::Blocks,
+		item.taskState != State::None,
+		item.taskState == State::Checked,
+	}, ordered);
 	switch (item.content) {
 	case Content::Text:
 		if (item.text) {
@@ -2719,20 +2728,9 @@ QByteArray RichHtmlRenderer::renderListItem(
 QByteArray RichHtmlRenderer::renderQuote(const Data::RichBlock &block) {
 	using Content = Data::RichQuoteContent;
 
-	const auto kind = block.pullquote
-		? QByteArray("pullquote")
-		: (block.quoteContent == Content::Blocks)
-		? QByteArray("quote-blocks")
-		: QByteArray("quote");
-	const auto classes = block.pullquote
-		? QByteArray("rich_quote rich_pullquote")
-		: QByteArray("rich_quote");
-	auto result = _context.pushTag(
-		block.pullquote ? QByteArray("aside") : QByteArray("blockquote"),
-		RichBlockAttributes(classes, kind));
-	result += _context.pushTag("div", {
-		{ "class", "rich_quote_body" },
-	});
+	auto result = _context.pushRichQuote(
+		block.pullquote,
+		block.quoteContent == Content::Blocks);
 	switch (block.quoteContent) {
 	case Content::Text:
 		result += renderText(block.text);
@@ -2755,12 +2753,7 @@ QByteArray RichHtmlRenderer::renderQuote(const Data::RichBlock &block) {
 }
 
 QByteArray RichHtmlRenderer::renderDetails(const Data::RichBlock &block) {
-	auto attributes = RichBlockAttributes("rich_details", "details");
-	if (block.open) {
-		attributes.emplace("open", QByteArray());
-	}
-	auto result = _context.pushTag("details", std::move(attributes));
-	result += _context.pushTag("summary", {});
+	auto result = _context.pushRichDetails(block.open);
 	result += renderText(block.text);
 	result += _context.popTag();
 	result += _context.pushTag("div", {
@@ -4952,36 +4945,7 @@ QString HtmlWriter::Wrap::relativePath(const Data::File &file) const {
 }
 
 QByteArray HtmlWriter::Wrap::composeStart() {
-	auto result = "<!DOCTYPE html>" + _context.pushTag("html");
-	result.append(pushTag("head"));
-	result.append(pushTag("meta", {
-		{ "charset", "utf-8" },
-		{ "empty", "" }
-	}));
-	result.append(pushTag("title", { { "inline", "" } }));
-	result.append("Exported Data");
-	result.append(popTag());
-	result.append(_context.pushTag("meta", {
-		{ "name", "viewport" },
-		{ "content", "width=device-width, initial-scale=1.0" },
-		{ "empty", "" }
-	}));
-	result.append(_context.pushTag("link", {
-		{ "href", _base + "css/style.css" },
-		{ "rel", "stylesheet" },
-		{ "empty", "" }
-	}));
-	result.append(_context.pushTag("script", {
-		{ "src", _base + "js/script.js" },
-		{ "type", "text/javascript" },
-	}));
-	result.append(_context.popTag());
-	result.append(popTag());
-	result.append(pushTag("body", {
-		{ "onload", "CheckLocation();" }
-	}));
-	result.append(pushDiv("page_wrap"));
-	return result;
+	return _context.pushPageShell(_base);
 }
 
 HtmlWriter::Wrap::~Wrap() {
