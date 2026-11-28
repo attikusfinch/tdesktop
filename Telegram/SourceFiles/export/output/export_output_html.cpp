@@ -3431,6 +3431,14 @@ QByteArray HtmlWriter::Wrap::pushListEntry(
 		info);
 }
 
+namespace {
+
+std::vector<HtmlRust::Bytes> MediaEntryDetails(const QByteArrayList &details) {
+	return { details.begin(), details.end() };
+}
+
+} // namespace
+
 QByteArray HtmlWriter::Wrap::pushStoriesListEntry(
 		const StoryData &story,
 		const QByteArray &name,
@@ -3439,112 +3447,50 @@ QByteArray HtmlWriter::Wrap::pushStoriesListEntry(
 		const std::vector<Data::TextPart> &caption,
 		const QString &internalLinksDomain,
 		const QString &link) {
-	auto result = pushDiv("entry clearfix");
-	if (!link.isEmpty()) {
-		result.append(pushTag("a", {
-			{ "class", "pull_left userpic_wrap" },
-			{ "href", relativePath(link).toUtf8() + "#allow_back" },
-		}));
-	} else {
-		result.append(pushDiv("pull_left userpic_wrap"));
-	}
-	if (!story.imageLink.isEmpty()) {
-		const auto sizeStyle = "width: "
-			+ Data::NumberToString(kStoryThumbWidth)
-			+ "px; height: "
-			+ Data::NumberToString(kStoryThumbHeight)
-			+ "px";
-		result.append(pushTag("img", {
-			{ "class", "story" },
-			{ "style", sizeStyle },
-			{ "src", relativePath(story.imageLink).toUtf8() },
-			{ "empty", "" }
-		}));
-	}
-	result.append(popTag());
-	result.append(pushDiv("body"));
-	if (!info.isEmpty()) {
-		result.append(pushDiv("pull_right info details"));
-		result.append(SerializeString(info));
-		result.append(popTag());
-	}
-	if (!name.isEmpty()) {
-		if (!link.isEmpty()) {
-			result.append(pushTag("a", {
-				{ "class", "block_link expanded" },
-				{ "href", relativePath(link).toUtf8() + "#allow_back" },
-			}));
-		}
-		result.append(pushDiv("name bold"));
-		result.append(SerializeString(name));
-		result.append(popTag());
-		if (!link.isEmpty()) {
-			result.append(popTag());
-		}
-	}
+	const auto hasLink = !link.isEmpty();
+	const auto hasImage = !story.imageLink.isEmpty();
+	const auto spans = MediaEntryDetails(details);
 	const auto text = caption.empty()
 		? QByteArray()
 		: FormatText(caption, internalLinksDomain, _base);
-	if (!text.isEmpty()) {
-		result.append(pushDiv("text"));
-		result.append(text);
-		result.append(popTag());
-	}
-	for (const auto &detail : details) {
-		result.append(pushDiv("details_entry details"));
-		result.append(SerializeString(detail));
-		result.append(popTag());
-	}
-	result.append(popTag());
-	result.append(popTag());
+	auto result = QByteArray();
+	HtmlRust::tg_export_html_story_entry_row({
+		{
+			hasLink ? relativePath(link).toUtf8() : QByteArray(),
+			name,
+			info,
+			spans.data(),
+			spans.size(),
+			std::size_t(indent().size()),
+			hasLink,
+		},
+		hasImage ? relativePath(story.imageLink).toUtf8() : QByteArray(),
+		text,
+		kStoryThumbWidth,
+		kStoryThumbHeight,
+		hasImage,
+	}, &result, WriteHtmlBytes);
 	return result;
 }
 
 QByteArray HtmlWriter::Wrap::pushAudioEntry(
-		const QByteArray &name,
+		const QByteArray &,
 		const QByteArray &info,
 		const QByteArrayList &details,
 		const QByteArray &duration,
 		const QString &link) {
-	auto result = pushDiv("entry clearfix");
-	if (!link.isEmpty()) {
-		result.append(pushTag("a", {
-			{ "class", "pull_left userpic_wrap" },
-			{ "href", relativePath(link).toUtf8() + "#allow_back" },
-		}));
-	} else {
-		result.append(pushDiv("pull_left userpic_wrap"));
-	}
-	result.append(pushDiv("userpic audio_icon"));
-	result.append(popTag());
-	result.append(popTag());
-	result.append(pushDiv("body"));
-	if (!duration.isEmpty()) {
-		result.append(pushDiv("pull_right info details"));
-		result.append(SerializeString(duration));
-		result.append(popTag());
-	}
-	if (!info.isEmpty()) {
-		if (!link.isEmpty()) {
-			result.append(pushTag("a", {
-				{ "class", "block_link expanded" },
-				{ "href", relativePath(link).toUtf8() + "#allow_back" },
-			}));
-		}
-		result.append(pushDiv("name bold"));
-		result.append(SerializeString(info));
-		result.append(popTag());
-		if (!link.isEmpty()) {
-			result.append(popTag());
-		}
-	}
-	for (const auto &detail : details) {
-		result.append(pushDiv("details_entry details"));
-		result.append(SerializeString(detail));
-		result.append(popTag());
-	}
-	result.append(popTag());
-	result.append(popTag());
+	const auto hasLink = !link.isEmpty();
+	const auto spans = MediaEntryDetails(details);
+	auto result = QByteArray();
+	HtmlRust::tg_export_html_audio_entry_row({
+		hasLink ? relativePath(link).toUtf8() : QByteArray(),
+		info,
+		duration,
+		spans.data(),
+		spans.size(),
+		std::size_t(indent().size()),
+		hasLink,
+	}, &result, WriteHtmlBytes);
 	return result;
 }
 

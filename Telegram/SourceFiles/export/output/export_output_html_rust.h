@@ -683,6 +683,25 @@ struct UserpicInput {
 	bool hasLink;
 };
 
+struct MediaEntryRow {
+	Bytes link;
+	Bytes title;
+	Bytes info;
+	const Bytes *details;
+	std::size_t detailCount;
+	std::size_t depth;
+	bool hasLink;
+};
+
+struct StoryEntryRow {
+	MediaEntryRow row;
+	Bytes image;
+	Bytes caption;
+	std::int32_t width;
+	std::int32_t height;
+	bool hasImage;
+};
+
 using Write = void (*)(void *, const char *, std::size_t);
 
 // All buffers are borrowed for the duration of the call. The sink consumes
@@ -960,6 +979,16 @@ void tg_export_html_personal_rows(
 
 void tg_export_html_userpic(
 	const UserpicInput &input,
+	void *context,
+	Write write);
+
+void tg_export_html_story_entry_row(
+	const StoryEntryRow &input,
+	void *context,
+	Write write);
+
+void tg_export_html_audio_entry_row(
+	const MediaEntryRow &input,
 	void *context,
 	Write write);
 
