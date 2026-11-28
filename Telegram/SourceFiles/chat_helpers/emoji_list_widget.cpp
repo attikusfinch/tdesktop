@@ -13,6 +13,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "boxes/share_box.h"
 #include "boxes/sticker_set_box.h"
 #include "boxes/stickers_box.h"
+#include "chat_helpers/emoji_grid_bridge.h"
 #include "chat_helpers/emoji_keywords.h"
 #include "chat_helpers/stickers_list_footer.h"
 #include "chat_helpers/stickers_list_widget.h"
@@ -1645,7 +1646,11 @@ void EmojiListWidget::unloadNotSeenCustom(
 		int visibleTop,
 		int visibleBottom) {
 	enumerateSections([&](const SectionInfo &info) {
-		if (info.rowsBottom <= visibleTop || info.rowsTop >= visibleBottom) {
+		if (td_emoji_grid_rows_outside(
+				visibleTop,
+				visibleBottom,
+				info.rowsTop,
+				info.rowsBottom)) {
 			unloadCustomIn(info);
 		}
 		return true;
@@ -1742,64 +1747,60 @@ template <typename Callback>
 bool EmojiListWidget::enumerateSections(Callback callback) const {
 	Expects(_columnCount > 0);
 
-	auto i = 0;
-	auto info = SectionInfo();
-	info.top = searchShortcutsHeight();
-	const auto next = [&] {
-		info.rowsCount = info.collapsed
-			? kCollapsedRows
-			: (info.count + _columnCount - 1) / _columnCount;
-		const auto firstAfterShortcuts = !i
+	auto top = searchShortcutsHeight();
+	const auto next = [&](int section, int count, bool expanded,
+			bool canRemove, bool premiumRequired) {
+		const auto firstAfterShortcuts = !section
 			&& searchShortcutsShown()
 			&& !searchShortcutSelected();
-		info.rowsTop = info.top
-			+ (i == 0 ? _rowsTop : st().header)
-			+ (firstAfterShortcuts
-				? st::stickerPanFirstAfterShortcutsSkip
-				: 0);
-		info.rowsBottom = info.rowsTop
-			+ (info.rowsCount * _singleSize.height());
-		if (!callback(info)) {
+		const auto header = (section == 0 ? _rowsTop : st().header)
+			+ (firstAfterShortcuts ? st::stickerPanFirstAfterShortcutsSkip : 0);
+		const auto grid = td_emoji_grid_section(
+			count,
+			top,
+			header,
+			_columnCount,
+			_singleSize.height(),
+			kCollapsedRows,
+			expanded,
+			canRemove,
+			premiumRequired);
+		if (!callback(SectionInfo{
+			.section = section,
+			.count = count,
+			.top = top,
+			.rowsCount = grid.rowsCount,
+			.rowsTop = grid.rowsTop,
+			.rowsBottom = grid.rowsBottom,
+			.premiumRequired = premiumRequired,
+			.collapsed = grid.collapsed,
+		})) {
 			return false;
 		}
-		info.top = info.rowsBottom;
+		top = grid.rowsBottom;
 		return true;
 	};
-	if (_searchMode) {
-		info.section = i;
-		info.count = _searchResults.size();
-		if (!next()) {
+	auto i = 0;
+	const auto search = _searchMode;
+	if (search) {
+		if (!next(i++, int(_searchResults.size()), true, false, false)) {
 			return false;
 		}
-		++i;
-		for (auto &section : _searchSets) {
-			info.section = i++;
-			info.premiumRequired = section.premiumRequired;
-			info.count = int(section.list.size());
-			info.collapsed = !section.expanded
-				&& (!section.canRemove || section.premiumRequired)
-				&& (info.count > _columnCount * kCollapsedRows);
-			if (!next()) {
+	} else {
+		for (; i != _staticCount; ++i) {
+			const auto count = i ? _counts[i] : _recent.size();
+			if (!next(i, int(count), true, false, false)) {
 				return false;
 			}
 		}
-		return true;
 	}
-	for (; i != _staticCount; ++i) {
-		info.section = i;
-		info.count = i ? _counts[i] : _recent.size();
-		if (!next()) {
-			return false;
-		}
-	}
-	for (auto &section : _custom) {
-		info.section = i++;
-		info.premiumRequired = section.premiumRequired;
-		info.count = int(section.list.size());
-		info.collapsed = !section.expanded
-			&& (!section.canRemove || section.premiumRequired)
-			&& (info.count > _columnCount * kCollapsedRows);
-		if (!next()) {
+	for (const auto &section : (search ? _searchSets : _custom)) {
+		if (!next(
+				i++,
+				int(section.list.size()),
+				section.expanded,
+				section.canRemove,
+				section.premiumRequired)) {
 			return false;
 		}
 	}
@@ -1825,7 +1826,10 @@ EmojiListWidget::SectionInfo EmojiListWidget::sectionInfoByOffset(
 	auto result = SectionInfo();
 	const auto count = sectionsCount();
 	enumerateSections([&result, count, yOffset](const SectionInfo &info) {
-		if (yOffset < info.rowsBottom || info.section == count - 1) {
+		if (td_emoji_grid_section_at_offset(
+				yOffset,
+				info.rowsBottom,
+				info.section == count - 1)) {
 			result = info;
 			return false;
 		}
@@ -2429,9 +2433,15 @@ void EmojiListWidget::paint(
 	const auto groupBadgeText = tr::lng_emoji_group_badge(tr::now);
 	const auto &badgeFont = st::stickersHeaderBadgeFont;
 	enumerateSections([&](const SectionInfo &info) {
-		if (clip.top() >= info.rowsBottom) {
+		const auto paint = td_emoji_grid_paint_section(
+			clip.top(),
+			clip.top() + clip.height(),
+			info.top,
+			info.rowsTop,
+			info.rowsBottom);
+		if (paint == EmojiGridPaintSection::Skip) {
 			return true;
-		} else if (clip.top() + clip.height() <= info.top) {
+		} else if (paint == EmojiGridPaintSection::Stop) {
 			return false;
 		}
 		const auto buttonSelected = selectedButton
@@ -2529,7 +2539,7 @@ void EmojiListWidget::paint(
 					style::al_center);
 			}
 		}
-		if (clip.top() + clip.height() > info.rowsTop) {
+		if (paint == EmojiGridPaintSection::Rows) {
 			ensureLoaded(info.section);
 			const auto [fromRow, toRow] = Ui::RowsInRange(
 				clip.y() - info.rowsTop,
@@ -4037,10 +4047,12 @@ void EmojiListWidget::updateSelected() {
 	}
 
 	auto newSelected = OverState{ v::null };
-	auto p = mapFromGlobal(_lastMousePos);
+	const auto p = mapFromGlobal(_lastMousePos);
 	if (searchShortcutsShown()
-		&& p.y() >= searchShortcutsTop()
-		&& p.y() < searchShortcutsTop() + searchShortcutsHeight()) {
+		&& td_emoji_grid_contains_y(
+			p.y(),
+			searchShortcutsTop(),
+			searchShortcutsTop() + searchShortcutsHeight())) {
 		if (searchShortcutSelected() && searchBackRect().contains(p)) {
 			newSelected = OverSearchBack{};
 		} else {
@@ -4055,31 +4067,33 @@ void EmojiListWidget::updateSelected() {
 		setSelected(newSelected);
 		return;
 	}
-	auto info = sectionInfoByOffset(p.y());
-	auto section = info.section;
-	if (p.y() >= info.top && p.y() < info.rowsTop) {
+	const auto info = sectionInfoByOffset(p.y());
+	const auto section = info.section;
+	if (td_emoji_grid_contains_y(p.y(), info.top, info.rowsTop)) {
 		if (hasButton(section)
 			&& myrtlrect(buttonRect(section)).contains(p.x(), p.y())) {
 			newSelected = OverButton{ section };
-		} else if (_features.openStickerSets
-			&& ((_searchMode && section > 0)
-				|| (!_searchMode
-					&& section >= _staticCount
-					&& _mode == Mode::Full))) {
+		} else if (td_emoji_grid_set_hit(
+				section,
+				_staticCount,
+				_features.openStickerSets,
+				_searchMode,
+				_mode == Mode::Full)) {
 			newSelected = OverSet{ section };
 		}
-	} else if (p.y() >= info.rowsTop && p.y() < info.rowsBottom) {
-		auto sx = (rtl() ? width() - p.x() : p.x()) - _rowsLeft;
-		if (sx >= 0 && sx < _columnCount * _singleSize.width()) {
-			const auto rowIndex = int(std::floor(
-				(p.y() - info.rowsTop) / _singleSize.height()));
-			const auto columnIndex
-				= int(std::floor(sx / _singleSize.width()));
-			const auto index = rowIndex * _columnCount + columnIndex;
-			if (index < info.count) {
-				newSelected = OverEmoji{ .section = section, .index = index };
-			}
-		}
+	} else if (const auto index = td_emoji_grid_emoji_hit(
+			p.x(),
+			p.y(),
+			width(),
+			rtl(),
+			_rowsLeft,
+			info.rowsTop,
+			info.rowsBottom,
+			_columnCount,
+			_singleSize.width(),
+			_singleSize.height(),
+			info.count); index >= 0) {
+		newSelected = OverEmoji{ .section = section, .index = index };
 	}
 	setSelected(newSelected);
 }
