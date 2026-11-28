@@ -732,6 +732,34 @@ struct RichSourceAttribution {
 	bool embedPost = false;
 };
 
+struct GenericMediaCard {
+	Bytes classes;
+	Bytes href;
+	Bytes thumb;
+	Bytes title;
+	Bytes description;
+	Bytes status;
+	std::size_t depth;
+	bool hasLink;
+	bool hasThumb;
+};
+
+enum class LinkedMediaKind : std::uint32_t {
+	Sticker = 0,
+	Animated = 1,
+	VideoFile = 2,
+	Photo = 3,
+};
+
+struct LinkedMediaInput {
+	Bytes link;
+	Bytes thumb;
+	Bytes style;
+	Bytes duration;
+	std::size_t depth;
+	LinkedMediaKind kind;
+};
+
 using Write = void (*)(void *, const char *, std::size_t);
 
 // All buffers are borrowed for the duration of the call. The sink consumes
@@ -1039,6 +1067,16 @@ void tg_export_html_rich_caption(
 
 void tg_export_html_source_attribution(
 	const RichSourceAttribution &input,
+	void *context,
+	Write write);
+
+void tg_export_html_generic_media(
+	const GenericMediaCard &input,
+	void *context,
+	Write write);
+
+void tg_export_html_linked_media(
+	const LinkedMediaInput &input,
 	void *context,
 	Write write);
 
