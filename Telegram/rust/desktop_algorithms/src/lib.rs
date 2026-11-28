@@ -32,6 +32,7 @@ mod replies_list;
 mod saved_music;
 mod saved_sublist;
 mod scheduled_messages;
+mod search_controller;
 mod shared_media;
 mod shortcut_messages;
 mod sparse_builder;

@@ -878,6 +878,7 @@ PRIVATE
     data/data_saved_sublist_ffi.h
     data/data_search_controller.cpp
     data/data_search_controller.h
+    data/data_search_controller_ffi.h
     data/data_send_action.cpp
     data/data_send_action.h
     data/data_session.cpp
