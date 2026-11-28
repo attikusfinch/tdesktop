@@ -118,6 +118,7 @@ mod statistics_segment_tree;
 mod statistics_stack_chart;
 mod sticker_grid;
 mod sticker_lists;
+mod sticker_set_box;
 mod stickers_list_footer;
 mod storage_document_codec;
 mod storage_peer_codec;
