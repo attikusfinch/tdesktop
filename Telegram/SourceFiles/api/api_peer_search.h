@@ -56,7 +56,7 @@ private:
         bool sponsoredReady = false;
     };
 
-    void requestPeers();
+    void requestPeers(int limit);
     void requestSponsored();
 
 	void finish(PeerSearchResult result);

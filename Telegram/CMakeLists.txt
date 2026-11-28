@@ -210,6 +210,7 @@ PRIVATE
     api/api_peer_photo.h
     api/api_peer_search.cpp
     api/api_peer_search.h
+    api/api_peer_search_bridge.h
     api/api_polls.cpp
     api/api_polls.h
     api/api_premium.cpp
@@ -228,6 +229,7 @@ PRIVATE
     api/api_self_destruct.h
     api/api_send_progress.cpp
     api/api_send_progress.h
+    api/api_send_progress_bridge.h
     api/api_sending.cpp
     api/api_sending.h
     api/api_sensitive_content.cpp
