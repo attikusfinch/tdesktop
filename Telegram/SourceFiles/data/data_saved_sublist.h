@@ -154,6 +154,7 @@ private:
 
 	[[nodiscard]] bool buildFromData(not_null<Viewer*> viewer);
 	[[nodiscard]] bool applyUpdate(const MessageUpdate &update);
+	[[nodiscard]] bool editList(MsgId id, bool destroyed);
 	void appendClientSideMessages(MessagesSlice &slice);
 	bool processMessagesIsEmpty(const MTPmessages_Messages &result);
 	void loadAround(MsgId id);

@@ -10,6 +10,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "core/utils.h"
 #include "countries/countries_instance.h"
 #include "export/data/export_data_types.h"
+#include "export/output/export_output_html_rust.h"
 #include "export/output/export_output_result.h"
 #include "ui/grouped_layout_geometry.h"
 #include "ui/text/format_values.h"
@@ -155,217 +156,146 @@ auto CalculateThumbSize(
 	};
 }
 
-QByteArray SerializeString(const QByteArray &value) {
-	const auto size = value.size();
-	const auto begin = value.data();
-	const auto end = begin + size;
-
-	auto result = QByteArray();
-	result.reserve(size * 6);
-	for (auto p = begin; p != end; ++p) {
-		const auto ch = *p;
-		if (ch == '\n') {
-			result.append("<br>", 4);
-		} else if (ch == '"') {
-			result.append("&quot;", 6);
-		} else if (ch == '&') {
-			result.append("&amp;", 5);
-		} else if (ch == '\'') {
-			result.append("&apos;", 6);
-		} else if (ch == '<') {
-			result.append("&lt;", 4);
-		} else if (ch == '>') {
-			result.append("&gt;", 4);
-		} else if (ch >= 0 && ch < 32) {
-			result.append("&#x", 3).append('0' + (ch >> 4));
-			const auto left = (ch & 0x0F);
-			if (left >= 10) {
-				result.append('A' + (left - 10));
-			} else {
-				result.append('0' + left);
-			}
-			result.append(';');
-		} else if (ch == char(0xE2)
-			&& (p + 2 < end)
-			&& *(p + 1) == char(0x80)) {
-			if (*(p + 2) == char(0xA8) // Line separator.
-				|| *(p + 2) == char(0xA9)) { // Paragraph separator.
-				result.append("<br>", 4);
-				p += 2;
-			} else {
-				result.append(ch);
-			}
-		} else {
-			result.append(ch);
-		}
+void WriteHtmlBytes(void *context, const char *data, std::size_t size) {
+	if (size) {
+		*static_cast<QByteArray*>(context) = QByteArray(data, size);
 	}
-	return result;
+}
+
+QByteArray SerializeString(const QByteArray &value, bool linkify = false) {
+	struct Output {
+		const QByteArray &input;
+		QByteArray result;
+	};
+	auto output = Output{ value, QByteArray() };
+	HtmlRust::tg_export_html_escape(value, linkify, &output, [](
+			void *context,
+			const char *data,
+			std::size_t size) {
+		auto &output = *static_cast<Output*>(context);
+		if (!size || data == output.input.constData()) {
+			output.result = output.input;
+		} else {
+			WriteHtmlBytes(&output.result, data, size);
+		}
+	});
+	return output.result;
 }
 
 QByteArray SerializeList(const std::vector<QByteArray> &values) {
-	const auto count = values.size();
-	if (count == 1) {
-		return values[0];
-	} else if (count > 1) {
-		auto result = values[0];
-		for (auto i = 1; i != count - 1; ++i) {
-			result += ", " + values[i];
-		}
-		return result + " and " + values[count - 1];
+	if (values.size() < 2) {
+		return values.empty() ? QByteArray() : values.front();
 	}
-	return QByteArray();
-}
-
-QByteArray MakeLinks(const QByteArray &value) {
-	const auto domain = QByteArray("https://telegram.org/");
+	auto spans = std::vector<HtmlRust::Bytes>(values.begin(), values.end());
 	auto result = QByteArray();
-	auto offset = 0;
-	while (true) {
-		const auto start = value.indexOf(domain, offset);
-		if (start < 0) {
-			break;
-		}
-		auto end = start + domain.size();
-		for (; end != value.size(); ++end) {
-			const auto ch = value[end];
-			if ((ch < 'a' || ch > 'z')
-				&& (ch < 'A' || ch > 'Z')
-				&& (ch < '0' || ch > '9')
-				&& (ch != '-')
-				&& (ch != '_')
-				&& (ch != '/')) {
-				break;
-			}
-		}
-		if (start > offset) {
-			const auto link = value.mid(start, end - start);
-			result.append(value.mid(offset, start - offset));
-			result.append("<a href=\"").append(link).append("\">");
-			result.append(link);
-			result.append("</a>");
-			offset = end;
-		}
-	}
-	if (result.isEmpty()) {
-		return value;
-	}
-	if (offset < value.size()) {
-		result.append(value.mid(offset));
-	}
-	return result;
-}
-
-QByteArray JoinList(
-		const QByteArray &separator,
-		const std::vector<QByteArray> &list) {
-	if (list.empty()) {
-		return QByteArray();
-	} else if (list.size() == 1) {
-		return list[0];
-	}
-	auto size = (list.size() - 1) * separator.size();
-	for (const auto &value : list) {
-		size += value.size();
-	}
-	auto result = QByteArray();
-	result.reserve(size);
-	auto counter = 0;
-	while (true) {
-		result.append(list[counter]);
-		if (++counter == list.size()) {
-			break;
-		} else {
-			result.append(separator);
-		}
-	}
+	HtmlRust::tg_export_html_list(
+		spans.data(), spans.size(), &result, WriteHtmlBytes);
 	return result;
 }
 
 std::optional<QByteArray> SafeMessageHref(const QByteArray &value);
 
-QByteArray FormatTextLink(
-		const QByteArray &text,
-		const QByteArray &target) {
-	const auto href = SafeMessageHref(target);
-	return href
-		? "<a href=\"" + SerializeString(*href) + "\">" + text + "</a>"
-		: text;
-}
-
-QByteArray FormatCustomEmoji(
-		const Data::Utf8String &custom_emoji,
-		const QByteArray &text,
-		const QString &relativeLinkBase) {
-	return (custom_emoji.isEmpty()
-		? "<a href=\"\" onclick=\"return ShowNotLoadedEmoji();\">"
-		: (custom_emoji == Data::TextPart::UnavailableEmoji())
-		? "<a href=\"\" onclick=\"return ShowNotAvailableEmoji();\">"
-		: ("<a href = \""
-			+ SerializeString((relativeLinkBase + custom_emoji).toUtf8())
-			+ "\">"))
-		+ text
-		+ "</a>";
-}
-
 QByteArray FormatText(
 		const std::vector<Data::TextPart> &data,
 		const QString &internalLinksDomain,
 		const QString &relativeLinkBase) {
-	return JoinList(QByteArray(), ranges::views::all(
-		data
-	) | ranges::views::transform([&](const Data::TextPart &part) {
-		const auto text = SerializeString(part.text);
-		using Type = Data::TextPart::Type;
+	using Type = Data::TextPart::Type;
+	using Target = HtmlRust::Target;
+	if (data.empty()) {
+		return QByteArray();
+	}
+
+	auto domain = QByteArray();
+	auto targets = std::vector<QByteArray>();
+	auto parts = std::vector<HtmlRust::Part>();
+	parts.reserve(data.size());
+	for (const auto &part : data) {
+		auto &out = parts.emplace_back();
+		out.text = part.text;
+		const auto wrap = [&](HtmlRust::Bytes prefix, HtmlRust::Bytes suffix) {
+			out.prefix = prefix;
+			out.suffix = suffix;
+		};
+		const auto link = [&](
+				HtmlRust::Bytes prefix,
+				Target type,
+				HtmlRust::Bytes target,
+				HtmlRust::Bytes afterTarget) {
+			wrap(prefix, "</a>");
+			out.targetType = type;
+			out.target = target;
+			out.afterTarget = afterTarget;
+		};
 		switch (part.type) {
-		case Type::Text: return text;
-		case Type::Unknown: return text;
-		case Type::Mention:
-			return "<a href=\""
-				+ internalLinksDomain.toUtf8()
-				+ text.mid(1)
-				+ "\">" + text + "</a>";
-		case Type::Hashtag: return "<a href=\"\" "
-			"onclick=\"return ShowHashtag("
-			+ SerializeString('"' + text.mid(1) + '"')
-			+ ")\">" + text + "</a>";
-		case Type::BotCommand: return "<a href=\"\" "
-			"onclick=\"return ShowBotCommand("
-			+ SerializeString('"' + text.mid(1) + '"')
-			+ ")\">" + text + "</a>";
-		case Type::Url: return FormatTextLink(text, part.text);
-		case Type::Email: return "<a href=\"mailto:"
-			+ text
-			+ "\">" + text + "</a>";
-		case Type::Bold: return "<strong>" + text + "</strong>";
-		case Type::Italic: return "<em>" + text + "</em>";
-		case Type::Code: return "<code>" + text + "</code>";
-		case Type::Pre: return "<pre>" + text + "</pre>";
-		case Type::TextUrl: return FormatTextLink(text, part.additional);
-		case Type::MentionName: return "<a href=\"\" "
-			"onclick=\"return ShowMentionName()\">" + text + "</a>";
-		case Type::Phone: return "<a href=\"tel:"
-			+ text
-			+ "\">" + text + "</a>";
-		case Type::Cashtag: return "<a href=\"\" "
-			"onclick=\"return ShowCashtag("
-			+ SerializeString('"' + text.mid(1) + '"')
-			+ ")\">" + text + "</a>";
-		case Type::Underline: return "<u>" + text + "</u>";
-		case Type::Strike: return "<s>" + text + "</s>";
-		case Type::Blockquote:
-			return "<blockquote>" + text + "</blockquote>";
+		case Type::Text:
+		case Type::Unknown:
 		case Type::BankCard:
-		case Type::TonAddress:
-			return text;
-		case Type::Spoiler: return "<span class=\"spoiler hidden\" "
-			"onclick=\"ShowSpoiler(this)\">"
-			"<span aria-hidden=\"true\">"
-			+ text + "</span></span>";
+		case Type::TonAddress: break;
+		case Type::Mention:
+			if (domain.isNull()) {
+				domain = internalLinksDomain.toUtf8();
+			}
+			link("<a href=\"", Target::TextTail, domain, "\">");
+			break;
+		case Type::Hashtag:
+			link("<a href=\"\" onclick=\"return ShowHashtag(",
+				Target::ScriptTail, {}, ")\">");
+			break;
+		case Type::BotCommand:
+			link("<a href=\"\" onclick=\"return ShowBotCommand(",
+				Target::ScriptTail, {}, ")\">");
+			break;
+		case Type::Cashtag:
+			link("<a href=\"\" onclick=\"return ShowCashtag(",
+				Target::ScriptTail, {}, ")\">");
+			break;
+		case Type::Url:
+		case Type::TextUrl:
+			if (auto href = SafeMessageHref(
+					part.type == Type::Url ? part.text : part.additional)) {
+				targets.push_back(std::move(*href));
+				link("<a href=\"", Target::Plain, targets.back(), "\">");
+			}
+			break;
+		case Type::Email:
+			link("<a href=\"mailto:", Target::Text, {}, "\">");
+			break;
+		case Type::Phone:
+			link("<a href=\"tel:", Target::Text, {}, "\">");
+			break;
+		case Type::Bold: wrap("<strong>", "</strong>"); break;
+		case Type::Italic: wrap("<em>", "</em>"); break;
+		case Type::Code: wrap("<code>", "</code>"); break;
+		case Type::Pre: wrap("<pre>", "</pre>"); break;
+		case Type::Underline: wrap("<u>", "</u>"); break;
+		case Type::Strike: wrap("<s>", "</s>"); break;
+		case Type::Blockquote: wrap("<blockquote>", "</blockquote>"); break;
+		case Type::MentionName:
+			wrap("<a href=\"\" onclick=\"return ShowMentionName()\">", "</a>");
+			break;
+		case Type::Spoiler:
+			wrap("<span class=\"spoiler hidden\" onclick=\"ShowSpoiler(this)\">"
+				"<span aria-hidden=\"true\">", "</span></span>");
+			break;
 		case Type::CustomEmoji:
-			return FormatCustomEmoji(part.additional, text, relativeLinkBase);
+			if (part.additional.isEmpty()) {
+				wrap("<a href=\"\" onclick=\"return ShowNotLoadedEmoji();\">", "</a>");
+			} else if (part.additional == Data::TextPart::UnavailableEmoji()) {
+				wrap("<a href=\"\" onclick=\"return ShowNotAvailableEmoji();\">", "</a>");
+			} else {
+				targets.push_back((relativeLinkBase + part.additional).toUtf8());
+				link("<a href = \"", Target::Plain, targets.back(), "\">");
+			}
+			break;
 		}
-		Unexpected("Type in text entities serialization.");
-	}) | ranges::to_vector);
+	}
+	if (parts.size() == 1 && !parts.front().prefix.size) {
+		return SerializeString(data.front().text);
+	}
+	auto result = QByteArray();
+	HtmlRust::tg_export_html_text(
+		parts.data(), parts.size(), &result, WriteHtmlBytes);
+	return result;
 }
 
 Data::Utf8String FormatUsername(const Data::Utf8String &username) {
@@ -511,20 +441,27 @@ QByteArray HtmlContext::pushTag(
 	auto data = Tag();
 	data.name = tag;
 	auto empty = false;
-	auto inner = QByteArray();
+	auto spans = std::vector<HtmlRust::Attribute>();
+	spans.reserve(attributes.size());
 	for (const auto &[name, value] : attributes) {
 		if (name == "inline") {
 			data.block = false;
 		} else if (name == "empty") {
 			empty = true;
 		} else {
-			inner.append(' ').append(name);
-			inner.append("=\"").append(SerializeString(value)).append("\"");
+			spans.push_back({ name, value });
 		}
 	}
-	auto result = (data.block ? ("\n" + indent()) : QByteArray())
-		+ "<" + data.name + inner + (empty ? "/" : "") + ">"
-		+ (data.block ? "\n" : "");
+	auto result = QByteArray();
+	HtmlRust::tg_export_html_open_tag(
+		data.name,
+		spans.data(),
+		spans.size(),
+		_tags.size(),
+		data.block,
+		empty,
+		&result,
+		WriteHtmlBytes);
 	if (!empty) {
 		_tags.push_back(data);
 	}
@@ -3869,7 +3806,7 @@ QByteArray HtmlWriter::Wrap::pushAbout(
 	auto result = pushDiv(withDivider
 		? "page_about details with_divider"
 		: "page_about details");
-	result.append(MakeLinks(SerializeString(text)));
+	result.append(SerializeString(text, true));
 	result.append(popTag());
 	return result;
 }
@@ -4727,10 +4664,11 @@ auto HtmlWriter::Wrap::pushMessage(
 					block.append(SerializeString(reaction.emoji.toUtf8()));
 					break;
 				case Reaction::Type::CustomEmoji:
-					block.append(FormatCustomEmoji(
-						reaction.documentId,
+					block.append(FormatText({ {
+						Data::TextPart::Type::CustomEmoji,
 						"\U0001F44B",
-						_base));
+						reaction.documentId,
+					} }, {}, _base));
 					break;
 				case Reaction::Type::Paid:
 					block.append(SerializeString("\u2B50"));

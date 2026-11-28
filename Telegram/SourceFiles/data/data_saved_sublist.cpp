@@ -7,6 +7,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "data/data_saved_sublist.h"
 
+#include "data/data_saved_sublist_ffi.h"
+
+#include <limits>
+
 #include "api/api_unread_things.h"
 #include "apiwrap.h"
 #include "core/application.h"
@@ -32,6 +36,27 @@ namespace {
 
 constexpr auto kMessagesPerPage = 50;
 constexpr auto kReadRequestTimeout = 3 * crl::time(1000);
+
+static_assert(std::is_standard_layout_v<MsgId>
+	&& std::is_trivially_copyable_v<MsgId>);
+static_assert(sizeof(MsgId) == sizeof(std::int64_t)
+	&& alignof(MsgId) == alignof(std::int64_t)
+	&& offsetof(MsgId, bare) == 0
+	&& sizeof(MsgId::bare) == sizeof(std::int64_t)
+	&& std::is_signed_v<decltype(MsgId::bare)>);
+static_assert(std::is_standard_layout_v<FullMsgId>
+	&& std::is_trivially_copyable_v<FullMsgId>);
+static_assert(sizeof(FullMsgId) == 2 * sizeof(std::int64_t)
+	&& alignof(FullMsgId) == alignof(std::int64_t)
+	&& offsetof(FullMsgId, peer) == 0
+	&& offsetof(FullMsgId, msg) == sizeof(std::uint64_t)
+	&& sizeof(PeerId) == sizeof(std::uint64_t)
+	&& offsetof(PeerId, value) == 0);
+static_assert(std::is_same_v<int, std::int32_t>);
+
+[[nodiscard]] const int *KnownCount(const std::optional<int> &count) {
+	return count ? &*count : nullptr;
+}
 
 } // namespace
 
@@ -107,26 +132,8 @@ void SavedSublist::applyDifferenceTooLong() {
 
 bool SavedSublist::removeOne(not_null<HistoryItem*> item) {
 	const auto id = item->id;
-	const auto i = ranges::lower_bound(_list, id, std::greater<>());
 	changeUnreadCountByMessage(id, -1);
-	if (i == end(_list) || *i != id) {
-		if (const auto known = _fullCount.current()) {
-			if (*known > 0) {
-				_fullCount = (*known - 1);
-				return true;
-			}
-		}
-		return false;
-	}
-	_list.erase(i);
-	if (_skippedBefore && _skippedAfter) {
-		_fullCount = *_skippedBefore + _list.size() + *_skippedAfter;
-	} else if (const auto known = _fullCount.current()) {
-		if (*known > 0) {
-			_fullCount = (*known - 1);
-		}
-	}
-	return true;
+	return editList(id, true);
 }
 
 rpl::producer<MessagesSlice> SavedSublist::source(
@@ -303,61 +310,53 @@ bool SavedSublist::buildFromData(not_null<Viewer*> viewer) {
 			= viewer->slice.skippedBefore
 			= viewer->slice.skippedAfter
 			= 0;
-		ranges::reverse(viewer->slice.ids);
 		return true;
 	}
 	const auto around = (viewer->around != ShowAtUnreadMsgId)
 		? viewer->around
 		: computeInboxReadTillFull();
-	if (_list.empty()
-		|| (!around && _skippedAfter != 0)
-		|| (around > _list.front() && _skippedAfter != 0)
-		|| (around > 0 && around < _list.back() && _skippedBefore != 0)) {
+	// Saved Messages anchors zero at the newest end. Monoforums use the
+	// same oldest-end zero anchor as replies.
+	const auto newest = !around && !inMonoforum();
+	auto window = RepliesListWindow();
+	tg_replies_list_window(
+		_list.data(),
+		_list.size(),
+		newest ? std::numeric_limits<std::int64_t>::max() : around.bare,
+		0,
+		viewer->limitBefore,
+		viewer->limitAfter,
+		KnownCount(_skippedBefore),
+		KnownCount(_skippedAfter),
+		&window);
+	if (window.requests & 1) {
 		loadAround(around);
 		return false;
 	}
-	const auto i = around
-		? ranges::lower_bound(_list, around, std::greater<>())
-		: (inMonoforum() ? end(_list) : begin(_list));
-	const auto availableBefore = int(end(_list) - i);
-	const auto availableAfter = int(i - begin(_list));
-	const auto useBefore = std::min(availableBefore, viewer->limitBefore + 1);
-	const auto useAfter = std::min(availableAfter, viewer->limitAfter);
-	const auto slice = &viewer->slice;
-	if (_skippedBefore.has_value()) {
-		slice->skippedBefore
-			= (*_skippedBefore + (availableBefore - useBefore));
-	}
-	if (_skippedAfter.has_value()) {
-		slice->skippedAfter
-			= (*_skippedAfter + (availableAfter - useAfter));
-	}
 
+	auto &slice = viewer->slice;
+	if (_skippedBefore) {
+		slice.skippedBefore = window.skippedBefore;
+	}
+	if (_skippedAfter) {
+		slice.skippedAfter = window.skippedAfter;
+	}
 	const auto peerId = owningHistory()->peer->id;
-	slice->ids.clear();
-	auto nearestToAround = std::optional<MsgId>();
-	slice->ids.reserve(useAfter + useBefore);
-	for (auto j = i - useAfter, e = i + useBefore; j != e; ++j) {
-		const auto id = *j;
-		if (!nearestToAround && id < around) {
-			nearestToAround = (j == i - useAfter)
-				? id
-				: *(j - 1);
-		}
-		slice->ids.emplace_back(peerId, id);
+	slice.ids.clear();
+	slice.ids.reserve(window.end - window.begin);
+	for (auto i = window.end; i != window.begin;) {
+		slice.ids.emplace_back(peerId, _list[--i]);
 	}
-	slice->nearestToAround = FullMsgId(
-		peerId,
-		nearestToAround.value_or(
-			slice->ids.empty() ? 0 : slice->ids.back().msg));
-	slice->fullCount = _fullCount.current();
+	const auto nearest = (newest && !slice.ids.empty())
+		? slice.ids.front().msg
+		: MsgId(window.nearest);
+	slice.nearestToAround = FullMsgId(peerId, nearest);
+	slice.fullCount = _fullCount.current();
 
-	ranges::reverse(viewer->slice.ids);
-
-	if (_skippedBefore != 0 && useBefore < viewer->limitBefore + 1) {
+	if (_skippedBefore != 0 && (window.requests & 2)) {
 		loadBefore();
 	}
-	if (_skippedAfter != 0 && useAfter < viewer->limitAfter) {
+	if (_skippedAfter != 0 && (window.requests & 4)) {
 		loadAfter();
 	}
 
@@ -378,16 +377,34 @@ bool SavedSublist::applyUpdate(const MessageUpdate &update) {
 	if (update.flags & Flag::NewAdded) {
 		changeUnreadCountByMessage(id, 1);
 	}
-	const auto i = ranges::lower_bound(_list, id, std::greater<>());
-	if (_skippedAfter != 0
-		|| (i != end(_list) && *i == id)) {
+	return editList(id, false);
+}
+
+bool SavedSublist::editList(MsgId id, bool destroyed) {
+	const auto count = _fullCount.current();
+	auto edit = RepliesListEdit();
+	tg_replies_list_edit(
+		_list.data(),
+		_list.size(),
+		id.bare,
+		destroyed,
+		KnownCount(_skippedBefore),
+		KnownCount(_skippedAfter),
+		KnownCount(count),
+		&edit);
+	if (edit.action == 1) {
+		_list.insert(_list.begin() + edit.index, id);
+	} else if (edit.action == 2) {
+		_list.erase(_list.begin() + edit.index);
+	} else if (destroyed && count > 0) {
+		// Deletion also adjusts the count for an unloaded saved message.
+		_fullCount = *count - 1;
+		return true;
+	} else {
 		return false;
 	}
-	_list.insert(i, id);
-	if (_skippedBefore && _skippedAfter) {
-		_fullCount = *_skippedBefore + _list.size() + *_skippedAfter;
-	} else if (const auto known = _fullCount.current()) {
-		_fullCount = *known + 1;
+	if (edit.publishCount) {
+		_fullCount = edit.fullCount;
 	}
 	return true;
 }
@@ -438,31 +455,25 @@ bool SavedSublist::processMessagesIsEmpty(
 	const auto toFront = (wasSize > 0) && (maxId > _list.front());
 	const auto localFlags = MessageFlags();
 	const auto type = NewMessageType::Existing;
-	auto refreshed = std::vector<MsgId>();
-	if (toFront) {
-		refreshed.reserve(_list.size() + list.size());
-	}
-	auto skipped = 0;
+	auto accepted = std::vector<MsgId>();
+	accepted.reserve(list.size());
 	for (const auto &message : list) {
 		if (const auto item = owner().addNewMessage(message, localFlags, type)) {
 			if (item->sublistPeerId() == sublistPeer()->id
 				&& item->isRegular()) {
-				if (toFront && item->id > _list.front()) {
-					refreshed.push_back(item->id);
-				} else if (_list.empty() || item->id < _list.back()) {
-					_list.push_back(item->id);
-				}
-			} else {
-				++skipped;
+				accepted.push_back(item->id);
 			}
-		} else {
-			++skipped;
 		}
 	}
-	if (toFront) {
-		refreshed.insert(refreshed.end(), _list.begin(), _list.end());
-		_list = std::move(refreshed);
-	}
+	const auto skipped = int(list.size()) - int(accepted.size());
+	const auto currentSize = _list.size();
+	_list.resize(currentSize + accepted.size());
+	_list.resize(tg_saved_sublist_merge_page(
+		_list.data(),
+		currentSize,
+		accepted.data(),
+		accepted.size(),
+		toFront));
 
 	_fullCount = ReconcileSkippedCounts(
 		_skippedBefore,
@@ -795,47 +806,44 @@ void SavedSublist::appendClientSideMessages(MessagesSlice &slice) {
 			}
 			slice.ids.push_back(item->fullId());
 		}
-		ranges::sort(slice.ids);
+		tg_saved_sublist_sort_local(slice.ids.data(), slice.ids.size());
 		return;
 	}
 	const auto sublistPeerId = sublistPeer()->id;
-	auto dates = std::vector<TimeId>();
-	dates.reserve(slice.ids.size());
+	const auto sliceLength = slice.ids.size();
+	auto rows = std::vector<RepliesListPlacement>();
+	rows.reserve(sliceLength + messages.size());
 	for (const auto &id : slice.ids) {
 		const auto message = owner().message(id);
 		Assert(message != nullptr);
-
-		dates.push_back(message->date());
+		rows.push_back({
+			id.msg.bare,
+			message->date(),
+			IsServerMsgId(id.msg),
+		});
 	}
+	auto ids = slice.ids;
+	ids.reserve(sliceLength + messages.size());
 	for (const auto &item : messages) {
-		if (item->sublistPeerId() != sublistPeerId) {
-			continue;
+		if (item->sublistPeerId() == sublistPeerId) {
+			ids.push_back(item->fullId());
+			rows.push_back({
+				item->id.bare,
+				item->date(),
+				IsServerMsgId(item->id),
+			});
 		}
-		const auto date = item->date();
-		if (date < dates.front()) {
-			if (slice.skippedBefore != 0) {
-				if (slice.skippedBefore) {
-					++*slice.skippedBefore;
-				}
-				continue;
-			}
-			dates.insert(dates.begin(), date);
-			slice.ids.insert(slice.ids.begin(), item->fullId());
-		} else {
-			auto to = dates.size();
-			for (; to != 0; --to) {
-				const auto checkId = slice.ids[to - 1].msg;
-				if (dates[to - 1] > date) {
-					continue;
-				} else if (dates[to - 1] < date
-					|| IsServerMsgId(checkId)
-					|| checkId < item->id) {
-					break;
-				}
-			}
-			dates.insert(dates.begin() + to, date);
-			slice.ids.insert(slice.ids.begin() + to, item->fullId());
-		}
+	}
+	auto order = std::vector<std::size_t>(rows.size());
+	const auto visible = tg_replies_list_place_local(
+		rows.data(),
+		rows.size(),
+		sliceLength,
+		slice.skippedBefore ? &*slice.skippedBefore : nullptr,
+		order.data());
+	slice.ids.resize(visible);
+	for (auto i = std::size_t(0); i != visible; ++i) {
+		slice.ids[i] = ids[order[i]];
 	}
 }
 

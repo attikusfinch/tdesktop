@@ -875,6 +875,7 @@ PRIVATE
     data/data_saved_music_rust.h
     data/data_saved_sublist.cpp
     data/data_saved_sublist.h
+    data/data_saved_sublist_ffi.h
     data/data_search_controller.cpp
     data/data_search_controller.h
     data/data_send_action.cpp
