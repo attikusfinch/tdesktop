@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/view/history_view_emoji_interactions.h"
 
+#include "history/view/history_view_emoji_effects_bridge.h"
+
 #include "base/random.h"
 #include "chat_helpers/emoji_interactions.h"
 #include "chat_helpers/stickers_emoji_pack.h"
@@ -28,11 +30,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace HistoryView {
 namespace {
 
-constexpr auto kPremiumShift = 21. / 240;
-constexpr auto kMaxPlays = 5;
-constexpr auto kMaxPlaysWithSmallDelay = 3;
-constexpr auto kSmallDelay = crl::time(200);
-constexpr auto kDropDelayedAfterDelay = crl::time(2000);
+using namespace EmojiEffectsBridge;
 
 [[nodiscard]] QPoint GenerateRandomShift(QSize emoji) {
 	// Random shift in [-0.08 ... 0.08] of animated emoji size.
@@ -108,18 +106,23 @@ bool EmojiInteractions::playPremiumEffect(
 		not_null<const Element*> view,
 		Element *replacing) {
 	const auto already = ranges::contains(_plays, view, &Play::view);
-	if (replacing) {
-		const auto i = ranges::find(_plays, replacing, &Play::view);
-		if (i != end(_plays)) {
-			if (already) {
-				_plays.erase(i);
-			} else {
-				i->view = view;
-			}
-			return true;
-		}
-	} else if (already) {
+	const auto i = replacing
+		? ranges::find(_plays, replacing, &Play::view)
+		: end(_plays);
+	switch (tdesktop_history_emoji_premium_action(
+			already,
+			replacing != nullptr,
+			i != end(_plays))) {
+	case PremiumAction::Erase:
+		_plays.erase(i);
+		return true;
+	case PremiumAction::Rebind:
+		i->view = view;
+		return true;
+	case PremiumAction::Skip:
 		return false;
+	case PremiumAction::Start:
+		break;
 	}
 	if (const auto media = view->media()) {
 		if (const auto document = media->getDocument()) {
@@ -177,10 +180,16 @@ void EmojiInteractions::playEffectOnRead(not_null<const Element*> view) {
 }
 
 void EmojiInteractions::playEffect(not_null<const Element*> view) {
-	if (const auto resolved = resolveEffect(view)) {
+	const auto resolved = resolveEffect(view);
+	const auto ready = bool(resolved);
+	const auto action = tdesktop_history_emoji_pending_action(
+		ready,
+		ready || bool(view->data()->effectId()),
+		resolved.document != nullptr);
+	if (action == PendingAction::Play) {
 		playEffect(view, resolved);
-	} else if (view->data()->effectId()) {
-		if (resolved.document && !_downloadLifetime) {
+	} else if (action != PendingAction::Remove) {
+		if (action == PendingAction::WaitForDownload && !_downloadLifetime) {
 			_downloadLifetime = _session->downloaderTaskFinished(
 			) | rpl::on_next([=] {
 				checkPendingEffects();
@@ -262,15 +271,23 @@ void EmojiInteractions::checkPendingEffects() {
 			return true;
 		}
 		const auto resolved = resolveEffect(strong);
-		if (resolved) {
+		const auto ready = bool(resolved);
+		switch (tdesktop_history_emoji_pending_action(
+				ready,
+				ready || bool(strong->data()->effectId()),
+				resolved.document != nullptr)) {
+		case PendingAction::Play:
 			playEffect(strong, resolved);
 			return true;
-		} else if (!strong->data()->effectId()) {
+		case PendingAction::Remove:
 			return true;
-		} else if (resolved.document) {
+		case PendingAction::WaitForDownload:
 			waitingDownload = true;
+			return false;
+		case PendingAction::WaitForList:
+			return false;
 		}
-		return false;
+		Unexpected("Pending history emoji effect action.");
 	};
 	_pendingEffects.erase(
 		ranges::remove_if(_pendingEffects, predicate),
@@ -295,9 +312,11 @@ void EmojiInteractions::play(
 		Stickers::EffectType type) {
 	const auto top = _itemTop(view);
 	const auto bottom = top + view->height();
-	if (_visibleTop >= bottom
-		|| _visibleBottom <= top
-		|| _visibleTop == _visibleBottom
+	if (!tdesktop_history_emoji_visible(
+			top,
+			bottom,
+			_visibleTop,
+			_visibleBottom)
 		|| (data.isEmpty() && filepath.isEmpty())) {
 		return;
 	}
@@ -381,35 +400,28 @@ QRect EmojiInteractions::computeRect(const Play &play) const {
 	if (viewTop < 0) {
 		return QRect();
 	}
-	if (play.type == Stickers::EffectType::MessageEffect) {
-		const auto icon = view->effectIconGeometry();
-		if (icon.isEmpty()) {
-			return QRect();
-		}
-		const auto size = play.outer;
-		const auto shift = view->hasRightLayout()
-			? (-size.width() / 3)
-			: (size.width() / 3);
-		return QRect(
-			shift + icon.x() + (icon.width() - size.width()) / 2,
-			viewTop + icon.y() + (icon.height() - size.height()) / 2,
-			size.width(),
-			size.height());
+	const auto message = (play.type == Stickers::EffectType::MessageEffect);
+	const auto anchor = message
+		? view->effectIconGeometry()
+		: view->innerGeometry();
+	if (message && anchor.isEmpty()) {
+		return QRect();
 	}
-	const auto sticker = play.inner;
 	const auto size = play.outer;
-	const auto shift = (play.type == Stickers::EffectType::PremiumSticker)
-		? int(sticker.width() * kPremiumShift)
-		: (size.width() / 40);
-	const auto inner = view->innerGeometry();
-	const auto rightAligned = view->hasRightLayout();
-	const auto left = rightAligned
-		? (inner.x() + inner.width() + shift - size.width())
-		: (inner.x() - shift);
-	const auto top = viewTop
-		+ inner.y()
-		+ (sticker.height() - size.height()) / 2;
-	return QRect(QPoint(left, top), size).translated(play.shift);
+	const auto origin = tdesktop_history_emoji_rect_origin(
+		viewTop,
+		{ anchor.x(), anchor.y() },
+		anchor.width(),
+		anchor.height(),
+		size.width(),
+		size.height(),
+		view->hasRightLayout(),
+		play.type == Stickers::EffectType::PremiumSticker,
+		message,
+		play.inner.width(),
+		play.inner.height());
+	const auto rect = QRect(QPoint(origin.x, origin.y), size);
+	return message ? rect : rect.translated(play.shift);
 }
 
 void EmojiInteractions::paint(not_null<QWidget*> layer, QRect clip) {
@@ -453,7 +465,7 @@ void EmojiInteractions::paint(not_null<QWidget*> layer, QRect clip) {
 			play.framesCount = information.framesCount;
 			play.frameRate = information.frameRate;
 		}
-		if (play.started && !play.frame) {
+		if (tdesktop_history_emoji_loop_finished(play.started, play.frame)) {
 			play.finished = true;
 			addRect(target);
 			continue;
@@ -488,31 +500,33 @@ void EmojiInteractions::paint(not_null<QWidget*> layer, QRect clip) {
 }
 
 void EmojiInteractions::checkDelayed() {
-	if (_delayed.empty() || _plays.size() >= kMaxPlays) {
+	if (!tdesktop_history_emoji_scan_delayed(
+			!_delayed.empty(),
+			_plays.size())) {
 		return;
 	}
-	auto withTooLittleDelay = false;
 	auto withHalfPlayed = false;
 	for (const auto &play : _plays) {
-		if (!play.framesCount
-			|| !play.frameRate
-			|| !play.frame
-			|| (play.frame * crl::time(1000)
-				< kSmallDelay * play.frameRate)) {
-			withTooLittleDelay = true;
-			break;
-		} else if (play.frame * 2 > play.framesCount) {
+		const auto delay = tdesktop_history_emoji_frame_delay(
+			play.frame,
+			play.framesCount,
+			play.frameRate);
+		if (delay == FrameDelay::TooEarly) {
+			return;
+		} else if (delay == FrameDelay::PastHalf) {
 			withHalfPlayed = true;
 		}
 	}
-	if (withTooLittleDelay) {
-		return;
-	} else if (_plays.size() >= kMaxPlaysWithSmallDelay && !withHalfPlayed) {
+	if (!tdesktop_history_emoji_start_delayed(
+			_plays.size(),
+			withHalfPlayed)) {
 		return;
 	}
 	const auto now = crl::now();
 	const auto i = ranges::find_if(_delayed, [&](const Delayed &delayed) {
-		return (delayed.shouldHaveStartedAt + kDropDelayedAfterDelay > now);
+		return tdesktop_history_emoji_delayed_live(
+			delayed.shouldHaveStartedAt,
+			now);
 	});
 	if (i == end(_delayed)) {
 		_delayed.clear();
