@@ -11,89 +11,92 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "statistics/chart_lines_filter_controller.h"
 #include "statistics/statistics_common.h"
 
+#include <cstdint>
+
 namespace Statistic {
+namespace {
+
+struct PiePart {
+	float64 roundedPercentage;
+	float64 stackedAngle;
+	std::int32_t displayPercentage;
+};
+
+struct PieLine {
+	const ChartValue *values;
+	std::size_t count;
+	float64 alpha;
+};
+
+extern "C" bool tdesktop_statistics_pie_parts(
+	const float64 *sums,
+	std::size_t count,
+	float64 total,
+	bool round,
+	PiePart *parts);
+
+extern "C" bool tdesktop_statistics_pie_parts_by_indices(
+	const PieLine *lines,
+	std::size_t count,
+	float64 min,
+	float64 max,
+	bool filtered,
+	PiePart *parts);
+
+PiePartData MakePiePartData(
+		const std::vector<PiePart> &parts,
+		bool singlePart) {
+	auto result = PiePartData();
+	result.pieHasSinglePart = singlePart;
+	result.parts.reserve(parts.size());
+	for (const auto &part : parts) {
+		result.parts.push_back({
+			part.roundedPercentage,
+			part.stackedAngle,
+			QString::number(part.displayPercentage) + '%',
+		});
+	}
+	return result;
+}
+
+} // namespace
 
 PiePartData PiePartsPercentage(
 		const std::vector<float64> &sums,
 		float64 totalSum,
 		bool round) {
-	auto result = PiePartData();
-	result.parts.reserve(sums.size());
-	auto stackedPercentage = 0.;
-
-	auto sumPercDiffs = 0.;
-	auto maxPercDiff = 0.;
-	auto minPercDiff = 0.;
-	auto maxPercDiffIndex = int(-1);
-	auto minPercDiffIndex = int(-1);
-	auto roundedPercentagesSum = 0.;
-
-	result.pieHasSinglePart = false;
-	constexpr auto kPerChar = '%';
-	for (auto k = 0; k < sums.size(); k++) {
-		const auto rawPercentage = totalSum ? (sums[k] / totalSum) : 0.;
-		const auto rounded = round
-			? (0.01 * std::round(rawPercentage * 100.))
-			: rawPercentage;
-		roundedPercentagesSum += rounded;
-		const auto diff = rawPercentage - rounded;
-		sumPercDiffs += diff;
-		const auto diffAbs = std::abs(diff);
-		if (maxPercDiff < diffAbs) {
-			maxPercDiff = diffAbs;
-			maxPercDiffIndex = k;
-		}
-		if (minPercDiff < diffAbs) {
-			minPercDiff = diffAbs;
-			minPercDiffIndex = k;
-		}
-
-		stackedPercentage += rounded;
-		result.parts.push_back({
-			rounded,
-			stackedPercentage * 360. - 180.,
-			QString::number(int(rounded * 100)) + kPerChar,
-		});
-		result.pieHasSinglePart |= (rounded == 1.);
-	}
-	if (round) {
-		const auto index = (roundedPercentagesSum > 1.)
-			? maxPercDiffIndex
-			: minPercDiffIndex;
-		if (index >= 0) {
-			result.parts[index].roundedPercentage += sumPercDiffs;
-			result.parts[index].percentageText = QString::number(
-				int(result.parts[index].roundedPercentage * 100)) + kPerChar;
-			const auto angleShrink = (sumPercDiffs) * 360.;
-			for (auto &part : result.parts) {
-				part.stackedAngle += angleShrink;
-			}
-		}
-	}
-	return result;
+	auto parts = std::vector<PiePart>(sums.size());
+	const auto singlePart = tdesktop_statistics_pie_parts(
+		sums.data(),
+		sums.size(),
+		totalSum,
+		round,
+		parts.data());
+	return MakePiePartData(parts, singlePart);
 }
 
 PiePartData PiePartsPercentageByIndices(
 		const Data::StatisticalChart &chartData,
 		const std::shared_ptr<LinesFilterController> &linesFilter,
 		const Limits &xIndices) {
-	auto sums = std::vector<float64>();
-	sums.reserve(chartData.lines.size());
-	auto totalSum = 0.;
+	auto lines = std::vector<PieLine>();
+	lines.reserve(chartData.lines.size());
 	for (const auto &line : chartData.lines) {
-		auto sum = ChartValue(0);
-		for (auto i = xIndices.min; i <= xIndices.max; i++) {
-			const auto index = int(base::SafeRound(i));
-			Assert(index >= 0 && index < line.y.size());
-			sum += line.y[i];
-		}
-		if (linesFilter) {
-			sum *= linesFilter->alpha(line.id);
-		}
-		totalSum += sum;
-		sums.push_back(sum);
+		lines.push_back({
+			line.y.data(),
+			line.y.size(),
+			linesFilter ? linesFilter->alpha(line.id) : 1.,
+		});
 	}
-	return PiePartsPercentage(sums, totalSum, true);
+	auto parts = std::vector<PiePart>(lines.size());
+	const auto singlePart = tdesktop_statistics_pie_parts_by_indices(
+		lines.data(),
+		lines.size(),
+		xIndices.min,
+		xIndices.max,
+		bool(linesFilter),
+		parts.data());
+	return MakePiePartData(parts, singlePart);
 }
 
 } // namespace Statistic

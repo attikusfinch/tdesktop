@@ -9,7 +9,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "statistics/statistics_types.h"
 
+#include <memory>
+
 namespace Statistic {
+
+struct TgStatisticsSegmentTree;
 
 class SegmentTree final {
 public:
@@ -17,7 +21,7 @@ public:
 	SegmentTree(std::vector<ChartValue> array);
 
 	[[nodiscard]] bool empty() const {
-		return _array.empty();
+		return !_tree;
 	}
 	[[nodiscard]] explicit operator bool() const {
 		return !empty();
@@ -27,44 +31,7 @@ public:
 	[[nodiscard]] ChartValue rMinQ(int from, int to);
 
 private:
-	struct Node final {
-		ChartValue sum = 0;
-		ChartValue max = 0;
-		ChartValue min = 0;
-
-		struct PendingVal {
-			[[nodiscard]] explicit operator bool() const {
-				return available;
-			}
-			ChartValue value = 0;
-			bool available = false;
-		};
-		PendingVal pendingVal;
-
-		int from = 0;
-		int to = 0;
-
-		[[nodiscard]] int size() {
-			return to - from + 1;
-		}
-	};
-
-	void build(ChartValue v, int from, int size);
-	void propagate(ChartValue v);
-	void change(Node &n, ChartValue value);
-
-	[[nodiscard]] ChartValue rMaxQ(ChartValue v, int from, int to);
-	[[nodiscard]] ChartValue rMinQ(ChartValue v, int from, int to);
-
-	[[nodiscard]] bool contains(int from1, int to1, int from2, int to2) const;
-	[[nodiscard]] bool intersects(
-		int from1,
-		int to1,
-		int from2,
-		int to2) const;
-
-	std::vector<ChartValue> _array;
-	std::vector<Node> _heap;
+	std::shared_ptr<const TgStatisticsSegmentTree> _tree;
 
 };
 
