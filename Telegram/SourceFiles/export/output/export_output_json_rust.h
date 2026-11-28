@@ -433,6 +433,32 @@ struct JsonMessageInvoice {
 	std::size_t depth;
 };
 
+struct JsonBotAllowed {
+	std::uint64_t appId;
+	JsonBytes app;
+	JsonBytes domain;
+	std::uint8_t attachMenu;
+	std::uint8_t fromRequest;
+};
+
+struct JsonPhoneCall {
+	std::int32_t duration;
+	std::uint8_t conference;
+	std::uint8_t state;
+};
+
+struct JsonGroupCall {
+	std::int32_t duration;
+};
+
+struct JsonInviteToGroupCall {
+	JsonBytes members;
+};
+
+struct JsonGroupCallScheduled {
+	std::int64_t date;
+};
+
 struct JsonRichNode {
 	JsonBytes text;
 	JsonBytes additional;
@@ -705,6 +731,36 @@ void desktop_export_json_message_game(
 
 void desktop_export_json_message_invoice(
 	const JsonMessageInvoice *input,
+	JsonWriteFields write,
+	void *context) noexcept;
+void desktop_export_json_bot_allowed(
+	const JsonBotAllowed *input,
+	JsonWriteFields write,
+	void *context);
+
+void desktop_export_json_secure_values_sent(
+	const std::int32_t *types,
+	std::size_t count,
+	std::size_t depth,
+	JsonWriteFields write,
+	void *context);
+void desktop_export_json_phone_call(
+	const JsonPhoneCall *input,
+	JsonWriteFields write,
+	void *context) noexcept;
+
+void desktop_export_json_group_call(
+	const JsonGroupCall *input,
+	JsonWriteFields write,
+	void *context) noexcept;
+
+void desktop_export_json_invite_to_group_call(
+	const JsonInviteToGroupCall *input,
+	JsonWriteFields write,
+	void *context) noexcept;
+
+void desktop_export_json_group_call_scheduled(
+	const JsonGroupCallScheduled *input,
 	JsonWriteFields write,
 	void *context) noexcept;
 void desktop_export_json_item_start(

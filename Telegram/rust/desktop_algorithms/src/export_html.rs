@@ -1,4 +1,5 @@
 mod articles;
+mod bot_permissions;
 mod buttons;
 mod checklist_actions;
 mod contacts;

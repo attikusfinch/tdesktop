@@ -578,6 +578,14 @@ struct MessageMediaCard {
 
 using WriteMessageMediaCard = void (*)(void *, const MessageMediaCard *);
 
+struct BotAllowedInput {
+	Bytes app;
+	Bytes domain;
+	bool attachMenu;
+	bool fromRequest;
+	bool hasApp;
+};
+
 using Write = void (*)(void *, const char *, std::size_t);
 
 // All buffers are borrowed for the duration of the call. The sink consumes
@@ -793,6 +801,17 @@ void tg_export_html_message_game(
 	const MessageGameInput &input,
 	void *context,
 	WriteMessageMediaCard write);
+
+void tg_export_html_bot_allowed(
+	const BotAllowedInput &input,
+	void *context,
+	Write write);
+
+void tg_export_html_secure_values_sent(
+	const std::int32_t *types,
+	std::size_t count,
+	void *context,
+	Write write);
 
 void tg_export_html_escape(
 	Bytes value, bool linkify, void *context, Write write);
