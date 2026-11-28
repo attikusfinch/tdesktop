@@ -7,9 +7,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "data/business/data_shortcut_messages.h"
 
-#include "api/api_hash.h"
+#include "data/business/data_shortcut_messages_rust.h"
+
 #include "api/api_text_entities.h"
-#include "apiwrap.h"
 #include "apiwrap.h"
 #include "base/unixtime.h"
 #include "data/data_messages.h"
@@ -37,8 +37,17 @@ constexpr auto kRequestTimeLimit = 60 * crl::time(1000);
 	return (id - ScheduledMaxMsgId - 1);
 }
 
-[[nodiscard]] bool TooEarlyForRequest(crl::time received) {
-	return (received > 0) && (received + kRequestTimeLimit > crl::now());
+[[nodiscard]] std::vector<ShortcutRow> ShortcutRows(const Shortcuts &list) {
+	auto result = std::vector<ShortcutRow>();
+	result.reserve(list.list.size());
+	for (const auto &[id, shortcut] : list.list) {
+		result.push_back({
+			shortcut.name.utf16(),
+			std::size_t(shortcut.name.size()),
+			id,
+		});
+	}
+	return result;
 }
 
 [[nodiscard]] MTPMessage PrepareMessage(
@@ -150,17 +159,18 @@ void ShortcutMessages::clearOldRequests() {
 void ShortcutMessages::updateShortcuts(const QVector<MTPQuickReply> &list) {
 	auto shortcuts = parseShortcuts(list);
 	auto changes = std::vector<ShortcutIdChange>();
-	for (auto &[id, shortcut] : _shortcuts.list) {
-		if (shortcuts.list.contains(id)) {
-			continue;
-		}
-		auto foundId = BusinessShortcutId();
-		for (auto &[realId, real] : shortcuts.list) {
-			if (real.name == shortcut.name) {
-				foundId = realId;
-				break;
-			}
-		}
+	const auto oldRows = ShortcutRows(_shortcuts);
+	const auto serverRows = ShortcutRows(shortcuts);
+	auto targets = std::vector<std::int32_t>(oldRows.size());
+	tdesktop_shortcuts_reconcile(
+		oldRows.data(),
+		oldRows.size(),
+		serverRows.data(),
+		serverRows.size(),
+		targets.data());
+	auto ordinal = std::size_t(0);
+	for (const auto &[id, shortcut] : _shortcuts.list) {
+		const auto foundId = targets[ordinal++];
 		if (foundId) {
 			mergeMessagesFromTo(id, foundId);
 			changes.push_back({ .oldId = id, .newId = foundId });
@@ -193,8 +203,10 @@ void ShortcutMessages::mergeMessagesFromTo(
 
 	auto &from = i->second;
 	auto destroy = base::flat_set<not_null<HistoryItem*>>();
-	for (auto &item : from.items) {
-		if (item->isSending() || item->hasFailed()) {
+	const auto keep = retainedMessages(from, {}, true);
+	for (auto ordinal = std::size_t(0); ordinal != keep.size(); ++ordinal) {
+		auto &item = from.items[ordinal];
+		if (keep[ordinal]) {
 			item->setRealShortcutId(toId);
 			to.items.push_back(std::move(item));
 		} else {
@@ -601,7 +613,11 @@ void ShortcutMessages::cancelRequest(BusinessShortcutId shortcutId) {
 
 void ShortcutMessages::request(BusinessShortcutId shortcutId) {
 	auto &request = _requests[shortcutId];
-	if (request.requestId || TooEarlyForRequest(request.lastReceived)) {
+	if (!tdesktop_shortcut_messages_can_request(
+			request.requestId != 0,
+			request.lastReceived,
+			crl::now(),
+			kRequestTimeLimit)) {
 		return;
 	}
 	const auto i = _data.find(shortcutId);
@@ -642,19 +658,13 @@ void ShortcutMessages::parse(
 			return;
 		}
 		auto received = base::flat_set<not_null<HistoryItem*>>();
-		auto clear = base::flat_set<not_null<HistoryItem*>>();
 		auto &list = _data.emplace(shortcutId, List()).first->second;
 		for (const auto &message : messages) {
 			if (const auto item = append(shortcutId, list, message)) {
 				received.emplace(item);
 			}
 		}
-		for (const auto &owned : list.items) {
-			const auto item = owned.get();
-			if (!item->isSending() && !received.contains(item)) {
-				clear.emplace(item);
-			}
-		}
+		const auto clear = clearedMessages(list, received, false);
 		updated(shortcutId, received, clear);
 	});
 }
@@ -709,13 +719,50 @@ void ShortcutMessages::clearNotSending(BusinessShortcutId shortcutId) {
 	if (i == end(_data)) {
 		return;
 	}
+	updated(shortcutId, {}, clearedMessages(i->second, {}, true));
+}
+
+std::vector<std::uint8_t> ShortcutMessages::retainedMessages(
+		const List &list,
+		const base::flat_set<not_null<HistoryItem*>> &received,
+		bool keepFailed) {
+	auto rows = std::vector<ShortcutMessageRow>();
+	rows.reserve(list.items.size());
+	for (const auto &item : list.items) {
+		rows.push_back({
+			reinterpret_cast<std::uintptr_t>(item.get()),
+			std::uint8_t(item->isSending()),
+			std::uint8_t(item->hasFailed()),
+		});
+	}
+	auto tokens = std::vector<std::uintptr_t>();
+	tokens.reserve(received.size());
+	for (const auto item : received) {
+		tokens.push_back(reinterpret_cast<std::uintptr_t>(item.get()));
+	}
+	auto keep = std::vector<std::uint8_t>(rows.size());
+	tdesktop_shortcut_messages_keep(
+		rows.data(),
+		rows.size(),
+		tokens.data(),
+		tokens.size(),
+		keepFailed,
+		keep.data());
+	return keep;
+}
+
+base::flat_set<not_null<HistoryItem*>> ShortcutMessages::clearedMessages(
+		const List &list,
+		const base::flat_set<not_null<HistoryItem*>> &received,
+		bool keepFailed) {
+	const auto keep = retainedMessages(list, received, keepFailed);
 	auto clear = base::flat_set<not_null<HistoryItem*>>();
-	for (const auto &owned : i->second.items) {
-		if (!owned->isSending() && !owned->hasFailed()) {
-			clear.emplace(owned.get());
+	for (auto ordinal = std::size_t(0); ordinal != keep.size(); ++ordinal) {
+		if (!keep[ordinal]) {
+			clear.emplace(list.items[ordinal].get());
 		}
 	}
-	updated(shortcutId, {}, clear);
+	return clear;
 }
 
 void ShortcutMessages::updated(
@@ -736,7 +783,30 @@ void ShortcutMessages::updated(
 }
 
 void ShortcutMessages::sort(List &list) {
-	ranges::sort(list.items, ranges::less(), &HistoryItem::position);
+	if (list.items.size() < 2) {
+		return;
+	}
+	auto positions = std::vector<ShortcutPosition>();
+	positions.reserve(list.items.size());
+	for (auto ordinal = std::size_t(0); ordinal != list.items.size(); ++ordinal) {
+		const auto position = list.items[ordinal]->position();
+		positions.push_back({
+			position.fullId.peer.value,
+			position.fullId.msg.bare,
+			position.date,
+			ordinal,
+		});
+	}
+	if (!tdesktop_shortcut_messages_order(positions.data(), positions.size())) {
+		ranges::sort(list.items, ranges::less(), &HistoryItem::position);
+		return;
+	}
+	auto sorted = std::vector<OwnedItem>();
+	sorted.reserve(list.items.size());
+	for (const auto &position : positions) {
+		sorted.push_back(std::move(list.items[position.ordinal]));
+	}
+	list.items = std::move(sorted);
 }
 
 void ShortcutMessages::remove(not_null<const HistoryItem*> item) {
@@ -761,23 +831,18 @@ void ShortcutMessages::remove(not_null<const HistoryItem*> item) {
 }
 
 uint64 ShortcutMessages::countListHash(const List &list) const {
-	using namespace Api;
-
-	auto hash = HashInit();
-	auto &&serverside = ranges::views::all(
-		list.items
-	) | ranges::views::filter([](const OwnedItem &item) {
-		return !item->isSending() && !item->hasFailed();
-	}) | ranges::views::reverse;
-	for (const auto &item : serverside) {
-		HashUpdate(hash, lookupId(item.get()).bare);
-		if (const auto edited = item->Get<HistoryMessageEdited>()) {
-			HashUpdate(hash, edited->date);
-		} else {
-			HashUpdate(hash, TimeId(0));
+	auto rows = std::vector<ShortcutHashRow>();
+	rows.reserve(list.itemById.size());
+	for (const auto &item : list.items) {
+		if (!item->isSending() && !item->hasFailed()) {
+			const auto edited = item->Get<HistoryMessageEdited>();
+			rows.push_back({
+				lookupId(item.get()).bare,
+				edited ? edited->date : TimeId(0),
+			});
 		}
 	}
-	return HashFinalize(hash);
+	return tdesktop_shortcut_messages_hash(rows.data(), rows.size());
 }
 
 MTPInputQuickReplyShortcut ShortcutIdToMTP(

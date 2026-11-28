@@ -17,6 +17,7 @@ nice_target_sources(td_lang ${src_loc}
 PRIVATE
     lang/lang_file_parser.cpp
     lang/lang_file_parser.h
+    lang/lang_file_parser_rust.h
     lang/lang_hardcoded.h
     lang/lang_keys.cpp
     lang/lang_keys.h
@@ -35,5 +36,6 @@ PUBLIC
 
 target_link_libraries(td_lang
 PUBLIC
+    tdesktop::desktop_algorithms
     desktop-app::lib_ui
 )

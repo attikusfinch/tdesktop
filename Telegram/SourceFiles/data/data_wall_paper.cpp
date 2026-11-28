@@ -7,6 +7,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "data/data_wall_paper.h"
 
+#include "data/data_wall_paper_rust.h"
+
+#include <algorithm>
+#include <array>
+#include <limits>
+
 #include "core/application.h"
 #include "data/data_document.h"
 #include "data/data_file_origin.h"
@@ -64,112 +70,54 @@ using Ui::MaybeColorFromSerialized;
 	return color ? SerializeColor(*color) : quint32(-1);
 }
 
+[[nodiscard]] WallpaperText WallpaperUnits(const QString &text) {
+	return { text.utf16(), std::size_t(text.size()) };
+}
+
+[[nodiscard]] std::vector<QColor> NativeColors(const WallpaperColors &colors) {
+	auto result = std::vector<QColor>();
+	result.reserve(colors.count);
+	for (auto i = 0U; i != colors.count; ++i) {
+		result.push_back(Ui::ColorFromSerialized(quint32(colors.rgb[i])));
+	}
+	return result;
+}
+
 [[nodiscard]] std::vector<QColor> ColorsFromMTP(
 		const MTPDwallPaperSettings &data) {
-	auto result = std::vector<QColor>();
-	const auto c1 = MaybeColorFromSerialized(data.vbackground_color());
-	if (!c1) {
-		return result;
-	}
-	result.reserve(4);
-	result.push_back(*c1);
-	const auto c2 = MaybeColorFromSerialized(
-		data.vsecond_background_color());
-	if (!c2) {
-		return result;
-	}
-	result.push_back(*c2);
-	const auto c3 = MaybeColorFromSerialized(data.vthird_background_color());
-	if (!c3) {
-		return result;
-	}
-	result.push_back(*c3);
-	const auto c4 = MaybeColorFromSerialized(
-		data.vfourth_background_color());
-	if (!c4) {
-		return result;
-	}
-	result.push_back(*c4);
-	return result;
-}
-
-[[nodiscard]] std::optional<QColor> ColorFromString(QStringView string) {
-	if (string.size() != 6) {
-		return {};
-	} else if (ranges::any_of(string, [](QChar ch) {
-		return (ch < 'a' || ch > 'f')
-			&& (ch < 'A' || ch > 'F')
-			&& (ch < '0' || ch > '9');
-	})) {
-		return {};
-	}
-	const auto component = [](QStringView text, int index) {
-		const auto decimal = [](QChar hex) {
-			const auto code = hex.unicode();
-			return (code >= '0' && code <= '9')
-				? int(code - '0')
-				: (code >= 'a' && code <= 'f')
-				? int(code - 'a' + 0x0a)
-				: int(code - 'A' + 0x0a);
-		};
-		index *= 2;
-		return decimal(text[index]) * 0x10 + decimal(text[index + 1]);
-	};
-	return QColor(
-		component(string, 0),
-		component(string, 1),
-		component(string, 2),
-		255);
-}
-
-[[nodiscard]] std::vector<QColor> ColorsFromString(const QString &string) {
-	constexpr auto kMaxColors = 4;
-	const auto view = QStringView(string);
-	const auto count = int(view.size() / 6);
-	if (!count || count > kMaxColors || view.size() != count * 7 - 1) {
-		return {};
-	}
-	auto result = std::vector<QColor>();
-	result.reserve(count);
-	for (auto i = 0; i != count; ++i) {
-		if (i + 1 < count
-			&& view[i * 7 + 6] != '~'
-			&& (count > 2 || view[i * 7 + 6] != '-')) {
-			return {};
-		} else if (const auto parsed = ColorFromString(view.mid(i * 7, 6))) {
-			result.push_back(*parsed);
-		} else {
-			return {};
+	auto rgb = std::array<std::uint32_t, 4>();
+	auto present = std::uint8_t(0);
+	const auto read = [&](int index, const tl::conditional<MTPint> &value) {
+		if (value) {
+			rgb[index] = std::uint32_t(value->v);
+			present |= std::uint8_t(1 << index);
 		}
-	}
-	return result;
+	};
+	read(0, data.vbackground_color());
+	read(1, data.vsecond_background_color());
+	read(2, data.vthird_background_color());
+	read(3, data.vfourth_background_color());
+	return NativeColors(tdesktop_wallpaper_mtp_colors(rgb.data(), present));
 }
 
-[[nodiscard]] QString StringFromColor(QColor color) {
-	const auto component = [](int value) {
-		const auto hex = [](int value) {
-			value = std::clamp(value, 0, 15);
-			return (value > 9)
-				? QChar('a' + (value - 10))
-				: QChar('0' + value);
-		};
-		return QString() + hex(value / 16) + hex(value % 16);
-	};
-	return component(color.red())
-		+ component(color.green())
-		+ component(color.blue());
+[[nodiscard]] WallpaperColors ParseColors(const QString &string) {
+	return tdesktop_wallpaper_parse_colors(WallpaperUnits(string));
 }
 
 [[nodiscard]] QString StringFromColors(const std::vector<QColor> &colors) {
 	Expects(!colors.empty());
 
-	auto strings = QStringList();
-	strings.reserve(colors.size());
+	auto rgb = std::vector<WallpaperRgb>();
+	rgb.reserve(colors.size());
 	for (const auto &color : colors) {
-		strings.push_back(StringFromColor(color));
+		rgb.push_back({ color.red(), color.green(), color.blue() });
 	}
-	const auto separator = (colors.size() > 2) ? '~' : '-';
-	return strings.join(separator);
+	auto encoded = QByteArray(qsizetype(rgb.size() * 7), '\0');
+	const auto size = tdesktop_wallpaper_encode_colors(
+		rgb.data(),
+		rgb.size(),
+		encoded.data());
+	return QString::fromLatin1(encoded.constData(), qsizetype(size));
 }
 
 [[nodiscard]] qint32 RawFromLegacyFlags(qint32 legacyFlags) {
@@ -259,7 +207,11 @@ float64 WallPaper::patternOpacity() const {
 
 int WallPaper::gradientRotation() const {
 	// In case of complex gradients rotation value is dynamic.
-	return (_backgroundColors.size() < 3) ? _rotation : 0;
+	return tdesktop_wallpaper_presentation(
+		_backgroundColors.size(),
+		_intensity,
+		_rotation,
+		isPattern()).gradientRotation;
 }
 
 bool WallPaper::hasShareUrl() const {
@@ -267,25 +219,23 @@ bool WallPaper::hasShareUrl() const {
 }
 
 QStringList WallPaper::collectShareParams() const {
+	const auto presentation = tdesktop_wallpaper_presentation(
+		_backgroundColors.size(),
+		_intensity,
+		_rotation,
+		isPattern());
 	auto result = QStringList();
-	if (isPattern()) {
-		if (!backgroundColors().empty()) {
-			result.push_back(
-				"bg_color=" + StringFromColors(backgroundColors()));
-		}
-		if (_intensity) {
-			result.push_back("intensity=" + QString::number(_intensity));
-		}
+	if (presentation.shareColors) {
+		result.push_back("bg_color=" + StringFromColors(_backgroundColors));
 	}
-	if (_rotation && backgroundColors().size() == 2) {
+	if (presentation.shareIntensity) {
+		result.push_back("intensity=" + QString::number(_intensity));
+	}
+	if (presentation.shareRotation) {
 		result.push_back("rotation=" + QString::number(_rotation));
 	}
-	auto mode = QStringList();
 	if (_blurred) {
-		mode.push_back("blur");
-	}
-	if (!mode.isEmpty()) {
-		result.push_back("mode=" + mode.join('+'));
+		result.push_back("mode=blur");
 	}
 	return result;
 }
@@ -377,40 +327,34 @@ MTPWallPaperSettings WallPaper::mtpSettings() const {
 
 WallPaper WallPaper::withUrlParams(
 		const QMap<QString, QString> &params) const {
+	const auto mode = params.value("mode");
+	const auto candidates = std::array{
+		_slug,
+		params.value("bg_color"),
+		params.value("gradient"),
+		params.value("color"),
+		params.value("slug"),
+	};
+	auto candidateViews = std::array<WallpaperText, candidates.size()>();
+	std::transform(
+		candidates.begin(),
+		candidates.end(),
+		candidateViews.begin(),
+		WallpaperUnits);
+	auto intensityOk = false;
+	const auto intensity = params.value("intensity").toInt(&intensityOk);
+	const auto settings = tdesktop_wallpaper_url_settings(
+		WallpaperUnits(mode),
+		candidateViews.data(),
+		candidateViews.size(),
+		intensityOk ? intensity : std::numeric_limits<std::int32_t>::max(),
+		params.value("rotation").toInt(),
+		kDefaultIntensity);
 	auto result = *this;
-	result._blurred = false;
-	result._backgroundColors = ColorsFromString(_slug);
-	result._intensity = kDefaultIntensity;
-	if (auto mode = params.value("mode"); !mode.isEmpty()) {
-		const auto list = mode.replace('+', ' ').split(' ');
-		for (const auto &change : list) {
-			if (change == u"blur"_q) {
-				result._blurred = true;
-			}
-		}
-	}
-	if (result._backgroundColors.empty()) {
-		result._backgroundColors = ColorsFromString(params.value("bg_color"));
-	}
-	if (result._backgroundColors.empty()) {
-		result._backgroundColors = ColorsFromString(params.value("gradient"));
-	}
-	if (result._backgroundColors.empty()) {
-		result._backgroundColors = ColorsFromString(params.value("color"));
-	}
-	if (result._backgroundColors.empty()) {
-		result._backgroundColors = ColorsFromString(params.value("slug"));
-	}
-	if (const auto string = params.value("intensity"); !string.isEmpty()) {
-		auto ok = false;
-		const auto intensity = string.toInt(&ok);
-		if (ok && base::in_range(intensity, -100, 101)) {
-			result._intensity = intensity;
-		}
-	}
-	result._rotation = params.value("rotation").toInt();
-	result._rotation = (std::clamp(result._rotation, 0, 315) / 45) * 45;
-
+	result._blurred = (settings.blurred != 0);
+	result._backgroundColors = NativeColors(settings.colors);
+	result._intensity = settings.intensity;
+	result._rotation = settings.rotation;
 	return result;
 }
 
@@ -429,7 +373,7 @@ WallPaper WallPaper::withPatternIntensity(int intensity) const {
 WallPaper WallPaper::withBackgroundColors(std::vector<QColor> colors) const {
 	auto result = *this;
 	result._backgroundColors = std::move(colors);
-	if (!ColorsFromString(_slug).empty()) {
+	if (ParseColors(_slug).count != 0) {
 		result._slug = StringFromColors(result._backgroundColors);
 	}
 	return result;
@@ -440,7 +384,7 @@ WallPaper WallPaper::withParamsFrom(const WallPaper &other) const {
 	result._blurred = other._blurred;
 	if (!other._backgroundColors.empty()) {
 		result._backgroundColors = other._backgroundColors;
-		if (!ColorsFromString(_slug).empty()) {
+		if (ParseColors(_slug).count != 0) {
 			result._slug = StringFromColors(result._backgroundColors);
 		}
 	}
@@ -661,8 +605,8 @@ std::optional<WallPaper> WallPaper::FromLegacySerialized(
 	result._accessHash = accessHash;
 	result._flags = WallPaperFlags::from_raw(RawFromLegacyFlags(flags));
 	result._slug = slug;
-	if (const auto color = ColorFromString(slug)) {
-		result._backgroundColors.push_back(*color);
+	if (const auto colors = ParseColors(slug); colors.count == 1) {
+		result._backgroundColors = NativeColors(colors);
 	}
 	return result;
 }
@@ -676,13 +620,13 @@ std::optional<WallPaper> WallPaper::FromLegacyId(qint32 legacyId) {
 }
 
 std::optional<WallPaper> WallPaper::FromColorsSlug(const QString &slug) {
-	auto colors = ColorsFromString(slug);
-	if (colors.empty()) {
+	const auto colors = ParseColors(slug);
+	if (!colors.count) {
 		return std::nullopt;
 	}
 	auto result = CustomWallPaper();
 	result._slug = slug;
-	result._backgroundColors = std::move(colors);
+	result._backgroundColors = NativeColors(colors);
 	return result;
 }
 

@@ -107,6 +107,7 @@ function renderProject(project) {
 window.acceptMigrationSnapshot = state=>{
   data=state;
   $("scope").textContent=data.project.scope==null?"—":nf.format(data.project.scope);
+  $("touched").textContent=data.project.touched==null?"—":nf.format(data.project.touched);
   $("verified").textContent=data.project.verified==null?"—":nf.format(data.project.verified);
   renderProject(data.project);
   $("sample").textContent="Снимок "+new Date(data.time*1000).toLocaleTimeString("ru-RU");
