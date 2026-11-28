@@ -10,6 +10,7 @@ mod poll_todos;
 mod reactions;
 mod references;
 mod sessions;
+mod star_gifts;
 mod story_slices;
 mod tables;
 

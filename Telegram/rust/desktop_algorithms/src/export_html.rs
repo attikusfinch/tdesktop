@@ -1,8 +1,10 @@
 mod articles;
 mod buttons;
+mod checklist_actions;
 mod contacts;
 mod galleries;
 mod gift_actions;
+mod gift_offers;
 mod giveaways;
 mod lists;
 mod media;

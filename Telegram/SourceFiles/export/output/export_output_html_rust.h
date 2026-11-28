@@ -396,6 +396,42 @@ struct ProfileMediaEntry {
 	std::size_t detailCount;
 };
 
+struct TodoCompletionsInput {
+	Bytes from;
+	Bytes reply;
+	const int *completed;
+	std::size_t completedCount;
+	const int *incompleted;
+	std::size_t incompletedCount;
+};
+
+struct TodoAppendTasksInput {
+	Bytes from;
+	const Bytes *tasks;
+	std::size_t count;
+};
+
+struct PollAnswerActionInput {
+	Bytes from;
+	Bytes option;
+	bool added;
+};
+
+struct GiftOfferInput {
+	Bytes title;
+	Bytes otherName;
+	Bytes deadline;
+	std::int64_t whole;
+	std::int64_t nano;
+	std::int32_t number;
+	bool ton;
+	bool out;
+	bool outcome;
+	bool expired;
+	bool accepted;
+	bool declined;
+};
+
 using Write = void (*)(void *, const char *, std::size_t);
 
 // All buffers are borrowed for the duration of the call. The sink consumes
@@ -515,6 +551,24 @@ void tg_export_html_profile_media_entries(
 	void *context,
 	bool (*read)(void *, std::size_t, ProfileMediaInput *),
 	void (*write)(void *, std::size_t, const ProfileMediaEntry *));
+
+void tg_export_html_todo_completions(
+	const TodoCompletionsInput &input,
+	void *context,
+	Write write);
+void tg_export_html_todo_append_tasks(
+	const TodoAppendTasksInput &input,
+	void *context,
+	Write write);
+void tg_export_html_poll_answer_action(
+	const PollAnswerActionInput &input,
+	void *context,
+	Write write);
+
+void tg_export_html_gift_offer(
+	const GiftOfferInput &input,
+	void *context,
+	Write write);
 
 void tg_export_html_escape(
 	Bytes value, bool linkify, void *context, Write write);

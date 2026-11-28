@@ -1440,10 +1440,25 @@ QByteArray SerializeMessage(
 	const auto pushAction = [&](const QByteArray &action) {
 		push("action", action);
 	};
-	const auto pushPrice = [&](CreditsAmount price) {
-		push("price_amount_whole", NumberToString(price.whole()));
-		push("price_amount_nano", NumberToString(price.nano()));
-		push("price_currency", price.ton() ? "TON" : "Stars");
+	const auto actionPrice = [](CreditsAmount price) {
+		return details::JsonActionPrice{
+			price.whole(),
+			price.nano(),
+			std::uint8_t(price.ton()),
+		};
+	};
+	using Fields = decltype(values);
+	const auto appendFields = [](
+			void *context,
+			const details::JsonField *fields,
+			std::size_t count) noexcept {
+		auto &result = *static_cast<Fields*>(context);
+		for (auto i = std::size_t(); i != count; ++i) {
+			const auto &[key, value] = fields[i];
+			result.emplace_back(
+				QByteArray(key.data, qsizetype(key.size)),
+				QByteArray(value.data, qsizetype(value.size)));
+		}
 	};
 	const auto pushTTL = [&](
 			const QByteArray &label = "self_destruct_period_seconds") {
@@ -1764,27 +1779,26 @@ QByteArray SerializeMessage(
 		push("transaction_id", data.transactionId);
 	}, [&](const ActionStarGift &data) {
 		pushActor();
-		if (data.offer) {
-			pushAction(data.offerOutcome
-				? "star_gift_purchase_offer_declined"
-				: "star_gift_purchase_offer");
-			push("gift_id", data.giftId);
-			pushPrice(data.offerPrice);
-			if (data.offerOutcome) {
-				push("expired", data.offerExpired);
-			} else {
-				push("expires", data.offerExpireAt);
-				push("accepted", data.offerAccepted);
-				push("declined", data.offerDeclined);
-			}
-			return;
+		const auto input = details::JsonStarGiftAction{
+			.price = actionPrice(data.offerPrice),
+			.giftId = data.giftId,
+			.stars = data.stars,
+			.expires = data.offerExpireAt,
+			.limited = std::uint8_t(data.limited),
+			.anonymous = std::uint8_t(data.anonymous),
+			.offer = std::uint8_t(data.offer),
+			.outcome = std::uint8_t(data.offerOutcome),
+			.expired = std::uint8_t(data.offerExpired),
+			.accepted = std::uint8_t(data.offerAccepted),
+			.declined = std::uint8_t(data.offerDeclined),
+		};
+		details::desktop_export_json_star_gift_action(
+			&input,
+			appendFields,
+			&values);
+		if (!data.offer) {
+			pushBare("gift_text", SerializeText(context, data.text));
 		}
-		pushAction("send_star_gift");
-		push("gift_id", data.giftId);
-		push("stars", data.stars);
-		push("is_limited", data.limited);
-		push("is_anonymous", data.anonymous);
-		pushBare("gift_text", SerializeText(context, data.text));
 	}, [&](const ActionPaidMessagesRefunded &data) {
 		pushActor();
 		pushAction("paid_messages_refund");
@@ -1823,24 +1837,29 @@ QByteArray SerializeMessage(
 		push("option", data.option);
 	}, [&](const ActionSuggestedPostApproval &data) {
 		pushActor();
-		pushAction("process_suggested_post");
-		if (data.rejected) {
-			pushBare("rejected", "true");
-			if (!data.rejectComment.isEmpty()) {
-				push("comment", data.rejectComment);
-			}
-		} else {
-			pushPrice(data.price);
-			push("scheduled_date", data.scheduleDate);
-		}
+		const auto input = details::JsonSuggestedPostApproval{
+			.price = actionPrice(data.price),
+			.comment = BorrowJsonBytes(data.rejectComment),
+			.scheduledDate = data.scheduleDate,
+			.rejected = std::uint8_t(data.rejected),
+		};
+		details::desktop_export_json_suggested_post_approval(
+			&input,
+			appendFields,
+			&values);
 	}, [&](const ActionSuggestedPostSuccess &data) {
 		pushActor();
-		pushAction("suggested_post_success");
-		pushPrice(data.price);
+		const auto price = actionPrice(data.price);
+		details::desktop_export_json_suggested_post_success(
+			&price,
+			appendFields,
+			&values);
 	}, [&](const ActionSuggestedPostRefund &data) {
 		pushActor();
-		pushAction("suggested_post_refund");
-		push("user_initiated", data.payerInitiated);
+		details::desktop_export_json_suggested_post_refund(
+			std::uint8_t(data.payerInitiated),
+			appendFields,
+			&values);
 	}, [&](const ActionSuggestBirthday &data) {
 		pushActor();
 		pushAction("suggest_birthday");
@@ -1970,20 +1989,9 @@ QByteArray SerializeMessage(
 			std::uint8_t(data.isAudioFile),
 			std::uint8_t(data.spoilered),
 		};
-		using Fields = decltype(values);
 		details::desktop_export_json_document_metadata(
 			&input,
-			[](void *context,
-					const details::JsonField *fields,
-					std::size_t count) noexcept {
-				auto &result = *static_cast<Fields*>(context);
-				for (auto i = std::size_t(); i != count; ++i) {
-					const auto &[key, value] = fields[i];
-					result.emplace_back(
-						QByteArray(key.data, qsizetype(key.size)),
-						QByteArray(value.data, qsizetype(value.size)));
-				}
-			},
+			appendFields,
 			&values);
 	}, [&](const SharedContact &data) {
 		pushBare("contact_information", SerializeObject(context, {

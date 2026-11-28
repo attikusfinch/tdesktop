@@ -304,10 +304,37 @@ struct JsonDocumentMetadata {
 	std::uint8_t spoilered;
 };
 
-using JsonWriteDocumentFields = void (*)(
+using JsonWriteFields = void (*)(
 	void *,
 	const JsonField *,
 	std::size_t) noexcept;
+
+struct JsonActionPrice {
+	std::int64_t whole;
+	std::int64_t nano;
+	std::uint8_t ton;
+};
+
+struct JsonStarGiftAction {
+	JsonActionPrice price;
+	std::uint64_t giftId;
+	std::int64_t stars;
+	std::int64_t expires;
+	std::uint8_t limited;
+	std::uint8_t anonymous;
+	std::uint8_t offer;
+	std::uint8_t outcome;
+	std::uint8_t expired;
+	std::uint8_t accepted;
+	std::uint8_t declined;
+};
+
+struct JsonSuggestedPostApproval {
+	JsonActionPrice price;
+	JsonBytes comment;
+	std::int64_t scheduledDate;
+	std::uint8_t rejected;
+};
 
 struct JsonRichNode {
 	JsonBytes text;
@@ -508,7 +535,26 @@ void desktop_export_json_giveaway_results(
 	void *context);
 void desktop_export_json_document_metadata(
 	const JsonDocumentMetadata *input,
-	JsonWriteDocumentFields write,
+	JsonWriteFields write,
+	void *context) noexcept;
+void desktop_export_json_star_gift_action(
+	const JsonStarGiftAction *input,
+	JsonWriteFields write,
+	void *context) noexcept;
+
+void desktop_export_json_suggested_post_approval(
+	const JsonSuggestedPostApproval *input,
+	JsonWriteFields write,
+	void *context) noexcept;
+
+void desktop_export_json_suggested_post_success(
+	const JsonActionPrice *price,
+	JsonWriteFields write,
+	void *context) noexcept;
+
+void desktop_export_json_suggested_post_refund(
+	std::uint8_t payerInitiated,
+	JsonWriteFields write,
 	void *context) noexcept;
 void desktop_export_json_item_start(
 	const JsonBytes *key,
