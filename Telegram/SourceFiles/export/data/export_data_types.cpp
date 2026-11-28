@@ -9,6 +9,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 struct GeoPointLocation;
 
+#include "export/data/export_dialogs_rust.h"
 #include "export/data/export_entities_rust.h"
 #include "export/data/export_media_paths_rust.h"
 #include "export/export_settings.h"
@@ -3465,43 +3466,59 @@ bool AddMigrateFromSlice(
 }
 
 void FinalizeDialogsInfo(DialogsInfo &info, const Settings &settings) {
-	auto &chats = info.chats;
-	auto &left = info.left;
-	const auto fullCount = chats.size() + left.size();
-	const auto digits = Data::NumberToString(fullCount - 1).size();
-	auto index = 0;
-	for (auto &dialog : chats) {
-		const auto number = Data::NumberToString(++index, digits, '0');
-		dialog.relativePath = settings.onlySinglePeer()
-			? QString()
-			: "chats/chat_" + QString::fromUtf8(number) + '/';
+	const auto singlePeer = settings.onlySinglePeer();
+	Assert(info.left.empty() || !singlePeer);
 
-		using DialogType = DialogInfo::Type;
-		using Type = Settings::Type;
-		const auto setting = [&] {
-			switch (dialog.type) {
-			case DialogType::Self:
-			case DialogType::Personal: return Type::PersonalChats;
-			case DialogType::Bot: return Type::BotChats;
-			case DialogType::PrivateGroup:
-			case DialogType::PrivateSupergroup: return Type::PrivateGroups;
-			case DialogType::PrivateChannel: return Type::PrivateChannels;
-			case DialogType::PublicSupergroup: return Type::PublicGroups;
-			case DialogType::PublicChannel: return Type::PublicChannels;
-			}
-			Unexpected("Type in ApiWrap::onlyMyMessages.");
-		}();
-		dialog.onlyMyMessages = (dialog.type != DialogType::Personal)
-			&& ((settings.fullChats & setting) != setting);
+	using DialogType = DialogInfo::Type;
+	using Type = Settings::Type;
+	const auto fullChatsMask = [](DialogType type) {
+		switch (type) {
+		case DialogType::Self: return Type::PersonalChats;
+		case DialogType::Personal: return Type(0);
+		case DialogType::Bot: return Type::BotChats;
+		case DialogType::PrivateGroup:
+		case DialogType::PrivateSupergroup: return Type::PrivateGroups;
+		case DialogType::PrivateChannel: return Type::PrivateChannels;
+		case DialogType::PublicSupergroup: return Type::PublicGroups;
+		case DialogType::PublicChannel: return Type::PublicChannels;
+		}
+		Unexpected("Type in ApiWrap::onlyMyMessages.");
+	};
 
-		ranges::sort(dialog.splits);
+	auto plans = std::vector<Dialogs::Plan>();
+	plans.reserve(info.chats.size() + info.left.size());
+	for (auto &dialog : info.chats) {
+		plans.push_back({
+			.splits = dialog.splits.data(),
+			.splitsCount = dialog.splits.size(),
+			.fullChatsMask = std::uint32_t(fullChatsMask(dialog.type)),
+		});
 	}
-	for (auto &dialog : left) {
-		Assert(!settings.onlySinglePeer());
+	plans.resize(info.chats.size() + info.left.size());
 
-		const auto number = Data::NumberToString(++index, digits, '0');
+	const auto digits = Dialogs::desktop_export_finalize_dialogs(
+		plans.data(),
+		info.chats.size(),
+		info.left.size(),
+		settings.fullChats.value(),
+		singlePeer);
+	auto plan = plans.begin();
+	for (auto &dialog : info.chats) {
+		dialog.relativePath = plan->folderNumber
+			? "chats/chat_" + QString::fromUtf8(
+				Data::NumberToString(plan->folderNumber, digits, '0')) + '/'
+			: QString();
+		dialog.onlyMyMessages = plan->onlyMyMessages;
+		++plan;
+	}
+	for (auto &dialog : info.left) {
+		const auto number = Data::NumberToString(
+			plan->folderNumber,
+			digits,
+			'0');
 		dialog.relativePath = "chats/chat_" + number + '/';
-		dialog.onlyMyMessages = true;
+		dialog.onlyMyMessages = plan->onlyMyMessages;
+		++plan;
 	}
 }
 
