@@ -21,6 +21,7 @@ PRIVATE
     countries/countries_phones_bridge.h
     data/data_birthday.cpp
     data/data_birthday.h
+    data/data_birthday_bridge.h
     data/data_location.cpp
     data/data_location.h
     data/data_peer_id.cpp

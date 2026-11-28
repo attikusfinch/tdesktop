@@ -7,46 +7,22 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "data/data_birthday.h"
 
+#include "data/data_birthday_bridge.h"
+
 #include "base/timer_rpl.h"
 #include "lang/lang_keys.h"
 
 #include <QtCore/QDate>
 
 namespace Data {
-namespace {
-
-[[nodiscard]] bool Validate(int day, int month, int year) {
-	if (year != 0
-		&& (year < Birthday::kYearMin || year > Birthday::kYearMax)) {
-		return false;
-	} else if (day < 1) {
-		return false;
-	} else if (month == 2) {
-		if (day == 29) {
-			return !year
-				|| (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0));
-		}
-		return day <= 28;
-	} else if (month == 4 || month == 6 || month == 9 || month == 11) {
-		return day <= 30;
-	} else if (month > 0 && month <= 12) {
-		return day <= 31;
-	}
-	return false;
-}
-
-[[nodiscard]] int Serialize(int day, int month, int year) {
-	return day + month * 100 + year * 10000;
-}
-
-} // namespace
-
 Birthday::Birthday(int day, int month, int year)
-: _value(Validate(day, month, year) ? Serialize(day, month, year) : 0) {
+: _value(tdesktop_birthday_create(day, month, year)) {
 }
 
 Birthday Birthday::FromSerialized(int value) {
-	return Birthday(value % 100, (value / 100) % 100, value / 10000);
+	auto result = Birthday();
+	result._value = tdesktop_birthday_from_serialized(value);
+	return result;
 }
 
 int Birthday::serialize() const {
@@ -58,15 +34,15 @@ bool Birthday::valid() const {
 }
 
 int Birthday::day() const {
-	return _value % 100;
+	return tdesktop_birthday_day(_value);
 }
 
 int Birthday::month() const {
-	return (_value / 100) % 100;
+	return tdesktop_birthday_month(_value);
 }
 
 int Birthday::year() const {
-	return _value / 10000;
+	return tdesktop_birthday_year(_value);
 }
 
 QString BirthdayText(Birthday date, bool fullMonth) {
@@ -102,15 +78,11 @@ int BirthdayAge(Birthday date) {
 		return 0;
 	}
 	const auto now = QDate::currentDate();
-	const auto day = QDate(date.year(), date.month(), date.day());
-	if (!day.isValid() || day >= now) {
-		return 0;
-	}
-	auto age = now.year() - date.year();
-	if (now < QDate(date.year() + age, date.month(), date.day())) {
-		--age;
-	}
-	return age;
+	return tdesktop_birthday_age(
+		date.serialize(),
+		now.year(),
+		now.month(),
+		now.day());
 }
 
 bool IsBirthdayToday(Birthday date) {
@@ -118,7 +90,7 @@ bool IsBirthdayToday(Birthday date) {
 		return false;
 	}
 	const auto now = QDate::currentDate();
-	return date.day() == now.day() && date.month() == now.month();
+	return tdesktop_birthday_is_today(date.serialize(), now.month(), now.day());
 }
 
 rpl::producer<bool> IsBirthdayTodayValue(Birthday date) {

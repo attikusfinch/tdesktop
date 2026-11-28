@@ -3,6 +3,7 @@ pub use iv_table_grid;
 mod album_layout;
 mod audio_waveform;
 mod auto_download;
+mod birthday;
 mod business_hours;
 mod chat_filters;
 mod cloud_themes;
