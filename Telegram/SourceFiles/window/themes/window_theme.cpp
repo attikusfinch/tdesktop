@@ -10,7 +10,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "apiwrap.h"
 #include "base/crc32hash.h"
 #include "base/never_freed_pointer.h"
-#include "base/parse_helper.h"
 #include "base/qt_signal_producer.h"
 #include "base/random.h"
 #include "base/unixtime.h"
@@ -49,8 +48,47 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <QtGui/QGuiApplication>
 #include <QtGui/QStyleHints>
 
+#include <cstddef>
+#include <cstdint>
+
 namespace Window {
 namespace Theme {
+
+enum class PaletteEvent : std::uint8_t {
+	Pair,
+	Alias,
+	Color,
+	InvalidColor,
+	TooLarge,
+	MissingName,
+	UnexpectedEnd,
+	MissingColon,
+	MissingValue,
+	MissingSemicolon,
+};
+
+enum class PaletteAction : std::uint8_t {
+	Continue,
+	Stop,
+	UnknownKey,
+};
+
+// The callback borrows the byte spans and color for the duration of the call.
+extern "C" bool td_theme_palette_read(
+	const char *data,
+	std::size_t size,
+	std::size_t limit,
+	bool resolve,
+	void *context,
+	PaletteAction (*callback)(
+		void *,
+		PaletteEvent,
+		const char *,
+		std::size_t,
+		const char *,
+		std::size_t,
+		const uchar *));
+
 namespace {
 
 constexpr auto kBackgroundSizeLimit = 25 * 1024 * 1024;
@@ -103,133 +141,126 @@ QByteArray readThemeContent(const QString &path) {
 	return file.readAll();
 }
 
-inline uchar readHexUchar(char code, bool &error) {
-	if (code >= '0' && code <= '9') {
-		return ((code - '0') & 0xFF);
-	} else if (code >= 'a' && code <= 'f') {
-		return ((code + 10 - 'a') & 0xFF);
-	} else if (code >= 'A' && code <= 'F') {
-		return ((code + 10 - 'A') & 0xFF);
-	}
-	error = true;
-	return 0xFF;
-}
+using PalettePairCallback = Fn<bool(QLatin1String, QLatin1String)>;
 
-inline uchar readHexUchar(char char1, char char2, bool &error) {
-	return ((readHexUchar(char1, error) & 0x0F) << 4) | (readHexUchar(char2, error) & 0x0F);
-}
+struct PaletteReader {
+	const QByteArray &content;
+	PalettePairCallback *pair = nullptr;
+	const style::colorizer *colorizer = nullptr;
+	Instance *out = nullptr;
 
-bool readNameAndValue(const char *&from, const char *end, QLatin1String *outName, QLatin1String *outValue) {
-	using base::parse::skipWhitespaces;
-	using base::parse::readName;
-
-	if (!skipWhitespaces(from, end)) return true;
-
-	*outName = readName(from, end);
-	if (outName->size() == 0) {
-		LOG(("Theme Error: Could not read name in the color scheme."));
-		return false;
-	}
-	if (!skipWhitespaces(from, end)) {
-		LOG(("Theme Error: Unexpected end of the color scheme."));
-		return false;
-	}
-	if (*from != ':') {
-		LOG(("Theme Error: Expected ':' between each name and value in the color scheme (while reading key '%1')").arg(*outName));
-		return false;
-	}
-	if (!skipWhitespaces(++from, end)) {
-		LOG(("Theme Error: Unexpected end of the color scheme."));
-		return false;
-	}
-	auto valueStart = from;
-	if (*from == '#') ++from;
-
-	if (readName(from, end).size() == 0) {
-		LOG(("Theme Error: Expected a color value in #rrggbb or #rrggbbaa format in the color scheme (while reading key '%1')").arg(*outName));
-		return false;
-	}
-	*outValue = QLatin1String(valueStart, from - valueStart);
-
-	if (!skipWhitespaces(from, end)) {
-		LOG(("Theme Error: Unexpected end of the color scheme."));
-		return false;
-	}
-	if (*from != ';') {
-		LOG(("Theme Error: Expected ';' after each value in the color scheme (while reading key '%1')").arg(*outName));
-		return false;
-	}
-	++from;
-	return true;
-}
-
-enum class SetResult {
-	Ok,
-	NotFound,
-};
-SetResult setColorSchemeValue(
+	bool read();
+	PaletteAction apply(
+		PaletteEvent event,
 		QLatin1String name,
 		QLatin1String value,
-		const style::colorizer &colorizer,
-		Instance *out) {
-	auto result = style::palette::SetResult::Ok;
-	auto size = value.size();
-	auto data = value.data();
-	if (data[0] == '#' && (size == 7 || size == 9)) {
-		auto error = false;
-		auto r = readHexUchar(data[1], data[2], error);
-		auto g = readHexUchar(data[3], data[4], error);
-		auto b = readHexUchar(data[5], data[6], error);
-		auto a = (size == 9) ? readHexUchar(data[7], data[8], error) : uchar(255);
-		if (colorizer) {
-			style::colorize(name, r, g, b, colorizer);
-		}
-		if (error) {
-			LOG(("Theme Warning: Skipping value '%1: %2' (expected a color value in #rrggbb or #rrggbbaa or a previously defined key in the color scheme)").arg(name).arg(value));
-			return SetResult::Ok;
-		} else if (out) {
-			result = out->palette.setColor(name, r, g, b, a);
-		} else {
-			result = style::main_palette::setColor(name, r, g, b, a);
-		}
-	} else {
-		if (out) {
-			result = out->palette.setColor(name, value);
-		} else {
-			result = style::main_palette::setColor(name, value);
-		}
-	}
-	if (result == style::palette::SetResult::Ok) {
-		return SetResult::Ok;
-	} else if (result == style::palette::SetResult::KeyNotFound) {
-		return SetResult::NotFound;
-	} else if (result == style::palette::SetResult::ValueNotFound) {
+		const uchar *rgba);
+};
+
+bool PaletteReader::read() {
+	return td_theme_palette_read(
+		content.constData(),
+		content.size(),
+		kThemeSchemeSizeLimit,
+		pair == nullptr,
+		this,
+		+[](void *context,
+				PaletteEvent event,
+				const char *name,
+				std::size_t nameSize,
+				const char *value,
+				std::size_t valueSize,
+				const uchar *rgba) {
+			return static_cast<PaletteReader*>(context)->apply(
+				event,
+				QLatin1String(name, nameSize),
+				QLatin1String(value, valueSize),
+				rgba);
+		});
+}
+
+PaletteAction PaletteReader::apply(
+		PaletteEvent event,
+		QLatin1String name,
+		QLatin1String value,
+		const uchar *rgba) {
+	using Event = PaletteEvent;
+	using Action = PaletteAction;
+	using Result = style::palette::SetResult;
+	const auto warnInvalidValue = [&] {
 		LOG(("Theme Warning: Skipping value '%1: %2' (expected a color value in #rrggbb or #rrggbbaa or a previously defined key in the color scheme)").arg(name).arg(value));
-		return SetResult::Ok;
-	} else if (result == style::palette::SetResult::Duplicate) {
-		LOG(("Theme Warning: Color value appears more than once in the color scheme (while applying '%1: %2')").arg(name).arg(value));
-		return SetResult::Ok;
-	} else {
-		LOG(("Theme Error: Unexpected internal error."));
+	};
+	switch (event) {
+	case Event::Pair:
+		return (*pair)(name, value) ? Action::Continue : Action::Stop;
+	case Event::Alias:
+	case Event::Color:
+	case Event::InvalidColor: {
+		auto result = Result::Ok;
+		if (event == Event::Alias) {
+			result = out
+				? out->palette.setColor(name, value)
+				: style::main_palette::setColor(name, value);
+		} else {
+			auto r = rgba[0], g = rgba[1], b = rgba[2];
+			const auto a = rgba[3];
+			if (*colorizer) {
+				style::colorize(name, r, g, b, *colorizer);
+			}
+			if (event == Event::InvalidColor) {
+				warnInvalidValue();
+				return Action::Continue;
+			}
+			result = out
+				? out->palette.setColor(name, r, g, b, a)
+				: style::main_palette::setColor(name, r, g, b, a);
+		}
+		switch (result) {
+		case Result::Ok: return Action::Continue;
+		case Result::KeyNotFound: return Action::UnknownKey;
+		case Result::ValueNotFound:
+			warnInvalidValue();
+			return Action::Continue;
+		case Result::Duplicate:
+			LOG(("Theme Warning: Color value appears more than once in the color scheme (while applying '%1: %2')").arg(name).arg(value));
+			return Action::Continue;
+		default:
+			LOG(("Theme Error: Unexpected internal error."));
+			Unexpected("Value after palette.setColor().");
+		}
 	}
-	Unexpected("Value after palette.setColor().");
+	case Event::TooLarge:
+		LOG(("Theme Error: color scheme file too large (should be less than 1 MB, got %2)").arg(content.size()));
+		return Action::Stop;
+	case Event::MissingName:
+		LOG(("Theme Error: Could not read name in the color scheme."));
+		break;
+	case Event::UnexpectedEnd:
+		LOG(("Theme Error: Unexpected end of the color scheme."));
+		break;
+	case Event::MissingColon:
+		LOG(("Theme Error: Expected ':' between each name and value in the color scheme (while reading key '%1')").arg(name));
+		break;
+	case Event::MissingValue:
+		LOG(("Theme Error: Expected a color value in #rrggbb or #rrggbbaa format in the color scheme (while reading key '%1')").arg(name));
+		break;
+	case Event::MissingSemicolon:
+		LOG(("Theme Error: Expected ';' after each value in the color scheme (while reading key '%1')").arg(name));
+		break;
+	}
+	DEBUG_LOG(("Theme: Could not readNameAndValue."));
+	return Action::Stop;
 }
 
 bool loadColorScheme(
 		const QByteArray &content,
 		const style::colorizer &colorizer,
 		Instance *out) {
-	auto unsupported = QMap<QLatin1String, QLatin1String>();
-	return ReadPaletteValues(content, [&](QLatin1String name, QLatin1String value) {
-		// Find the named value in the already read unsupported list.
-		value = unsupported.value(value, value);
-
-		auto result = setColorSchemeValue(name, value, colorizer, out);
-		if (result == SetResult::NotFound) {
-			unsupported.insert(name, value);
-		}
-		return true;
-	});
+	return PaletteReader{
+		.content = content,
+		.colorizer = &colorizer,
+		.out = out,
+	}.read();
 }
 
 void EnsureAccentReadable(
@@ -1609,29 +1640,13 @@ QString EditingPalettePath() {
 	return cWorkingDir() + "tdata/editing-theme.tdesktop-palette";
 }
 
-bool ReadPaletteValues(const QByteArray &content, Fn<bool(QLatin1String name, QLatin1String value)> callback) {
-	if (content.size() > kThemeSchemeSizeLimit) {
-		LOG(("Theme Error: color scheme file too large (should be less than 1 MB, got %2)").arg(content.size()));
-		return false;
-	}
-
-	auto data = base::parse::stripComments(content);
-	auto from = data.constData(), end = from + data.size();
-	while (from != end) {
-		auto name = QLatin1String("");
-		auto value = QLatin1String("");
-		if (!readNameAndValue(from, end, &name, &value)) {
-			DEBUG_LOG(("Theme: Could not readNameAndValue."));
-			return false;
-		}
-		if (name.size() == 0) { // End of content reached.
-			return true;
-		}
-		if (!callback(name, value)) {
-			return false;
-		}
-	}
-	return true;
+bool ReadPaletteValues(
+		const QByteArray &content,
+		Fn<bool(QLatin1String name, QLatin1String value)> callback) {
+	return PaletteReader{
+		.content = content,
+		.pair = &callback,
+	}.read();
 }
 
 [[nodiscard]] Webview::ThemeParams WebViewParams() {
