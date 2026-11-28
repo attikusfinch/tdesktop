@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "media/player/media_player_float.h"
 
+#include "media/player/media_player_float_rust.h"
+
 #include "core/application.h"
 #include "core/core_settings.h"
 #include "data/data_document.h"
@@ -31,8 +33,32 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include <QtWidgets/QApplication>
 
+#include <array>
+
 namespace Media {
 namespace Player {
+
+namespace {
+
+namespace Rust = PlayerFloatRust;
+
+Rust::Point ToRust(QPoint point) {
+	return { point.x(), point.y() };
+}
+
+Rust::Point ToRust(QSize size) {
+	return { size.width(), size.height() };
+}
+
+Rust::Rect ToRust(QRect rect) {
+	return { ToRust(rect.topLeft()), ToRust(rect.size()) };
+}
+
+QPoint FromRust(Rust::Point point) {
+	return { point.x, point.y };
+}
+
+} // namespace
 
 using DoubleClickedCallback = Fn<void(not_null<const HistoryItem*>)>;
 
@@ -150,21 +176,10 @@ void Float::mouseMoveEvent(QMouseEvent *e) {
 }
 
 float64 Float::outRatio() const {
-	auto parent = parentWidget()->rect();
-	auto min = 1.;
-	if (x() < parent.x()) {
-		accumulate_min(min, 1. - (parent.x() - x()) / float64(width()));
-	}
-	if (y() < parent.y()) {
-		accumulate_min(min, 1. - (parent.y() - y()) / float64(height()));
-	}
-	if (x() + width() > parent.x() + parent.width()) {
-		accumulate_min(min, 1. - (x() + width() - parent.x() - parent.width()) / float64(width()));
-	}
-	if (y() + height() > parent.y() + parent.height()) {
-		accumulate_min(min, 1. - (y() + height() - parent.y() - parent.height()) / float64(height()));
-	}
-	return std::clamp(min, 0., 1.);
+	const auto parent = parentWidget()->rect();
+	return Rust::tdesktop_player_float_out_ratio(
+		{ { x(), y() }, ToRust(size()) },
+		ToRust(parent));
 }
 
 void Float::mouseReleaseEvent(QMouseEvent *e) {
@@ -524,13 +539,17 @@ void FloatController::updatePosition(not_null<Item*> instance) {
 			position = getPosition(instance);
 			if (visible < 1.) {
 				auto hiddenPosition = getHiddenPosition(position, instance->widget->size(), instance->animationSide);
-				position.setX(anim::interpolate(hiddenPosition.x(), position.x(), visible));
-				position.setY(anim::interpolate(hiddenPosition.y(), position.y(), visible));
+				position = FromRust(Rust::tdesktop_player_float_interpolate(
+					ToRust(hiddenPosition),
+					ToRust(position),
+					visible));
 			}
 		}
 		if (dragged < 1.) {
-			position.setX(anim::interpolate(instance->dragFrom.x(), position.x(), dragged));
-			position.setY(anim::interpolate(instance->dragFrom.y(), position.y(), dragged));
+			position = FromRust(Rust::tdesktop_player_float_interpolate(
+				ToRust(instance->dragFrom),
+				ToRust(position),
+				dragged));
 		}
 		instance->widget->move(position);
 	}
@@ -540,11 +559,18 @@ QPoint FloatController::getHiddenPosition(
 		QPoint position,
 		QSize size,
 		RectPart side) const {
+	const auto hidden = [&](Rust::Side side, int parentExtent = 0) {
+		return FromRust(Rust::tdesktop_player_float_hidden_position(
+			ToRust(position),
+			ToRust(size),
+			side,
+			parentExtent));
+	};
 	switch (side) {
-	case RectPart::Left: return { -size.width(), position.y() };
-	case RectPart::Top: return { position.x(), -size.height() };
-	case RectPart::Right: return { _parent->width(), position.y() };
-	case RectPart::Bottom: return { position.x(), _parent->height() };
+	case RectPart::Left: return hidden(Rust::Side::Left);
+	case RectPart::Top: return hidden(Rust::Side::Top);
+	case RectPart::Right: return hidden(Rust::Side::Right, _parent->width());
+	case RectPart::Bottom: return hidden(Rust::Side::Bottom, _parent->height());
 	}
 	Unexpected("Bad side in MainWidget::getFloatPlayerHiddenPosition().");
 }
@@ -552,29 +578,24 @@ QPoint FloatController::getHiddenPosition(
 QPoint FloatController::getPosition(not_null<Item*> instance) const {
 	const auto section = _delegate->floatPlayerGetSection(instance->column);
 	const auto rect = section->floatPlayerAvailableRect();
-	auto position = rect.topLeft();
-	if (IsBottomCorner(instance->corner)) {
-		position.setY(position.y() + rect.height() - instance->widget->height());
-	}
-	if (IsRightCorner(instance->corner)) {
-		position.setX(position.x() + rect.width() - instance->widget->width());
-	}
-	return _parent->mapFromGlobal(position);
+	const auto position = Rust::tdesktop_player_float_position(
+		ToRust(rect),
+		ToRust(instance->widget->size()),
+		IsRightCorner(instance->corner),
+		IsBottomCorner(instance->corner));
+	return _parent->mapFromGlobal(FromRust(position));
 }
 
 RectPart FloatController::getSide(QPoint center) const {
-	const auto left = std::abs(center.x());
-	const auto right = std::abs(_parent->width() - center.x());
-	const auto top = std::abs(center.y());
-	const auto bottom = std::abs(_parent->height() - center.y());
-	if (left < right && left < top && left < bottom) {
-		return RectPart::Left;
-	} else if (right < top && right < bottom) {
-		return RectPart::Right;
-	} else if (top < bottom) {
-		return RectPart::Top;
+	switch (Rust::tdesktop_player_float_side(
+		ToRust(center),
+		{ _parent->width(), _parent->height() })) {
+	case Rust::Side::Left: return RectPart::Left;
+	case Rust::Side::Top: return RectPart::Top;
+	case Rust::Side::Right: return RectPart::Right;
+	case Rust::Side::Bottom: return RectPart::Bottom;
 	}
-	return RectPart::Bottom;
+	Unexpected("Bad float player animation side.");
 }
 
 void FloatController::remove(not_null<Item*> instance) {
@@ -604,22 +625,22 @@ void FloatController::updateColumnCorner(QPoint center) {
 			Window::Column widgetColumn) {
 		auto rect = _parent->mapFromGlobal(
 			widget->floatPlayerAvailableRect());
-		auto left = rect.x() + (size.width() / 2);
-		auto right = rect.x() + rect.width() - (size.width() / 2);
-		auto top = rect.y() + (size.height() / 2);
-		auto bottom = rect.y() + rect.height() - (size.height() / 2);
-		auto checkCorner = [&](QPoint point, RectPart checked) {
-			auto distance = (point - center).manhattanLength();
-			if (min > distance) {
-				min = distance;
-				column = widgetColumn;
-				corner = checked;
-			}
-		};
-		checkCorner({ left, top }, RectPart::TopLeft);
-		checkCorner({ right, top }, RectPart::TopRight);
-		checkCorner({ left, bottom }, RectPart::BottomLeft);
-		checkCorner({ right, bottom }, RectPart::BottomRight);
+		const auto nearest = Rust::tdesktop_player_float_nearest_corner(
+			ToRust(rect),
+			ToRust(size),
+			ToRust(center),
+			min);
+		if (nearest.index >= 0) {
+			constexpr auto kCorners = std::array{
+				RectPart::TopLeft,
+				RectPart::TopRight,
+				RectPart::BottomLeft,
+				RectPart::BottomRight,
+			};
+			min = nearest.distance;
+			column = widgetColumn;
+			corner = kCorners[nearest.index];
+		}
 	};
 
 	_delegate->floatPlayerEnumerateSections(checkSection);

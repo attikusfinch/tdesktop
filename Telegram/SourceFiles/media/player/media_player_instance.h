@@ -248,8 +248,6 @@ private:
 	Streaming::PlaybackOptions streamingOptions(
 		const AudioMsgId &audioId,
 		crl::time position = -1);
-	[[nodiscard]] crl::time streamedDuration(
-		not_null<Streamed*> streamed) const;
 	void seekStreamed(
 		not_null<Data*> data,
 		float64 progress,

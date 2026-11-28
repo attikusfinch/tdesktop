@@ -33,6 +33,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "media/audio/media_audio_capture.h"
 #include "media/player/media_player_listen_tracker.h"
 #include "media/player/media_player_navigation_rust.h"
+#include "media/player/media_player_stream_rust.h"
 #include "media/streaming/media_streaming_instance.h"
 #include "media/streaming/media_streaming_player.h"
 #include "media/view/media_view_playback_progress.h"
@@ -52,9 +53,6 @@ constexpr auto kIdsLimit = 32;
 constexpr auto kIdsPreloadAfter = 28;
 
 constexpr auto kShufflePlaylistLimit = 10'000;
-
-constexpr auto kMinLengthForSavePositionVideo = TimeId(60); // 1 minute.
-constexpr auto kMinLengthForSavePositionMusic = 20 * TimeId(60); // 20.
 
 base::options::toggle OptionDisableAutoplayNext({
 	.id = kOptionDisableAutoplayNext,
@@ -131,17 +129,14 @@ void finish(not_null<Audio::Instance*> instance) {
 void SaveLastPlaybackPosition(
 		not_null<DocumentData*> document,
 		const TrackState &state) {
-	const auto limit = document->isVideoFile()
-		? kMinLengthForSavePositionVideo
-		: kMinLengthForSavePositionMusic;
-	const auto time = (state.position == kTimeUnknown
-		|| state.length == kTimeUnknown
-		|| state.state == State::PausedAtEnd
-		|| IsStopped(state.state))
-		? TimeId(0)
-		: (state.length >= limit * state.frequency)
-		? (state.position / state.frequency) * crl::time(1000)
-		: TimeId(0);
+	const auto isVideo = document->isVideoFile();
+	const auto time = tdesktop_player_stream_saved_position(
+		state.position,
+		state.length,
+		state.frequency,
+		isVideo,
+		state.state == State::PausedAtEnd || IsStopped(state.state),
+		kTimeUnknown);
 	const auto &session = document->session();
 	if (session.local().mediaLastPlaybackPosition(document->id) != time) {
 		session.local().setMediaLastPlaybackPosition(document->id, time);
@@ -1237,24 +1232,6 @@ void Instance::startSeeking(AudioMsgId::Type type) {
 	_seekingChanges.fire({ .seeking = Seeking::Start, .type = type });
 }
 
-crl::time Instance::streamedDuration(not_null<Streamed*> streamed) const {
-	const auto known = [](crl::time duration) {
-		return (duration > 0)
-			&& (duration != kTimeUnknown)
-			&& (duration != kDurationUnavailable);
-	};
-	const auto &info = streamed->instance.info();
-	if (known(info.audio.state.duration)) {
-		return info.audio.state.duration;
-	} else if (known(info.video.state.duration)) {
-		return info.video.state.duration;
-	}
-	// Information is reset while a seek is being applied.
-	const auto document = streamed->id.audio();
-	const auto duration = document ? document->duration() : 0;
-	return known(duration) ? duration : 0;
-}
-
 void Instance::seekStreamed(
 		not_null<Data*> data,
 		float64 progress,
@@ -1263,12 +1240,25 @@ void Instance::seekStreamed(
 	if (!streamed) {
 		return;
 	}
-	const auto duration = streamedDuration(streamed);
-	if (duration <= 0) {
-		return;
+	const auto &info = streamed->instance.info();
+	auto target = tdesktop_player_stream_seek_target(
+		progress,
+		info.audio.state.duration,
+		info.video.state.duration,
+		kDurationUnavailable);
+	if (target < 0.) {
+		// Information is reset while a seek is being applied.
+		const auto document = streamed->id.audio();
+		target = tdesktop_player_stream_seek_target(
+			progress,
+			document ? document->duration() : 0,
+			0,
+			kDurationUnavailable);
+		if (target < 0.) {
+			return;
+		}
 	}
-	const auto position = crl::time(base::SafeRound(
-		std::clamp(progress, 0., 1.) * duration));
+	const auto position = crl::time(base::SafeRound(target));
 	streamed->instance.play(streamingOptions(streamed->id, position));
 	if (keepPaused && streamed->instance.active()) {
 		streamed->instance.pause();
