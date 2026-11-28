@@ -779,8 +779,7 @@ void SessionsContent::parse(const Api::Authorizations::List &list) {
 
 	_loading = false;
 
-	ranges::sort(_data.list, std::greater<>(), &EntryData::activeTime);
-	ranges::sort(_data.incomplete, std::greater<>(), &EntryData::activeTime);
+	Api::Authorizations::SortByActiveTime(_data.list, _data.incomplete);
 
 	_inner->showData(_data);
 

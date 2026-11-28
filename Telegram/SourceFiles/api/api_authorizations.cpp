@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "api/api_authorizations.h"
 
+#include "api/api_authorization_sessions_bridge.h"
+
 #include "apiwrap.h"
 #include "base/unixtime.h"
 #include "core/application.h"
@@ -25,57 +27,41 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace Api {
 namespace {
 
-constexpr auto TestApiId = 17349;
-constexpr auto SnapApiId = 611335;
-constexpr auto DesktopApiId = 2040;
+namespace Bridge = AuthorizationSessionsBridge;
 
-Authorizations::Entry ParseEntry(const MTPDauthorization &data) {
+Bridge::Utf16 TextView(const QString &text) {
+	return { text.utf16(), std::size_t(text.size()) };
+}
+
+Authorizations::Entry ParseEntry(
+		const MTPDauthorization &data,
+		const Bridge::Entry &entry,
+		const QString &version) {
 	auto result = Authorizations::Entry();
+	result.hash = entry.hash;
+	result.incomplete = entry.incomplete;
+	result.callsDisabled = entry.callsDisabled;
+	result.apiId = data.vapi_id().v;
 
-	result.hash = data.is_current() ? 0 : data.vhash().v;
-	result.incomplete = data.is_password_pending();
-	result.callsDisabled = data.is_call_requests_disabled();
-
-	const auto apiId = result.apiId = data.vapi_id().v;
-	const auto isTest = (apiId == TestApiId);
-	const auto isDesktop = (apiId == DesktopApiId)
-		|| (apiId == SnapApiId)
-		|| isTest;
-
-	const auto appName = isDesktop
-		? u"Telegram Desktop%1"_q.arg(isTest ? " (GitHub)" : QString())
-		: qs(data.vapp_name());// + u" for "_q + qs(d.vplatform());
-	const auto appVer = [&] {
-		const auto version = qs(data.vapp_version());
-		if (isDesktop) {
-			const auto verInt = version.toInt();
-			if (version == QString::number(verInt)) {
-				return Core::FormatVersionDisplay(verInt);
-			}
-		} else {
-			if (const auto index = version.indexOf('('); index >= 0) {
-				return version.mid(index);
-			}
-		}
-		return version;
-	}();
+	const auto appName = (entry.client == Bridge::Client::GitHub)
+		? u"Telegram Desktop (GitHub)"_q
+		: (entry.client == Bridge::Client::Desktop)
+		? u"Telegram Desktop"_q
+		: qs(data.vapp_name());
+	const auto appVer = entry.version.formatDesktop
+		? Core::FormatVersionDisplay(entry.version.value)
+		: entry.version.offset
+		? version.mid(qsizetype(entry.version.offset))
+		: version;
 
 	result.name = result.hash
 		? qs(data.vdevice_model())
 		: Core::App().settings().deviceModel();
 
 	const auto country = qs(data.vcountry());
-	//const auto platform = qs(data.vplatform());
-	//const auto &countries = countriesByISO2();
-	//const auto j = countries.constFind(country);
-	//if (j != countries.cend()) {
-	//	country = QString::fromUtf8(j.value()->name);
-	//}
 	result.system = qs(data.vsystem_version());
 	result.platform = qs(data.vplatform());
-	result.activeTime = data.vdate_active().v
-		? data.vdate_active().v
-		: data.vdate_created().v;
+	result.activeTime = entry.active;
 	result.info = QString("%1%2").arg(
 		appName,
 		appVer.isEmpty() ? QString() : (' ' + appVer));
@@ -86,6 +72,78 @@ Authorizations::Entry ParseEntry(const MTPDauthorization &data) {
 	result.location = country;
 
 	return result;
+}
+
+Authorizations::List ParseList(const auto &list) {
+	auto versions = std::vector<QString>();
+	versions.reserve(list.size());
+	auto input = std::vector<Bridge::Session>();
+	input.reserve(list.size());
+	for (const auto &auth : list) {
+		const auto &data = auth.data();
+		versions.push_back(qs(data.vapp_version()));
+		const auto active = data.vdate_active().v;
+		input.push_back({
+			std::uint64_t(data.vhash().v),
+			std::uint32_t(data.vflags().v.value()),
+			data.vapi_id().v,
+			active,
+			active ? 0 : data.vdate_created().v,
+			TextView(versions.back()),
+		});
+	}
+	auto entries = std::vector<Bridge::Entry>(input.size());
+	Bridge::td_authorization_entries(input.data(), input.size(), entries.data());
+	auto result = Authorizations::List();
+	result.reserve(entries.size());
+	for (auto i = std::size_t(); i != entries.size(); ++i) {
+		result.push_back(ParseEntry(list[i].data(), entries[i], versions[i]));
+	}
+	return result;
+}
+
+Bridge::UpdateKey UpdateKey(const Data::UnreviewedAuth &auth) {
+	return { auth.hash, auth.botId, auth.date, auth.unconfirmed };
+}
+
+void Reconcile(
+		std::vector<Data::UnreviewedAuth> &current,
+		const std::vector<Data::UnreviewedAuth> &snapshot,
+		const std::vector<std::uint64_t> &pending,
+		bool bots) {
+	const auto project = [=](const auto &list) {
+		return list | ranges::views::transform([=](const auto &auth) {
+			auto row = Bridge::Review{};
+			row.hash = auth.hash;
+			row.botId = auth.botId;
+			row.date = auth.date;
+			if (!bots && !auth.botId) {
+				row.botAccessHash = auth.botAccessHash;
+				row.unconfirmed = auth.unconfirmed;
+				row.device = TextView(auth.device);
+				row.location = TextView(auth.location);
+				row.botName = TextView(auth.botName);
+			}
+			return row;
+		}) | ranges::to<std::vector<Bridge::Review>>;
+	};
+	const auto now = project(current);
+	const auto before = project(snapshot);
+	auto remove = std::vector<std::uint8_t>(now.size());
+	Bridge::td_authorization_reconcile(
+		now.data(),
+		now.size(),
+		before.data(),
+		before.size(),
+		pending.data(),
+		pending.size(),
+		bots,
+		remove.data());
+	// The decision is complete before moving any of the borrowed QStrings.
+	auto index = std::size_t();
+	current.erase(std::remove_if(begin(current), end(current), [&](const auto &) {
+		return remove[index++] != 0;
+	}), end(current));
 }
 
 } // namespace
@@ -152,11 +210,7 @@ void Authorizations::reload() {
 		_lastReceived = crl::now();
 		const auto &data = result.data();
 		_ttlDays = data.vauthorization_ttl_days().v;
-		_list = ranges::views::all(
-			data.vauthorizations().v
-		) | ranges::views::transform([](const MTPAuthorization &auth) {
-			return ParseEntry(auth.data());
-		}) | ranges::to<List>;
+		_list = ParseList(data.vauthorizations().v);
 		reconcileAuthorizations(result, snapshot);
 		refreshCallsDisabledHereFromCloud();
 		_listChanges.fire({});
@@ -228,16 +282,55 @@ rpl::producer<int> Authorizations::totalValue() const {
 	);
 }
 
+void Authorizations::SortByActiveTime(List &list, List &incomplete) {
+	auto times = std::vector<std::int32_t>();
+	times.reserve(list.size() + incomplete.size());
+	for (const auto *entries : { &list, &incomplete }) {
+		for (const auto &entry : *entries) {
+			times.push_back(entry.activeTime);
+		}
+	}
+	auto order = std::vector<std::size_t>(times.size());
+	if (!Bridge::td_authorization_try_sort(
+			times.data(), list.size(), times.size(), order.data())) {
+		// Equal timestamps retain the original library's tie ordering.
+		ranges::sort(list, std::greater<>(), &Entry::activeTime);
+		ranges::sort(incomplete, std::greater<>(), &Entry::activeTime);
+		return;
+	}
+	auto offset = std::size_t();
+	for (auto *entries : { &list, &incomplete }) {
+		auto sorted = List();
+		sorted.reserve(entries->size());
+		for (auto i = std::size_t(); i != entries->size(); ++i) {
+			sorted.push_back(std::move((*entries)[order[offset + i] - offset]));
+		}
+		offset += entries->size();
+		*entries = std::move(sorted);
+	}
+}
+
 void Authorizations::updateTTL(int days) {
-	_api.request(_ttlRequestId).cancel();
-	_ttlRequestId = _api.request(MTPaccount_SetAuthorizationTTL(
-		MTP_int(days)
-	)).done([=] {
-		_ttlRequestId = 0;
-	}).fail([=] {
-		_ttlRequestId = 0;
-	}).send();
-	_ttlDays = days;
+	Bridge::td_authorization_update_ttl(
+		this,
+		days,
+		[](void *context) {
+			const auto self = static_cast<Authorizations*>(context);
+			self->_api.request(self->_ttlRequestId).cancel();
+		},
+		[](void *context, std::int32_t days) {
+			const auto self = static_cast<Authorizations*>(context);
+			self->_ttlRequestId = self->_api.request(
+				MTPaccount_SetAuthorizationTTL(MTP_int(days))
+			).done([=] {
+				self->_ttlRequestId = 0;
+			}).fail([=] {
+				self->_ttlRequestId = 0;
+			}).send();
+		},
+		[](void *context, std::int32_t days) {
+			static_cast<Authorizations*>(context)->_ttlDays = days;
+		});
 }
 
 rpl::producer<int> Authorizations::ttlDays() const {
@@ -520,19 +613,13 @@ void Authorizations::reviewBotLoaded(
 void Authorizations::reconcileAuthorizations(
 		const MTPaccount_Authorizations &result,
 		const std::vector<Data::UnreviewedAuth> &snapshot) {
-	const auto &authorizations = result.data().vauthorizations().v;
-	const auto resolved = [&](const Data::UnreviewedAuth &auth) {
-		const auto pending = [&](const MTPAuthorization &entry) {
-			return entry.data().vhash().v == auth.hash
-				&& entry.data().is_unconfirmed();
-		};
-		return !auth.botId
-			&& ranges::contains(snapshot, auth)
-			&& !ranges::any_of(authorizations, pending);
-	};
-	_unreviewed.erase(
-		ranges::remove_if(_unreviewed, resolved),
-		end(_unreviewed));
+	auto pending = std::vector<std::uint64_t>();
+	for (const auto &entry : result.data().vauthorizations().v) {
+		if (entry.data().is_unconfirmed()) {
+			pending.push_back(entry.data().vhash().v);
+		}
+	}
+	Reconcile(_unreviewed, snapshot, pending, false);
 	_saveUnreviewed();
 	removeExpiredUnreviewed();
 	_unreviewedChanges.fire({});
@@ -541,21 +628,11 @@ void Authorizations::reconcileAuthorizations(
 void Authorizations::reconcileBots(
 		const MTPaccount_ConnectedBots &result,
 		const std::vector<Data::UnreviewedAuth> &snapshot) {
-	const auto &bots = result.data().vconnected_bots().v;
-	const auto resolved = [&](const Data::UnreviewedAuth &auth) {
-		const auto matchesSnapshot = [&](const Data::UnreviewedAuth &before) {
-			return before.botId == auth.botId && before.date == auth.date;
-		};
-		const auto connected = [&](const MTPConnectedBot &bot) {
-			return bot.data().vbot_id().v == auth.botId;
-		};
-		return auth.botId
-			&& ranges::any_of(snapshot, matchesSnapshot)
-			&& !ranges::any_of(bots, connected);
-	};
-	_unreviewed.erase(
-		ranges::remove_if(_unreviewed, resolved),
-		end(_unreviewed));
+	auto connected = std::vector<std::uint64_t>();
+	for (const auto &bot : result.data().vconnected_bots().v) {
+		connected.push_back(bot.data().vbot_id().v);
+	}
+	Reconcile(_unreviewed, snapshot, connected, true);
 	_saveUnreviewed();
 	refreshBotNames();
 	_unreviewedChanges.fire({});
@@ -614,27 +691,33 @@ void Authorizations::apply(const MTPUpdate &update) {
 	}, [](auto&&) -> Data::UnreviewedAuth {
 		Unexpected("Update in Authorizations::apply.");
 	});
-	const auto i = ranges::find_if(_unreviewed, [&](const auto &auth) {
-		return auth.hash == unreviewed.hash && auth.botId == unreviewed.botId;
-	});
+	const auto current = _unreviewed
+		| ranges::views::transform(UpdateKey)
+		| ranges::to<std::vector<Bridge::UpdateKey>>;
 	const auto key = std::pair(unreviewed.hash, unreviewed.botId);
 	const auto reviewed = _reviewed.find(key);
-	if (unreviewed.unconfirmed
-		&& reviewed != end(_reviewed)
-		&& unreviewed.date <= reviewed->second) {
-		return;
-	}
-	if (!unreviewed.unconfirmed && i != end(_unreviewed)) {
-		_reviewed[key] = i->date;
-	}
-	if (i == end(_unreviewed)) {
-		if (unreviewed.unconfirmed) {
-			_unreviewed.push_back(std::move(unreviewed));
-		}
-	} else if (!unreviewed.unconfirmed) {
-		_unreviewed.erase(i);
-	} else if (unreviewed.date >= i->date) {
-		*i = std::move(unreviewed);
+	const auto reviewedDate = (unreviewed.unconfirmed
+		&& reviewed != end(_reviewed))
+		? std::optional<std::int32_t>(reviewed->second)
+		: std::nullopt;
+	const auto change = Bridge::td_authorization_apply(
+		current.data(),
+		current.size(),
+		UpdateKey(unreviewed),
+		reviewedDate ? &*reviewedDate : nullptr);
+	switch (change.action) {
+	case Bridge::Action::Ignore: return;
+	case Bridge::Action::Keep: break;
+	case Bridge::Action::Append:
+		_unreviewed.push_back(std::move(unreviewed));
+		break;
+	case Bridge::Action::Erase:
+		_reviewed[key] = _unreviewed[change.index].date;
+		_unreviewed.erase(begin(_unreviewed) + change.index);
+		break;
+	case Bridge::Action::Replace:
+		_unreviewed[change.index] = std::move(unreviewed);
+		break;
 	}
 	_saveUnreviewed();
 	removeExpiredUnreviewed();

@@ -10,6 +10,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "mtproto/sender.h"
 #include "ui/text/text_entity.h"
 
+#include <memory>
+
 class ApiWrap;
 class HistoryItem;
 struct PollData;
@@ -25,6 +27,9 @@ class Session;
 namespace Api {
 
 struct SendAction;
+namespace PollsBridge {
+struct Requests;
+} // namespace PollsBridge
 
 class Polls final {
 public:
@@ -54,13 +59,13 @@ public:
 		Fn<void(QString)> fail);
 
 private:
-	const not_null<Main::Session*> _session;
-	MTP::Sender _api;
+	struct RequestsDeleter {
+		void operator()(PollsBridge::Requests *requests) const;
+	};
 
-	base::flat_map<FullMsgId, mtpRequestId> _pollVotesRequestIds;
-	base::flat_map<FullMsgId, mtpRequestId> _pollAddAnswerRequestIds;
-	base::flat_map<FullMsgId, mtpRequestId> _pollCloseRequestIds;
-	base::flat_map<FullMsgId, mtpRequestId> _pollReloadRequestIds;
+	const not_null<Main::Session*> _session;
+	std::unique_ptr<PollsBridge::Requests, RequestsDeleter> _requests;
+	MTP::Sender _api;
 
 };
 

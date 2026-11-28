@@ -142,6 +142,7 @@ PRIVATE
     api/api_attached_stickers.h
     api/api_authorizations.cpp
     api/api_authorizations.h
+    api/api_authorization_sessions_bridge.h
     api/api_blocked_peers.cpp
     api/api_blocked_peers.h
     api/api_blocked_peers_bridge.h
@@ -214,6 +215,7 @@ PRIVATE
     api/api_peer_search_bridge.h
     api/api_polls.cpp
     api/api_polls.h
+    api/api_polls_bridge.h
     api/api_premium.cpp
     api/api_premium.h
     api/api_premium_option.cpp
