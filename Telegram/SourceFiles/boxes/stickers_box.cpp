@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "boxes/stickers_box.h"
+#include "boxes/stickers_box_bridge.h"
 
 #include "apiwrap.h"
 #include "base/timer.h"
@@ -53,8 +54,14 @@ using Data::StickersSetsOrder;
 using Data::StickersSetThumbnailView;
 using SetFlag = Data::StickersSetFlag;
 
-constexpr auto kArchivedLimitFirstRequest = 10;
-constexpr auto kArchivedLimitPerPage = 30;
+using namespace StickersBoxBridge;
+
+// Section values are shared by the tab visibility rules.
+static_assert(int(StickersBox::Section::Installed) == 0);
+static_assert(int(StickersBox::Section::Featured) == 1);
+static_assert(int(StickersBox::Section::Archived) == 2);
+static_assert(int(StickersBox::Section::Masks) == 4);
+
 constexpr auto kHandleMegagroupSetAddressChangeTimeout = crl::time(1000);
 
 struct SetTitle {
@@ -543,9 +550,11 @@ void StickersBox::getArchivedDone(
 	for (const auto &data : stickers.vsets().v) {
 		const auto set = session().data().stickers().feedSet(data);
 		const auto index = archived.indexOf(set->id);
-		if (archived.isEmpty() || index != archived.size() - 1) {
+		const auto edit = tdesktop_stickers_box_archive_edit(
+			index, archived.size());
+		if (edit != ArchiveEdit::Keep) {
 			changedSets = true;
-			if (index >= 0 && index < archived.size() - 1) {
+			if (edit == ArchiveEdit::MoveToEnd) {
 				archived.removeAt(index);
 			}
 			archived.push_back(set->id);
@@ -562,8 +571,8 @@ void StickersBox::getArchivedDone(
 	if (addedSet) {
 		_archived.widget()->updateSize();
 	} else {
-		_allArchivedLoaded = stickers.vsets().v.isEmpty()
-			|| (!changedSets && offsetId != 0);
+		_allArchivedLoaded = tdesktop_stickers_box_archive_finished(
+			stickers.vsets().v.isEmpty(), changedSets, offsetId != 0);
 		if (changedSets) {
 			loadMoreArchived();
 		}
@@ -741,47 +750,49 @@ void StickersBox::refreshTabs() {
 
 	_tabIndices.clear();
 	auto sections = std::vector<QString>();
-	if (_installed.widget()) {
-		sections.push_back(tr::lng_stickers_installed_tab(tr::now));
-		_tabIndices.push_back(Section::Installed);
-	}
-	if (_masks.widget()) {
-		sections.push_back(tr::lng_stickers_masks_tab(tr::now));
-		_tabIndices.push_back(Section::Masks);
-	}
-	const auto showFeatured = _featured.widget()
-		&& (!stickers.featuredSetsOrder().isEmpty()
-			|| _section == Section::Featured);
-	if (showFeatured) {
-		sections.push_back(tr::lng_stickers_featured_tab(tr::now));
-		_tabIndices.push_back(Section::Featured);
-	}
-	const auto showArchived = _archived.widget()
-		&& (!archivedSetsOrder().isEmpty()
-			|| _section == Section::Archived);
-	if (showArchived) {
-		sections.push_back(tr::lng_stickers_archived_tab(tr::now));
-		_tabIndices.push_back(Section::Archived);
-	}
+	const auto tabs = tdesktop_stickers_box_tabs(
+		_installed.widget() != nullptr,
+		_masks.widget() != nullptr,
+		_featured.widget() != nullptr,
+		_archived.widget() != nullptr,
+		!stickers.featuredSetsOrder().isEmpty(),
+		!archivedSetsOrder().isEmpty(),
+		int(_section));
+	const auto append = [&](Section section, auto title) {
+		if (tabs & (1 << int(section))) {
+			sections.push_back(title(tr::now));
+			_tabIndices.push_back(section);
+		}
+	};
+	append(Section::Installed, [](auto now) {
+		return tr::lng_stickers_installed_tab(now);
+	});
+	append(Section::Masks, [](auto now) {
+		return tr::lng_stickers_masks_tab(now);
+	});
+	append(Section::Featured, [](auto now) {
+		return tr::lng_stickers_featured_tab(now);
+	});
+	append(Section::Archived, [](auto now) {
+		return tr::lng_stickers_archived_tab(now);
+	});
 	_tabs->setSections(sections);
-	const auto hidden = !_tabIndices.contains(_section)
-		&& (_section == Section::Archived
-			|| _section == Section::Featured
-			|| _section == Section::Masks);
-	if (hidden) {
+	const auto index = _tabIndices.indexOf(_section);
+	if (tdesktop_stickers_box_hidden(int(_section), index)) {
 		switchTab();
 	} else {
 		_ignoreTabActivation = true;
-		_tabs->setActiveSectionFast(_tabIndices.indexOf(_section));
+		_tabs->setActiveSectionFast(index);
 		_ignoreTabActivation = false;
 	}
 	updateTabsGeometry();
 }
 
 void StickersBox::loadMoreArchived() {
-	if (_section != Section::Archived
-		|| _allArchivedLoaded
-		|| _archivedRequestId) {
+	const auto limit = tdesktop_stickers_box_archive_limit(
+		false, _section == Section::Archived,
+		_allArchivedLoaded, _archivedRequestId != 0);
+	if (!limit) {
 		return;
 	}
 
@@ -801,7 +812,7 @@ void StickersBox::loadMoreArchived() {
 	_archivedRequestId = _api.request(MTPmessages_GetArchivedStickers(
 		MTP_flags(flags),
 		MTP_long(lastId),
-		MTP_int(kArchivedLimitPerPage)
+		MTP_int(limit)
 	)).done([=](const MTPmessages_ArchivedStickers &result) {
 		getArchivedDone(result, lastId);
 	}).send();
@@ -947,8 +958,10 @@ void StickersBox::installSet(uint64 setId) {
 			}
 		}
 	}
-	if (!(set->flags & SetFlag::Installed)
-		|| (set->flags & SetFlag::Archived)) {
+	if (!tdesktop_stickers_box_installed(
+			bool(set->flags & SetFlag::Installed),
+			bool(set->flags & SetFlag::Archived),
+			false)) {
 		_api.request(MTPmessages_InstallStickerSet(
 			set->mtpInput(),
 			MTP_boolFalse()
@@ -983,17 +996,16 @@ void StickersBox::installFail(const MTP::Error &error, uint64 setId) {
 }
 
 void StickersBox::preloadArchivedSets() {
-	if (!_tabs) {
-		return;
-	}
-	if (!_archivedRequestId) {
+	const auto limit = tdesktop_stickers_box_archive_limit(
+		true, bool(_tabs), false, _archivedRequestId != 0);
+	if (limit) {
 		const auto flags = _isMasks
 			? MTPmessages_GetArchivedStickers::Flag::f_masks
 			: MTPmessages_GetArchivedStickers::Flags(0);
 		_archivedRequestId = _api.request(MTPmessages_GetArchivedStickers(
 			MTP_flags(flags),
 			MTP_long(0),
-			MTP_int(kArchivedLimitFirstRequest)
+			MTP_int(limit)
 		)).done([=](const MTPmessages_ArchivedStickers &result) {
 			getArchivedDone(result, 0);
 		}).send();
@@ -1059,12 +1071,16 @@ void StickersBox::rebuildList(Tab *tab) {
 		tab = _tab;
 	}
 
-	if ((tab == &_installed) || (tab == &_masks) || (_tab == &_featured)) {
+	const auto restore = [&] {
+		return tdesktop_stickers_box_restore_order(
+			tab == &_installed, tab == &_masks, _tab == &_featured);
+	};
+	if (restore()) {
 		_localOrder = tab->widget()->fullOrder();
 		_localRemoved = tab->widget()->removedSets();
 	}
 	tab->widget()->rebuild(_isMasks);
-	if ((tab == &_installed) || (tab == &_masks) || (_tab == &_featured)) {
+	if (restore()) {
 		tab->widget()->setFullOrder(_localOrder);
 	}
 	tab->widget()->setRemovedSets(_localRemoved);
@@ -2082,9 +2098,8 @@ void StickersBox::Inner::mouseReleaseEvent(QMouseEvent *e) {
 	setActionDown(-1);
 	if (down == _actionSel && _actionSel >= 0) {
 		const auto row = _rows[down].get();
-		const auto installedSet = row->isInstalled()
-			&& !row->isArchived()
-			&& !row->removed;
+		const auto installedSet = tdesktop_stickers_box_installed(
+			row->isInstalled(), row->isArchived(), row->removed);
 		const auto callback = installedSet
 			? _removeSetCallback
 			: _installSetCallback;
@@ -2107,17 +2122,21 @@ void StickersBox::Inner::mouseReleaseEvent(QMouseEvent *e) {
 			setSelected(SelectedRow());
 			_show->showBox(Box<StickerSetBox>(_show, row.set));
 		};
-		if (selectedIndex >= 0 && !_inDragArea) {
-			const auto row = _rows[selectedIndex].get();
-			if (!row->isRecentSet()) {
-				if (_megagroupSet) {
-					setMegagroupSelectedSet(row->set->identifier());
-				} else {
-					showSetByRow(*row);
-				}
-			}
-		} else if (_megagroupSelectedSet && v::is<MegagroupSet>(_selected)) {
-			showSetByRow(*_megagroupSelectedSet);
+		const auto row = (selectedIndex >= 0 && !_inDragArea)
+			? _rows[selectedIndex].get()
+			: nullptr;
+		const auto action = tdesktop_stickers_box_selection(
+			row != nullptr,
+			row && row->isRecentSet(),
+			bool(_megagroupSet),
+			_megagroupSelectedSet && v::is<MegagroupSet>(_selected));
+		switch (action) {
+		case Selection::Ignore: break;
+		case Selection::Choose:
+			setMegagroupSelectedSet(row->set->identifier());
+			break;
+		case Selection::Preview: showSetByRow(*row); break;
+		case Selection::PreviewGroup: showSetByRow(*_megagroupSelectedSet); break;
 		}
 	}
 }
@@ -2773,7 +2792,8 @@ StickersSetsOrder StickersBox::Inner::collectSets(Check check) const {
 
 StickersSetsOrder StickersBox::Inner::order() const {
 	return collectSets([](Row *row) {
-		return !row->isArchived() && !row->removed && !row->isRecentSet();
+		return tdesktop_stickers_box_save_row(
+			row->isArchived(), row->removed, row->isRecentSet());
 	});
 }
 
@@ -2809,16 +2829,23 @@ void StickersBox::Inner::repaintRow(int index) {
 }
 
 void StickersBox::Inner::setFullOrder(const StickersSetsOrder &order) {
-	for (const auto setId : order) {
-		const auto index = getRowIndex(setId);
-		if (index >= 0) {
-			auto row = std::move(_rows[index]);
-			const auto count = _rows.size();
-			for (auto i = index + 1; i != count; ++i) {
-				_rows[i - 1] = std::move(_rows[i]);
-			}
-			_rows[count - 1] = std::move(row);
-		}
+	if (_rows.empty() || order.empty()) {
+		return;
+	}
+	auto ids = StickersSetsOrder();
+	ids.reserve(_rows.size());
+	for (const auto &row : _rows) {
+		ids.push_back(row->set->id);
+	}
+	auto indices = std::vector<std::size_t>(_rows.size());
+	tdesktop_stickers_box_order(
+		ids.constData(), indices.data(), indices.size(),
+		order.constData(), order.size());
+	auto rows = std::move(_rows);
+	_rows.clear();
+	_rows.reserve(rows.size());
+	for (const auto index : indices) {
+		_rows.push_back(std::move(rows[index]));
 	}
 }
 
@@ -2845,7 +2872,8 @@ void StickersBox::Inner::checkLoadMore() {
 		const auto scrollHeight = (_visibleBottom - _visibleTop);
 		const auto scrollTop = _visibleTop;
 		const auto scrollTopMax = height() - scrollHeight;
-		if (scrollTop + PreloadHeightsCount * scrollHeight >= scrollTopMax) {
+		if (tdesktop_stickers_box_near_end(
+				scrollTop, scrollHeight, scrollTopMax, PreloadHeightsCount)) {
 			_loadMoreCallback();
 		}
 	}

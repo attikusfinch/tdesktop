@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "ui/chat/attach/attach_prepare.h"
 
+#include "ui/chat/attach/attach_prepare_bridge.h"
+
 #include "core/mime_type.h"
 #include "editor/scene/scene.h"
 #include "lang/lang_keys.h"
@@ -27,6 +29,17 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 namespace Ui {
 namespace {
+
+using namespace AttachPrepareBridge;
+using SendFilesBoxBridge::tdesktop_send_files_album;
+using SendFilesBoxBridge::tdesktop_send_files_group_type;
+using SendFilesBoxBridge::tdesktop_send_files_split;
+
+[[nodiscard]] PreparedFile::Type ReadPreparedFileType(
+		const void *context,
+		std::size_t index) {
+	return (*static_cast<const std::vector<PreparedFile> *>(context))[index].type;
+}
 
 constexpr auto kMaxAlbumCount = 10;
 constexpr auto kStandardPhotoSideLimit = 1280;
@@ -134,24 +147,6 @@ void PaintMediaBadge(
 	p.drawImage(QPointF(x, y), badge);
 }
 
-[[nodiscard]] AlbumType GroupTypeForFile(
-		PreparedFile::Type type,
-		bool groupFiles,
-		bool sendImagesAsPhotos) {
-	using Type = PreparedFile::Type;
-	return (type == Type::Music)
-		? (groupFiles ? AlbumType::Music : AlbumType::None)
-		: (type == Type::Video || type == Type::Photo)
-		? ((groupFiles && sendImagesAsPhotos)
-			? AlbumType::PhotoVideo
-			: (groupFiles && !sendImagesAsPhotos)
-			? AlbumType::File
-			: AlbumType::None)
-		: (type == Type::File)
-		? (groupFiles ? AlbumType::File : AlbumType::None)
-		: AlbumType::None;
-}
-
 [[nodiscard]] bool SendsAnimationAsGif(const PreparedFile &file) {
 	const auto job = file.animationJob.get();
 	const auto still = job
@@ -174,20 +169,23 @@ void PaintMediaBadge(
 	auto from = 0;
 	auto groupType = AlbumType::None;
 	for (auto i = 0; i != int(files.size()); ++i) {
-		const auto fileGroupType = (SendsAnimationAsGif(files[i])
-			|| files[i].sendsVideoAsGif())
-			? AlbumType::None
-			: GroupTypeForFile(
-				files[i].type,
-				groupFiles,
-				sendImagesAsPhotos);
+		const auto separate = SendsAnimationAsGif(files[i])
+			|| files[i].sendsVideoAsGif();
+		const auto fileGroupType = tdesktop_send_files_group_type(
+			files[i].type,
+			separate,
+			groupFiles,
+			sendImagesAsPhotos);
 		const auto count = (i - from);
-		if ((i > from && groupType != fileGroupType)
-			|| ((groupType != AlbumType::None) && (count == kMaxAlbumCount))) {
+		if (tdesktop_send_files_split(
+				groupType,
+				fileGroupType,
+				count,
+				kMaxAlbumCount)) {
 			result.push_back(GroupRange{
 				.from = from,
 				.till = i,
-				.type = (count > 1) ? groupType : AlbumType::None,
+				.type = tdesktop_send_files_album(groupType, count),
 			});
 			from = i;
 		}
@@ -198,7 +196,7 @@ void PaintMediaBadge(
 	result.push_back(GroupRange{
 		.from = from,
 		.till = till,
-		.type = (count > 1) ? groupType : AlbumType::None,
+		.type = tdesktop_send_files_album(groupType, count),
 	});
 	return result;
 }
@@ -324,36 +322,13 @@ bool PreparedFile::hasAudioEditScene() const {
 }
 
 AlbumType PreparedFile::albumType(bool sendImagesAsPhotos) const {
-	switch (type) {
-	case Type::Photo:
-		return sendImagesAsPhotos ? AlbumType::PhotoVideo : AlbumType::File;
-	case Type::Video:
-		return AlbumType::PhotoVideo;
-	case Type::Music:
-		return AlbumType::Music;
-	case Type::File:
-		return AlbumType::File;
-	case Type::None:
-		return AlbumType::None;
-	}
-	Unexpected("PreparedFile::type in PreparedFile::albumType().");
+	return tdesktop_attach_prepare_album(type, sendImagesAsPhotos);
 }
 
 bool CanBeInAlbumType(PreparedFile::Type type, AlbumType album) {
 	Expects(album != AlbumType::None);
 
-	using Type = PreparedFile::Type;
-	switch (album) {
-	case AlbumType::PhotoVideo:
-		return (type == Type::Photo) || (type == Type::Video);
-	case AlbumType::Music:
-		return (type == Type::Music);
-	case AlbumType::File:
-		return (type == Type::Photo)
-			|| (type == Type::Video)
-			|| (type == Type::File);
-	}
-	Unexpected("AlbumType in CanBeInAlbumType.");
+	return tdesktop_attach_prepare_album_compatible(type, album);
 }
 
 bool InsertTextOnImageCancel(const QString &text) {
@@ -376,37 +351,14 @@ bool PreparedList::canBeSentInSlowmode() const {
 }
 
 bool PreparedList::canBeSentInSlowmodeWith(const PreparedList &other) const {
-	if (!filesToProcess.empty() || !other.filesToProcess.empty()) {
-		return false;
-	} else if (files.size() + other.files.size() < 2) {
-		return true;
-	} else if (files.size() + other.files.size() > kMaxAlbumCount) {
-		return false;
-	}
-
-	using Type = PreparedFile::Type;
-	auto &&all = ranges::views::concat(files, other.files);
-	const auto has = [&](Type type) {
-		return ranges::contains(all, type, &PreparedFile::type);
-	};
-	const auto hasNonGrouping = has(Type::None);
-	const auto hasPhotos = has(Type::Photo);
-	const auto hasFiles = has(Type::File);
-	const auto hasVideos = has(Type::Video);
-	const auto hasMusic = has(Type::Music);
-
-	// File-s and Video-s never can be grouped.
-	// Music-s can be grouped only with themselves.
-	if (hasNonGrouping) {
-		return false;
-	} else if (hasFiles) {
-		return !hasMusic && !hasVideos;
-	} else if (hasVideos) {
-		return !hasMusic && !hasFiles;
-	} else if (hasMusic) {
-		return !hasVideos && !hasFiles && !hasPhotos;
-	}
-	return !hasNonGrouping && (!hasFiles || !hasVideos);
+	return tdesktop_attach_prepare_slowmode(
+		&files,
+		files.size(),
+		&other.files,
+		other.files.size(),
+		!filesToProcess.empty() || !other.filesToProcess.empty(),
+		kMaxAlbumCount,
+		ReadPreparedFileType);
 }
 
 bool PreparedList::canAddCaption(bool compress) const {
@@ -414,28 +366,23 @@ bool PreparedList::canAddCaption(bool compress) const {
 		return false;
 	}
 	const auto &last = files.back();
-	const auto isSticker = last.path.endsWith(u".tgs"_q, Qt::CaseInsensitive)
-		|| (!compress
-			&& last.information
-			&& Core::IsMimeSticker(last.information->filemime));
-	return !isSticker;
+	const auto tgs = last.path.endsWith(u".tgs"_q, Qt::CaseInsensitive);
+	const auto stickerMime = !tgs
+		&& !compress
+		&& last.information
+		&& Core::IsMimeSticker(last.information->filemime);
+	return tdesktop_attach_prepare_add_caption(tgs, stickerMime, compress);
 }
 
 bool PreparedList::canMoveCaption(bool sendingAlbum, bool compress) const {
-	if (!canAddCaption(compress)) {
-		return false;
-	} else if (files.size() > kMaxAlbumCount) {
-		return false;
-	} else if (!sendingAlbum || !compress) {
-		return (files.size() == 1);
-	}
-	for (const auto &file : files) {
-		if (file.type != PreparedFile::Type::Photo
-			&& file.type != PreparedFile::Type::Video) {
-			return false;
-		}
-	}
-	return true;
+	return canAddCaption(compress)
+		&& tdesktop_attach_prepare_move_caption(
+			&files,
+			files.size(),
+			kMaxAlbumCount,
+			sendingAlbum,
+			compress,
+			ReadPreparedFileType);
 }
 
 bool PreparedList::canChangePrice(bool sendingAlbum, bool compress) const {
@@ -443,35 +390,13 @@ bool PreparedList::canChangePrice(bool sendingAlbum, bool compress) const {
 }
 
 bool PreparedList::hasGroupOption(bool slowmode) const {
-	if (slowmode || files.size() < 2) {
-		return false;
-	}
-	using Type = PreparedFile::Type;
-	auto lastType = Type::None;
-	for (const auto &file : files) {
-		if ((file.type == lastType)
-			|| (file.type == Type::Video && lastType == Type::Photo)
-			|| (file.type == Type::Photo && lastType == Type::Video)
-			|| (file.type == Type::File && lastType == Type::Photo)
-			|| (file.type == Type::Photo && lastType == Type::File)) {
-			if (lastType != Type::None) {
-				return true;
-			}
-		}
-		lastType = file.type;
-	}
-	return false;
+	return tdesktop_attach_prepare_group_option(
+		&files, files.size(), slowmode, ReadPreparedFileType);
 }
 
 bool PreparedList::hasSendImagesAsPhotosOption(bool slowmode) const {
-	using Type = PreparedFile::Type;
-	if (slowmode) {
-		const auto t = files.front().type;
-		return (files.size() == 1)
-			&& (t == Type::Photo || t == Type::Video);
-	}
-	return ranges::contains(files, Type::Photo, &PreparedFile::type)
-		|| ranges::contains(files, Type::Video, &PreparedFile::type);
+	return tdesktop_attach_prepare_photos_option(
+		&files, files.size(), slowmode, ReadPreparedFileType);
 }
 
 bool PreparedList::canHaveEditorHintLabel() const {
@@ -489,15 +414,8 @@ bool PreparedList::hasSticker() const {
 }
 
 bool PreparedList::hasSpoilerMenu(bool compress) const {
-	const auto allAreVideo = !ranges::any_of(files, [](const auto &f) {
-		using Type = Ui::PreparedFile::Type;
-		return (f.type != Type::Video);
-	});
-	const auto allAreMedia = !ranges::any_of(files, [](const auto &f) {
-		using Type = Ui::PreparedFile::Type;
-		return (f.type != Type::Photo) && (f.type != Type::Video);
-	});
-	return allAreVideo || (allAreMedia && compress);
+	return tdesktop_attach_prepare_spoiler(
+		&files, files.size(), compress, ReadPreparedFileType);
 }
 
 bool PreparedList::hasSendLargePhotosOption(bool compress) const {
@@ -536,10 +454,7 @@ int MaxAlbumItems() {
 }
 
 bool ValidateThumbDimensions(int width, int height) {
-	return (width > 0)
-		&& (height > 0)
-		&& (width <= 20 * height)
-		&& (height <= 20 * width);
+	return tdesktop_attach_prepare_thumb_dimensions(width, height);
 }
 
 std::vector<PreparedGroup> DivideByGroups(

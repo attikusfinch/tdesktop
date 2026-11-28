@@ -494,6 +494,7 @@ PRIVATE
     boxes/sticker_set_box_bridge.h
     boxes/stickers_box.cpp
     boxes/stickers_box.h
+    boxes/stickers_box_bridge.h
     boxes/transfer_gift_box.cpp
     boxes/transfer_gift_box.h
     boxes/compose_ai_box.cpp
@@ -526,6 +527,7 @@ PRIVATE
     calls/group/calls_group_members.h
     calls/group/calls_group_members_row.cpp
     calls/group/calls_group_members_row.h
+    calls/group/group_members_row_bridge.h
     calls/group/calls_group_menu.cpp
     calls/group/calls_group_menu.h
     calls/group/calls_group_message_encryption.cpp

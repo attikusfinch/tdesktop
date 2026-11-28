@@ -515,6 +515,7 @@ PRIVATE
     ui/chat/attach/attach_extensions.h
     ui/chat/attach/attach_prepare.cpp
     ui/chat/attach/attach_prepare.h
+    ui/chat/attach/attach_prepare_bridge.h
     ui/chat/attach/attach_send_files_way.cpp
     ui/chat/attach/attach_send_files_way.h
     ui/chat/attach/attach_single_file_preview.cpp
