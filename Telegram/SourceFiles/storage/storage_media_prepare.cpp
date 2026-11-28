@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "storage/storage_media_prepare.h"
 
+#include "storage/storage_media_prepare_bridge.h"
+
 #include "core/crash_reports.h"
 #include "core/mime_type.h"
 #include "data/data_document.h"
@@ -34,31 +36,12 @@ using Ui::PreparedList;
 
 using Image = PreparedFileInformation::Image;
 
-bool ValidPhotoForAlbum(
-		const Image &image,
-		const QString &mime) {
-	Expects(!image.data.isNull());
-
-	if (image.animated
-		|| (!mime.isEmpty() && !mime.startsWith(u"image/"))) {
-		return false;
-	}
-	const auto width = image.data.width();
-	const auto height = image.data.height();
-	return Ui::ValidateThumbDimensions(width, height);
-}
-
-bool ValidVideoForAlbum(const PreparedFileInformation::Video &video) {
-	const auto width = video.thumbnail.width();
-	const auto height = video.thumbnail.height();
-	return Ui::ValidateThumbDimensions(width, height);
-}
+using namespace MediaPrepareBridge;
 
 QSize PrepareShownDimensions(const QImage &preview, int sideLimit) {
-	const auto result = preview.size();
-	return (result.width() > sideLimit || result.height() > sideLimit)
-		? result.scaled(sideLimit, sideLimit, Qt::KeepAspectRatio)
-		: result;
+	const auto result = tdesktop_storage_media_shown_dimensions(
+		preview.width(), preview.height(), sideLimit);
+	return QSize(result.width, result.height);
 }
 
 [[nodiscard]] Editor::AudioTrack AudioTrackFromSong(
@@ -151,13 +134,7 @@ void PrepareDetailsInParallel(PreparedList &result, int previewWidth) {
 } // namespace
 
 bool IsAcceptableStoryDragState(MimeDataState state) {
-	using State = MimeDataState;
-	return state == State::Image
-		|| state == State::Media
-		|| state == State::PhotoFiles
-		|| state == State::PhotoFilesArchive
-		|| state == State::MediaFiles
-		|| state == State::MediaFilesArchive;
+	return tdesktop_storage_media_story_drag(state);
 }
 
 bool ValidatePhotoEditorMediaDragData(
@@ -165,13 +142,12 @@ bool ValidatePhotoEditorMediaDragData(
 		bool composeAnimated,
 		bool composeSound) {
 	const auto urls = Core::ReadMimeUrls(data);
-	if (urls.size() > 1) {
-		return false;
-	} else if (data->hasImage()) {
+	const auto action = tdesktop_storage_media_photo_editor_action(
+		urls.size(),
+		urls.size() <= 1 && data->hasImage());
+	if (action == EditAction::Accept) {
 		return true;
-	}
-
-	if (!urls.isEmpty()) {
+	} else if (action == EditAction::CheckLocalFile) {
 		const auto url = urls.front();
 		if (url.isLocalFile()) {
 			using namespace Core;
@@ -261,13 +237,13 @@ bool ValidateEditMediaDragData(
 		not_null<const QMimeData*> data,
 		Ui::AlbumType albumType) {
 	const auto urls = Core::ReadMimeUrls(data);
-	if (urls.size() > 1) {
+	const auto action = tdesktop_storage_media_edit_action(
+		urls.size(),
+		urls.size() <= 1 && data->hasImage(),
+		albumType);
+	if (action == EditAction::Reject) {
 		return false;
-	} else if (data->hasImage()) {
-		return (albumType != Ui::AlbumType::Music);
-	}
-
-	if (albumType == Ui::AlbumType::PhotoVideo && !urls.isEmpty()) {
+	} else if (action == EditAction::CheckLocalFile) {
 		const auto url = urls.front();
 		if (url.isLocalFile()) {
 			using namespace Core;
@@ -289,57 +265,42 @@ MimeDataState ComputeMimeDataState(const QMimeData *data) {
 	}
 
 	const auto urls = Core::ReadMimeUrls(data);
-	if (urls.isEmpty()) {
-		return MimeDataState::None;
-	}
-
-	auto allAreSmallImages = true;
-	auto allAreMedia = true;
-	for (const auto &url : urls) {
-		if (!url.isLocalFile()) {
-			return MimeDataState::None;
-		}
-		const auto file = Platform::File::UrlToLocal(url);
-
-		const auto info = QFileInfo(file);
-		if (info.isDir()) {
-			return (urls.size() == 1)
-				? MimeDataState::Folder
-				: MimeDataState::None;
-		}
-
-		using namespace Core;
-		const auto filesize = info.size();
-		if (filesize > kFileSizePremiumLimit) {
-			return MimeDataState::None;
-		//} else if (filesize > kFileSizeLimit) {
-		//	return MimeDataState::PremiumFile;
-		} else if (allAreSmallImages) {
-			if (filesize > Images::kReadBytesLimit) {
-				allAreSmallImages = false;
-			} else {
+	return tdesktop_storage_media_classify_drag(
+		&urls,
+		urls.size(),
+		+[](const void *opaque, std::size_t index, bool checkImage,
+				bool checkMedia) -> unsigned {
+			using namespace Core;
+			const auto &url = static_cast<const QList<QUrl>*>(opaque)->at(index);
+			if (!url.isLocalFile()) {
+				return DragFile::Invalid;
+			}
+			const auto file = Platform::File::UrlToLocal(url);
+			const auto info = QFileInfo(file);
+			if (info.isDir()) {
+				return DragFile::Directory;
+			}
+			const auto size = info.size();
+			if (size > kFileSizePremiumLimit) {
+				return DragFile::Invalid;
+			}
+			unsigned result = DragFile::Regular;
+			if (checkImage && size <= Images::kReadBytesLimit) {
 				const auto mime = MimeTypeForFile(info).name();
-				if (mime == u"image/gif"_q
-					|| !FileIsImage(file, mime)
-					|| !QImageReader(file).canRead()) {
-					allAreSmallImages = false;
+				if (mime != u"image/gif"_q
+					&& FileIsImage(file, mime)
+					&& QImageReader(file).canRead()) {
+					result |= DragFile::SmallImage;
 				}
 			}
-		}
-		if (allAreMedia) {
-			const auto type = DetectNameType(file);
-			if (type != NameType::Image && type != NameType::Video) {
-				allAreMedia = false;
+			if (checkMedia) {
+				const auto type = DetectNameType(file);
+				if (type == NameType::Image || type == NameType::Video) {
+					result |= DragFile::MediaName;
+				}
 			}
-		}
-	}
-	return allAreSmallImages
-		? MimeDataState::PhotoFiles
-		: allAreMedia
-		? MimeDataState::MediaFiles
-		: (urls.size() > 1)
-		? MimeDataState::FilesArchive
-		: MimeDataState::Files;
+			return result;
+		});
 }
 
 PreparedList PrepareMediaList(
@@ -379,46 +340,48 @@ PreparedList PrepareMediaList(
 	for (const auto &file : files) {
 		const auto fileinfo = QFileInfo(file);
 		const auto filesize = fileinfo.size();
-		if (fileinfo.isDir()) {
+		const auto directory = fileinfo.isDir();
+		const auto action = tdesktop_storage_media_list_action(
+			directory,
+			!directory
+				&& fileinfo.exists()
+				&& fileinfo.isFile()
+				&& fileinfo.isReadable(),
+			filesize,
+			kFileSizeLimit,
+			kFileSizePremiumLimit,
+			premium,
+			result.files.size(),
+			Ui::MaxAlbumItems());
+		using Error = PreparedList::Error;
+		switch (action) {
+		case ListAction::Directory:
+		case ListAction::Empty:
+		case ListAction::TooLarge: {
 			auto errorResult = PreparedList(
-				PreparedList::Error::Directory,
+				(action == ListAction::Directory)
+					? Error::Directory
+					: (action == ListAction::Empty)
+					? Error::EmptyFile
+					: Error::TooLargeFile,
 				file);
+			if (action == ListAction::TooLarge) {
+				errorResult.files.emplace_back(file);
+				errorResult.files.back().size = filesize;
+			}
 			if (!errorCallback) {
 				return errorResult;
 			}
 			errorCallback(errorResult);
-			continue;
-		} else if (!fileinfo.exists()
-			|| !fileinfo.isFile()
-			|| !fileinfo.isReadable()
-			|| filesize <= 0) {
-			auto errorResult = PreparedList(
-				PreparedList::Error::EmptyFile,
-				file);
-			if (!errorCallback) {
-				return errorResult;
-			}
-			errorCallback(errorResult);
-			continue;
-		} else if (filesize > kFileSizePremiumLimit
-			|| (filesize > kFileSizeLimit && !premium)) {
-			auto errorResult = PreparedList(
-				PreparedList::Error::TooLargeFile,
-				file);
-			errorResult.files.emplace_back(file);
-			errorResult.files.back().size = filesize;
-			if (!errorCallback) {
-				return errorResult;
-			}
-			errorCallback(errorResult);
-			continue;
-		}
-		if (result.files.size() < Ui::MaxAlbumItems()) {
+		} break;
+		case ListAction::Prepare:
 			result.files.emplace_back(file);
 			result.files.back().size = filesize;
-		} else {
+			break;
+		case ListAction::Queue:
 			result.filesToProcess.emplace_back(file);
 			result.filesToProcess.back().size = filesize;
+			break;
 		}
 	}
 	PrepareDetailsInParallel(result, previewWidth);
@@ -493,19 +456,29 @@ void PrepareDetails(PreparedFile &file, int previewWidth, int sideLimit) {
 	if (const auto image = std::get_if<Image>(
 			&file.information->media)) {
 		Assert(!image->data.isNull());
-		if (ValidPhotoForAlbum(*image, file.information->filemime)) {
+		const auto &mime = file.information->filemime;
+		const auto action = tdesktop_storage_media_image_action(
+			image->animated,
+			!image->animated && (mime.isEmpty() || mime.startsWith(u"image/")),
+			image->data.width(),
+			image->data.height());
+		if (action == DetailAction::Photo) {
 			UpdateImageDetails(file, previewWidth, sideLimit);
 			file.type = PreparedFile::Type::Photo;
 		} else {
 			file.originalDimensions = image->data.size();
-			if (image->animated) {
+			if (action == DetailAction::AnimatedDimensions) {
 				file.type = PreparedFile::Type::None;
 			}
 		}
 	} else if (const auto video = std::get_if<Video>(
 			&file.information->media)) {
-		if (ValidVideoForAlbum(*video)) {
-			video->modifications.gif = !video->hasAudio;
+		const auto action = tdesktop_storage_media_video_action(
+			video->hasAudio,
+			video->thumbnail.width(),
+			video->thumbnail.height());
+		if (action != DetailAction::Keep) {
+			video->modifications.gif = (action == DetailAction::SilentVideo);
 			UpdateVideoDetails(file, previewWidth, sideLimit);
 			file.type = PreparedFile::Type::Video;
 		}
@@ -537,7 +510,8 @@ VideoDetails ComputeVideoDetails(
 	// 4K video ended up with a far sharper preview than a small one.
 	const auto width = previewWidth * style::DevicePixelRatio();
 	auto opaque = Images::Opaque(std::move(preview));
-	result.preview = (opaque.width() > width)
+	result.preview = tdesktop_storage_media_video_scale_first(
+		opaque.width(), width)
 		? Images::Blur(
 			opaque.scaledToWidth(width, Qt::SmoothTransformation))
 		: Images::Blur(std::move(opaque)).scaledToWidth(
@@ -590,10 +564,10 @@ void UpdateImageDetails(
 	Assert(!preview.isNull());
 	file.originalDimensions = preview.size();
 	file.shownDimensions = PrepareShownDimensions(preview, sideLimit);
-	const auto toWidth = std::min(
+	const auto toWidth = tdesktop_storage_media_photo_preview_width(
 		previewWidth,
-		style::ConvertScale(preview.width())
-	) * style::DevicePixelRatio();
+		style::ConvertScale(preview.width()),
+		style::DevicePixelRatio());
 	auto scaled = preview.scaledToWidth(
 		toWidth,
 		Qt::SmoothTransformation);
