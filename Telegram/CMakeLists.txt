@@ -159,6 +159,7 @@ PRIVATE
     api/api_chat_filters_remove_manager.h
     api/api_chat_invite.cpp
     api/api_chat_invite.h
+    api/api_chat_invite_bridge.h
     api/api_chat_links.cpp
     api/api_chat_links.h
     api/api_chat_participants.cpp
