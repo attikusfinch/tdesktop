@@ -7,14 +7,14 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "iv/editor/iv_editor_page_table_grid.h"
 
+#include "iv_table_grid_ffi.h"
+
 #include <algorithm>
+#include <exception>
+#include <limits>
+#include <memory>
 
 namespace Iv::Editor {
-namespace {
-
-using Block = RichPage::Block;
-
-} // namespace
 
 int NormalizeTableSpan(int span) {
 	return std::max(span, 1);
@@ -171,130 +171,86 @@ int TableMaxColumns(const RichPage::Block &table) {
 	return result;
 }
 
-TableGrid BuildTableGrid(
-		const Block &table,
-		const Markdown::MarkdownPrepareTableRenderLimits &limits) {
-	auto result = TableGrid();
-	result.rowCount = std::min(int(table.tableRows.size()), limits.maxRows);
-	if (result.rowCount < 0) {
-		result.rowCount = 0;
-	}
-	result.occupancy = TableGridOccupancy(result.rowCount);
-	auto occupiedSlotCountSoFar = int64(0);
+namespace {
 
-	for (auto rowIndex = 0; rowIndex != result.rowCount; ++rowIndex) {
-		const auto &row = table.tableRows[rowIndex];
-		for (auto cellIndex = 0, cellCount = int(row.cells.size());
-				cellIndex != cellCount;
-				++cellIndex) {
-			const auto &cell = row.cells[cellIndex];
-			const auto normalizedColspan = NormalizeTableSpan(cell.colspan);
-			const auto rowspan = ClampTableRowspan(
-				cell.rowspan,
-				rowIndex,
-				result.rowCount);
-			if (rowspan <= 0) {
-				continue;
-			}
-			const auto column = FirstAvailableTableColumn(
-				result.occupancy,
-				rowIndex,
-				rowspan,
-				normalizedColspan,
-				limits.maxColumns);
-			if (column < 0) {
-				continue;
-			}
-			const auto colspan = ClampTableColspan(
-				normalizedColspan,
-				column,
-				limits.maxColumns);
-			if (colspan <= 0) {
-				continue;
-			}
-			const auto occupiedSlotGrowth = int64(rowspan) * colspan;
-			if (occupiedSlotGrowth > limits.maxCells
-				|| (occupiedSlotCountSoFar + occupiedSlotGrowth)
-					> limits.maxCells) {
-				continue;
-			}
-			result.cells.push_back({
-				.rowIndex = rowIndex,
-				.cellIndex = cellIndex,
-				.rowFrom = rowIndex,
-				.rowTill = rowIndex + rowspan,
-				.columnFrom = column,
-				.columnTill = column + colspan,
-			});
-			MarkTableSlots(
-				&result.occupancy,
-				rowIndex,
-				column,
-				rowspan,
-				colspan);
-			occupiedSlotCountSoFar += occupiedSlotGrowth;
+TableGrid BuildRustTableGrid(
+		const RichPage::Block &table,
+		const IvTableGridLimits *limits) {
+	const auto rowCount = limits
+		? std::min(table.tableRows.size(), size_t(std::max(limits->max_rows, 0)))
+		: table.tableRows.size();
+	auto rowEnds = std::vector<size_t>();
+	rowEnds.reserve(rowCount);
+	auto spanCount = size_t(0);
+	for (auto row = size_t(0); row != rowCount; ++row) {
+		spanCount += table.tableRows[row].cells.size();
+		rowEnds.push_back(spanCount);
+	}
+	auto spans = std::vector<IvTableGridSpan>();
+	spans.reserve(spanCount);
+	for (auto row = size_t(0); row != rowCount; ++row) {
+		for (const auto &cell : table.tableRows[row].cells) {
+			spans.push_back({ cell.rowspan, cell.colspan });
 		}
 	}
-	result.columnCount = TableGridColumnCount(result.occupancy);
+
+	auto view = IvTableGridView();
+	const auto handle = std::unique_ptr<
+		IvTableGridHandle,
+		decltype(&iv_table_grid_free)>(
+			iv_table_grid_build(
+				spans.data(),
+				spans.size(),
+				rowEnds.data(),
+				rowEnds.size(),
+				limits,
+				&view),
+			&iv_table_grid_free);
+	if (!handle) {
+		std::terminate();
+	}
+	auto result = TableGrid();
+	result.rowCount = view.row_count;
+	result.columnCount = view.column_count;
+	result.cells.reserve(view.cell_count);
+	for (auto i = size_t(0); i != view.cell_count; ++i) {
+		const auto &cell = view.cells[i];
+		result.cells.push_back({
+			.rowIndex = int(cell.row_index),
+			.cellIndex = int(cell.cell_index),
+			.rowFrom = cell.row_from,
+			.rowTill = cell.row_till,
+			.columnFrom = cell.column_from,
+			.columnTill = cell.column_till,
+		});
+	}
+	result.occupancy.resize(result.rowCount);
+	for (auto i = size_t(0); i != result.occupancy.size(); ++i) {
+		auto size = size_t(0);
+		const auto bytes = iv_table_grid_row(handle.get(), i, &size);
+		if (size) {
+			const auto data = reinterpret_cast<const char*>(bytes);
+			result.occupancy[i].assign(data, data + size);
+		}
+	}
 	return result;
 }
 
-TableGrid BuildTableGrid(const Block &table) {
-	auto result = TableGrid();
-	result.rowCount = int(table.tableRows.size());
-	result.occupancy = TableGridOccupancy(result.rowCount);
-	const auto maxColumns = TableMaxColumns(table);
-	if (result.rowCount <= 0 || maxColumns <= 0) {
-		return result;
-	}
-	for (auto rowIndex = 0; rowIndex != result.rowCount; ++rowIndex) {
-		const auto &row = table.tableRows[rowIndex];
-		for (auto cellIndex = 0, cellCount = int(row.cells.size());
-				cellIndex != cellCount;
-				++cellIndex) {
-			const auto &cell = row.cells[cellIndex];
-			const auto normalizedColspan = NormalizeTableSpan(cell.colspan);
-			const auto rowspan = ClampTableRowspan(
-				cell.rowspan,
-				rowIndex,
-				result.rowCount);
-			if (rowspan <= 0) {
-				continue;
-			}
-			const auto column = FirstAvailableTableColumn(
-				result.occupancy,
-				rowIndex,
-				rowspan,
-				normalizedColspan,
-				maxColumns);
-			if (column < 0) {
-				continue;
-			}
-			const auto colspan = ClampTableColspan(
-				normalizedColspan,
-				column,
-				maxColumns);
-			if (colspan <= 0) {
-				continue;
-			}
-			result.cells.push_back({
-				.rowIndex = rowIndex,
-				.cellIndex = cellIndex,
-				.rowFrom = rowIndex,
-				.rowTill = rowIndex + rowspan,
-				.columnFrom = column,
-				.columnTill = column + colspan,
-			});
-			MarkTableSlots(
-				&result.occupancy,
-				rowIndex,
-				column,
-				rowspan,
-				colspan);
-		}
-	}
-	result.columnCount = TableGridColumnCount(result.occupancy);
-	return result;
+} // namespace
+
+TableGrid BuildTableGrid(
+		const RichPage::Block &table,
+		const Markdown::MarkdownPrepareTableRenderLimits &limits) {
+	const auto rustLimits = IvTableGridLimits{
+		.max_rows = limits.maxRows,
+		.max_columns = limits.maxColumns,
+		.max_cells = limits.maxCells,
+	};
+	return BuildRustTableGrid(table, &rustLimits);
+}
+
+TableGrid BuildTableGrid(const RichPage::Block &table) {
+	return BuildRustTableGrid(table, nullptr);
 }
 
 } // namespace Iv::Editor

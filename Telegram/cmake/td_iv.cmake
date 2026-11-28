@@ -4,6 +4,8 @@
 # For license and copyright information please follow this link:
 # https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
+include(cmake/lib_iv_table_grid.cmake)
+
 add_library(td_iv OBJECT)
 init_non_host_target(td_iv)
 add_library(tdesktop::td_iv ALIAS td_iv)
@@ -179,6 +181,7 @@ target_link_libraries(td_iv
 PUBLIC
     desktop-app::lib_ui
     tdesktop::td_scheme
+    tdesktop::iv_table_grid_rust
 PRIVATE
     desktop-app::lib_webview
     desktop-app::lib_storage

@@ -27,6 +27,7 @@ target_link_libraries(test_iv_editor_table_grid
 PRIVATE
     desktop-app::lib_webview
     desktop-app::lib_tl
+    tdesktop::iv_table_grid_rust
 )
 
 set_target_properties(test_iv_editor_table_grid PROPERTIES

@@ -1985,15 +1985,19 @@ win_mac:
 # [profile] is ignored by cargo; lto and panic cannot be set per package, so
 # they are stated once, while opt-level keeps the level each library asked for.
 # The commands below never name the pinned revisions, they only point cargo
-# at the two checkouts, so nothing in this stage's key would change when one
+# at the dependency checkouts, so this stage's key would not change when one
 # of them is repinned and a warm cache would keep the previous binding. The
 # revisions ride in the version for that, and the counter in front of them
 # flushes a cache whose generated source the CI prune had already deleted.
 # The wallet-engine patch rewrites those sources, so it is a dependency here.
+ivTableGridPath = os.path.normpath(os.path.join(scriptPath, '../../rust/iv_table_grid'))
 stage('tdesktop_rust', """
 version: 3.""" + tlottieRevision + '.' + walletEngineRevision + """
 depends:patches/wallet-engine.patch
 win:
+depends:""" + os.path.join(ivTableGridPath, 'Cargo.toml') + """
+depends:""" + os.path.join(ivTableGridPath, 'Cargo.lock') + """
+depends:""" + os.path.join(ivTableGridPath, 'src', '*.rs') + """
     SET "RUSTUP_HOME=%THIRDPARTY_DIR%\\rust\\rustup"
     SET "CARGO_HOME=%THIRDPARTY_DIR%\\rust\\cargo"
     SET RUSTUP_TOOLCHAIN=""" + rustToolchain + """
@@ -2014,8 +2018,10 @@ win:
     cd tdesktop_rust
     echo pub use ::tlottie;> src\\lib.rs
     echo pub use ::wallet_engine;>> src\\lib.rs
+    echo pub use ::iv_table_grid;>> src\\lib.rs
     cargo add --path ..\\tlottie --features c-api
     cargo add --path ..\\wallet-engine
+    cargo add --path """ + '"' + ivTableGridPath + '"' + """
     cargo rustc --lib --release ^
         --crate-type staticlib --crate-type cdylib ^
         %RUST_BUILD_STD% ^
