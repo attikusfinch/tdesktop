@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "data/notify/data_notify_settings.h"
 
+#include "data/notify/data_notify_settings_rust.h"
+
 #include "api/api_ringtones.h"
 #include "apiwrap.h"
 #include "base/unixtime.h"
@@ -24,23 +26,53 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_user.h"
 #include "history/history.h"
 #include "main/main_session.h"
-#include "main/main_session.h"
 #include "window/notifications_manager.h"
+
+#include <array>
 
 namespace Data {
 namespace {
 
 constexpr auto kMaxNotifyCheckDelay = 24 * 3600 * crl::time(1000);
 
-[[nodiscard]] bool MutedFromUntil(TimeId until, crl::time *changesIn) {
-	const auto now = base::unixtime::now();
-	const auto result = (until > now) ? (until - now) : 0;
-	if (changesIn) {
-		*changesIn = (result > 0)
-			? std::min(result * crl::time(1000), kMaxNotifyCheckDelay)
-			: kMaxNotifyCheckDelay;
+using namespace NotifySettingsRust;
+
+[[nodiscard]] Layer PackLayer(const PeerNotifySettings *settings) {
+	if (!settings) {
+		return {};
 	}
-	return (result > 0);
+	const auto until = settings->muteUntil();
+	const auto silent = settings->silentPosts();
+	return {
+		.until = until.value_or(0),
+		.flags = (until ? kMute : 0)
+			| (silent ? kSilent : 0)
+			| (settings->hasSound() ? kSound : 0)
+			| (settings->settingsUnknown() ? kUnknown : 0)
+			| (silent.value_or(false) ? kSilentValue : 0),
+	};
+}
+
+[[nodiscard]] Resolution ResolveLayers(
+		const PeerNotifySettings *topic,
+		const PeerNotifySettings *peer,
+		const PeerNotifySettings *community,
+		const PeerNotifySettings &defaults,
+		bool self) {
+	const auto layers = std::array{
+		PackLayer(topic),
+		PackLayer(peer),
+		PackLayer(community),
+		PackLayer(&defaults),
+	};
+	return tdesktop_notify_resolve(layers.data(), base::unixtime::now(), self);
+}
+
+[[nodiscard]] bool IsMuted(Resolution result, crl::time *changesIn) {
+	if (changesIn && result.delay >= 0) {
+		*changesIn = result.delay;
+	}
+	return (result.flags & kMute) != 0;
 }
 
 [[nodiscard]] bool SkipAddException(not_null<PeerData*> peer) {
@@ -69,11 +101,12 @@ constexpr auto kMaxNotifyCheckDelay = 24 * 3600 * crl::time(1000);
 } // namespace
 
 DefaultNotify DefaultNotifyType(not_null<const PeerData*> peer) {
-	return peer->isUser()
-		? DefaultNotify::User
-		: (peer->isChat() || peer->isMegagroup())
-		? DefaultNotify::Group
-		: DefaultNotify::Broadcast;
+	static_assert(static_cast<int>(DefaultNotify::User) == 0);
+	static_assert(static_cast<int>(DefaultNotify::Group) == 1);
+	static_assert(static_cast<int>(DefaultNotify::Broadcast) == 2);
+	return static_cast<DefaultNotify>(tdesktop_notify_default_type(
+		peer->isUser(),
+		peer->isChat() || peer->isMegagroup()));
 }
 
 MTPInputNotifyPeer DefaultNotifyToMTP(DefaultNotify type) {
@@ -99,11 +132,8 @@ void NotifySettings::request(not_null<PeerData*> peer) {
 				: MTP_inputNotifyPeer(peer->input()));
 	}
 	if (defaultSettings(peer).settingsUnknown()) {
-		peer->session().api().requestNotifySettings(peer->isUser()
-			? MTP_inputNotifyUsers()
-			: (peer->isChat() || peer->isMegagroup())
-			? MTP_inputNotifyChats()
-			: MTP_inputNotifyBroadcasts());
+		peer->session().api().requestNotifySettings(
+			DefaultNotifyToMTP(DefaultNotifyType(peer)));
 	}
 }
 
@@ -324,10 +354,12 @@ const PeerNotifySettings &NotifySettings::defaultSettings(
 }
 
 bool NotifySettings::isMuted(DefaultNotify type) const {
-	if (const auto until = defaultSettings(type).muteUntil()) {
-		return MutedFromUntil(*until, nullptr);
-	}
-	return true;
+	return IsMuted(ResolveLayers(
+		nullptr,
+		nullptr,
+		nullptr,
+		defaultSettings(type),
+		false), nullptr);
 }
 
 void NotifySettings::defaultUpdate(
@@ -431,18 +463,10 @@ void NotifySettings::cacheSound(const std::optional<NotifySound> &sound) {
 void NotifySettings::updateLocal(DefaultNotify type) {
 	defaultValue(type).updates.fire({});
 
-	const auto goodForUpdate = [&](
-			not_null<const PeerData*> peer,
-			const PeerNotifySettings &settings) {
-		auto &peers = peer->notify();
-		return !peers.settingsUnknown()
-			&& ((!peers.muteUntil() && settings.muteUntil())
-				|| (!peers.silentPosts() && settings.silentPosts())
-				|| (!peers.sound() && settings.sound()));
-	};
-
 	const auto callback = [&](not_null<PeerData*> peer) {
-		if (goodForUpdate(peer, defaultSettings(type))) {
+		if (tdesktop_notify_default_affects(
+				PackLayer(&peer->notify()).flags,
+				PackLayer(&defaultSettings(type)).flags)) {
 			updateLocal(peer);
 		}
 	};
@@ -510,14 +534,39 @@ void NotifySettings::unmuteByFinished() {
 	}
 }
 
+Resolution NotifySettings::resolve(
+		not_null<const PeerData*> peer,
+		const ForumTopic *topic) const {
+	const auto community = CommunityFallback(peer);
+	return ResolveLayers(
+		topic ? &topic->notify() : nullptr,
+		&peer->notify(),
+		community ? &community->notify() : nullptr,
+		defaultSettings(peer),
+		peer->isSelf());
+}
+
+NotifySound NotifySettings::resolveSound(
+		not_null<const PeerData*> peer,
+		const ForumTopic *topic) const {
+	const auto community = CommunityFallback(peer);
+	const auto layers = std::array<const PeerNotifySettings*, 4>{
+		topic ? &topic->notify() : nullptr,
+		&peer->notify(),
+		community ? &community->notify() : nullptr,
+		&defaultSettings(peer),
+	};
+	const auto result = ResolveLayers(
+		layers[0], layers[1], layers[2], *layers[3], peer->isSelf());
+	return (result.soundLayer < layers.size())
+		? *layers[result.soundLayer]->sound()
+		: NotifySound();
+}
+
 bool NotifySettings::isMuted(
 		not_null<const Thread*> thread,
 		crl::time *changesIn) const {
-	const auto topic = thread->asTopic();
-	const auto until = topic ? topic->notify().muteUntil() : std::nullopt;
-	return until
-		? MutedFromUntil(*until, changesIn)
-		: isMuted(thread->peer(), changesIn);
+	return IsMuted(resolve(thread->peer(), thread->asTopic()), changesIn);
 }
 
 bool NotifySettings::isMuted(not_null<const Thread*> thread) const {
@@ -525,39 +574,21 @@ bool NotifySettings::isMuted(not_null<const Thread*> thread) const {
 }
 
 NotifySound NotifySettings::sound(not_null<const Thread*> thread) const {
-	const auto topic = thread->asTopic();
-	const auto sound = topic ? topic->notify().sound() : std::nullopt;
-	return sound ? *sound : this->sound(thread->peer());
+	return resolveSound(thread->peer(), thread->asTopic());
 }
 
 bool NotifySettings::muteUnknown(not_null<const Thread*> thread) const {
-	const auto topic = thread->asTopic();
-	return (topic && topic->notify().settingsUnknown())
-		|| ((!topic || !topic->notify().muteUntil().has_value())
-			&& muteUnknown(thread->peer()));
+	return (resolve(thread->peer(), thread->asTopic()).unknown & kMute) != 0;
 }
 
 bool NotifySettings::soundUnknown(not_null<const Thread*> thread) const {
-	const auto topic = thread->asTopic();
-	return (topic && topic->notify().settingsUnknown())
-		|| ((!topic || !topic->notify().sound().has_value())
-			&& soundUnknown(topic->peer()));
+	return (resolve(thread->peer(), thread->asTopic()).unknown & kSound) != 0;
 }
 
 bool NotifySettings::isMuted(
 		not_null<const PeerData*> peer,
 		crl::time *changesIn) const {
-	if (const auto until = peer->notify().muteUntil()) {
-		return MutedFromUntil(*until, changesIn);
-	} else if (const auto community = CommunityFallback(peer)) {
-		if (const auto until = community->notify().muteUntil()) {
-			return MutedFromUntil(*until, changesIn);
-		}
-	}
-	if (const auto until = defaultSettings(peer).muteUntil()) {
-		return MutedFromUntil(*until, changesIn);
-	}
-	return true;
+	return IsMuted(resolve(peer), changesIn);
 }
 
 bool NotifySettings::isMuted(not_null<const PeerData*> peer) const {
@@ -565,86 +596,34 @@ bool NotifySettings::isMuted(not_null<const PeerData*> peer) const {
 }
 
 bool NotifySettings::silentPosts(not_null<const PeerData*> peer) const {
-	if (const auto silent = peer->notify().silentPosts()) {
-		return *silent;
-	} else if (const auto community = CommunityFallback(peer)) {
-		if (const auto silent = community->notify().silentPosts()) {
-			return *silent;
-		}
-	}
-	if (const auto silent = defaultSettings(peer).silentPosts()) {
-		return *silent;
-	}
-	return false;
+	return (resolve(peer).flags & kSilentValue) != 0;
 }
 
 NotifySound NotifySettings::sound(not_null<const PeerData*> peer) const {
-	// Explicitly ignore a notify sound for Saved Messages
-	// to follow the global notify sound.
-	if (const auto sound = peer->notify().sound(); !peer->isSelf() && sound) {
-		return *sound;
-	} else if (const auto community = CommunityFallback(peer)) {
-		if (const auto sound = community->notify().sound()) {
-			return *sound;
-		}
-	}
-	if (const auto sound = defaultSettings(peer).sound()) {
-		return *sound;
-	}
-	return {};
+	return resolveSound(peer);
 }
 
 bool NotifySettings::muteUnknown(not_null<const PeerData*> peer) const {
-	if (peer->notify().settingsUnknown()) {
-		return true;
-	} else if (peer->notify().muteUntil().has_value()) {
-		return false;
-	} else if (const auto community = CommunityFallback(peer)) {
-		return community->notify().settingsUnknown()
-			|| (!community->notify().muteUntil().has_value()
-				&& defaultSettings(peer).settingsUnknown());
-	}
-	return defaultSettings(peer).settingsUnknown();
+	return (resolve(peer).unknown & kMute) != 0;
 }
 
 bool NotifySettings::silentPostsUnknown(
 		not_null<const PeerData*> peer) const {
-	if (peer->notify().settingsUnknown()) {
-		return true;
-	} else if (peer->notify().silentPosts().has_value()) {
-		return false;
-	} else if (const auto community = CommunityFallback(peer)) {
-		return community->notify().settingsUnknown()
-			|| (!community->notify().silentPosts().has_value()
-				&& defaultSettings(peer).settingsUnknown());
-	}
-	return defaultSettings(peer).settingsUnknown();
+	return (resolve(peer).unknown & kSilent) != 0;
 }
 
 bool NotifySettings::soundUnknown(not_null<const PeerData*> peer) const {
-	if (peer->notify().settingsUnknown()) {
-		return true;
-	} else if (peer->notify().sound().has_value()) {
-		return false;
-	} else if (const auto community = CommunityFallback(peer)) {
-		return community->notify().settingsUnknown()
-			|| (!community->notify().sound().has_value()
-				&& defaultSettings(peer).settingsUnknown());
-	}
-	return defaultSettings(peer).settingsUnknown();
+	return (resolve(peer).unknown & kSound) != 0;
 }
 
 bool NotifySettings::settingsUnknown(not_null<const PeerData*> peer) const {
-	return muteUnknown(peer)
-		|| silentPostsUnknown(peer)
-		|| soundUnknown(peer);
+	return resolve(peer).unknown != 0;
 }
 
 bool NotifySettings::settingsUnknown(not_null<const Thread*> thread) const {
 	const auto topic = thread->asTopic();
-	return muteUnknown(thread)
-		|| soundUnknown(thread)
-		|| (!topic && silentPostsUnknown(thread->peer()));
+	const auto fields = kMute | kSound | (topic ? 0 : kSilent);
+	return (resolve(thread->peer(), topic).unknown & fields) != 0;
 }
 
 rpl::producer<> NotifySettings::defaultUpdates(DefaultNotify type) const {
@@ -653,11 +632,7 @@ rpl::producer<> NotifySettings::defaultUpdates(DefaultNotify type) const {
 
 rpl::producer<> NotifySettings::defaultUpdates(
 		not_null<const PeerData*> peer) const {
-	return defaultUpdates(peer->isUser()
-		? DefaultNotify::User
-		: (peer->isChat() || peer->isMegagroup())
-		? DefaultNotify::Group
-		: DefaultNotify::Broadcast);
+	return defaultUpdates(DefaultNotifyType(peer));
 }
 
 void NotifySettings::loadExceptions() {

@@ -11,6 +11,7 @@ mod iv_lists;
 mod iv_selection;
 mod iv_table_remove;
 mod message_slices;
+mod notify_settings;
 mod premium_limits;
 mod pts_waiter;
 mod shared_media;

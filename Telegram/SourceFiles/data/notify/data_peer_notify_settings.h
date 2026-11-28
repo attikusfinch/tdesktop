@@ -58,6 +58,7 @@ public:
 	std::optional<TimeId> muteUntil() const;
 	std::optional<bool> silentPosts() const;
 	std::optional<NotifySound> sound() const;
+	bool hasSound() const;
 	MTPinputPeerNotifySettings serialize() const;
 
 	~PeerNotifySettings();
