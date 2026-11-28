@@ -1400,14 +1400,6 @@ QByteArray SerializeMessage(
 	const auto wrapUserName = [&](UserId userId) {
 		return StringAllowNull(user(userId).name());
 	};
-	const auto pushReplyToMsgId = [&](const QByteArray &label) {
-		if (message.replyToMsgId) {
-			push(label, message.replyToMsgId);
-			if (message.replyToPeerId) {
-				push("reply_to_peer_id", message.replyToPeerId);
-			}
-		}
-	};
 	const auto serializeUserNames = [&](const std::vector<UserId> &ids) {
 		auto names = std::vector<QByteArray>();
 		names.reserve(ids.size());
@@ -1421,6 +1413,24 @@ QByteArray SerializeMessage(
 			pushBare("actor", wrapPeerName(message.fromId));
 			push("actor_id", message.fromId);
 		}
+	};
+	using ReplyAction = details::JsonReplyActionKind;
+	const auto pushReplyAction = [&](ReplyAction action, int32 score = 0) {
+		pushActor();
+		const auto replyToPeerId = (message.replyToMsgId
+				&& message.replyToPeerId)
+			? wrapPeerId(message.replyToPeerId)
+			: QByteArray();
+		const auto input = details::JsonReplyAction{
+			.replyToPeerId = BorrowJsonBytes(replyToPeerId),
+			.replyToMsgId = message.replyToMsgId,
+			.score = score,
+			.action = action,
+		};
+		details::desktop_export_json_reply_action(
+			&input,
+			appendFields,
+			&values);
 	};
 	const auto pushAction = [&](const QByteArray &action) {
 		push("action", action);
@@ -1545,17 +1555,12 @@ QByteArray SerializeMessage(
 			details::JsonMembershipAction::MigrateFromGroup,
 		});
 	}, [&](const ActionPinMessage &data) {
-		pushActor();
-		pushAction("pin_message");
-		pushReplyToMsgId("message_id");
+		pushReplyAction(ReplyAction::Pin);
 	}, [&](const ActionHistoryClear &data) {
 		pushActor();
 		pushAction("clear_history");
 	}, [&](const ActionGameScore &data) {
-		pushActor();
-		pushAction("score_in_game");
-		pushReplyToMsgId("game_message_id");
-		push("score", data.score);
+		pushReplyAction(ReplyAction::Score, data.score);
 	}, [&](const ActionPaymentSent &data) {
 		const auto replyToPeerId = (message.replyToMsgId
 				&& message.replyToPeerId)
@@ -1766,11 +1771,9 @@ QByteArray SerializeMessage(
 			appendFields,
 			&values);
 	}, [&](const ActionSetChatWallPaper &data) {
-		pushActor();
-		pushAction(data.same
-			? "set_same_chat_wallpaper"
-			: "set_chat_wallpaper");
-		pushReplyToMsgId("message_id");
+		pushReplyAction(data.same
+			? ReplyAction::SetSameWallpaper
+			: ReplyAction::SetWallpaper);
 	}, [&](const ActionBoostApply &data) {
 		pushActor();
 		pushAction("boost_apply");
