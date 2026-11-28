@@ -6,173 +6,270 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "dialogs/dialogs_pinned_list.h"
+#include <optional>
 
-#include "data/data_channel.h"
-#include "data/data_forum.h"
 #include "data/data_saved_messages.h"
-#include "data/data_session.h"
-#include "dialogs/dialogs_entry.h"
 #include "dialogs/dialogs_key.h"
+#include "dialogs/dialogs_entry.h"
 #include "history/history.h"
+#include "data/data_channel.h"
+#include "data/data_session.h"
+#include "data/data_forum.h"
 
 namespace Dialogs {
 
-PinnedList::PinnedList(FilterId filterId, int limit)
-: _filterId(filterId)
-, _limit(limit) {
+PinnedList::PinnedList(FilterId filterId, int limit) : _state(filterId, limit) {
 	Expects(limit > 0);
+}
+PinnedList::PinnedList(const PinnedList &other)
+    : _state(other._state), _data(other._data) {
+	_state.collect(_data);
+}
+PinnedList &PinnedList::operator=(const PinnedList &other) {
+	if (this == &other)
+		return *this;
+	_state.assignView(other._state.info(), other._data);
+	_data = other._data;
+	_state.collect(_data);
+	return *this;
+}
+PinnedList::PinnedList(PinnedList &&other) noexcept
+    : _state(other._state.info().filter, other._state.info().limit),
+      _data(std::move(other._data)) {
+	_state.assignView(other._state.info(), _data);
+	other._state.clearAfterMove();
+	_state.collect(_data);
+	other._state.collect(other._data);
+}
+PinnedList &PinnedList::operator=(PinnedList &&other) noexcept {
+	if (this == &other)
+		return *this;
+	_state.assignView(other._state.info(), other._data);
+	_data = std::move(other._data);
+	other._state.clearAfterMove();
+	_state.collect(_data);
+	other._state.collect(other._data);
+	return *this;
+}
+
+int PinnedList::drivePinned(
+    const TgPinnedCommand &command,
+    std::function<TgPinnedResponse(const TgPinnedAction &)> external) {
+	auto scope = details::PinnedOwner::Scope(_state, _data, command);
+	for (;;) {
+		const auto action = scope.next();
+		auto reply = TgPinnedResponse();
+		if (action.kind == TG_PIN_COMPLETE)
+			return action.has_position ? int(action.first) : 0;
+		if (action.kind == TG_PIN_EDIT)
+			scope.edit(action);
+		else if (action.kind == TG_PIN_CACHE)
+			_state.key(action.key.id)
+			    .entry()
+			    ->cachePinnedIndex(action.filter, action.index);
+		else if (action.kind == TG_PIN_LOOKUP && action.subkind == TG_PIN_FOLDER_KNOWN) {
+			reply.kind = TG_PIN_BOOL;
+			reply.boolean = _state.key(action.identity).history()->folderKnown();
+		} else if (action.kind == TG_PIN_LOOKUP && action.subkind == TG_PIN_CLEAR_FOLDER)
+			_state.key(action.identity).history()->clearFolder();
+		else if (action.kind == TG_PIN_LOOKUP &&
+		         action.subkind == TG_PIN_REQUIRE_FOLDER) {
+			Expects(_state.key(action.identity).entry()->folderKnown());
+		} else if (action.kind == TG_PIN_LOOKUP &&
+		           action.subkind == TG_PIN_REQUIRE_UNPIN) {
+			Expects(_state.key(action.identity).entry()->folderKnown() ||
+			        _state.info().filter != 0);
+		} else {
+			Assert(bool(external));
+			reply = external(action);
+		}
+		scope.resume(reply);
+	}
 }
 
 void PinnedList::setLimit(int limit) {
 	Expects(limit > 0);
-
-	if (_limit == limit) {
-		return;
-	}
-	_limit = limit;
-	applyLimit(_limit);
+	auto c = TgPinnedCommand();
+	c.kind = TG_PIN_LIMIT;
+	c.limit = limit;
+	drivePinned(c);
 }
 
 void PinnedList::addPinned(Key key) {
 	Expects(key.entry()->folderKnown());
-
 	addPinnedGetPosition(key);
 }
 
 int PinnedList::addPinnedGetPosition(Key key) {
-	const auto already = ranges::find(_data, key);
-	if (already != end(_data)) {
-		return already - begin(_data);
-	}
-	applyLimit(_limit - 1);
-	const auto position = int(_data.size());
-	_data.push_back(key);
-	key.entry()->cachePinnedIndex(_filterId, position + 1);
-	return position;
+	auto c = TgPinnedCommand();
+	c.kind = TG_PIN_ADD;
+	c.first = _state.bind(key);
+	return drivePinned(c);
 }
 
 void PinnedList::setPinned(Key key, bool pinned) {
-	Expects(key.entry()->folderKnown() || _filterId != 0);
-
-	if (pinned) {
-		const int position = addPinnedGetPosition(key);
-		if (position) {
-			const auto begin = _data.begin();
-			std::rotate(begin, begin + position, begin + position + 1);
-			for (auto i = 0; i != position + 1; ++i) {
-				_data[i].entry()->cachePinnedIndex(_filterId, i + 1);
-			}
-		}
-	} else if (const auto it = ranges::find(_data, key); it != end(_data)) {
-		const auto index = int(it - begin(_data));
-		_data.erase(it);
-		key.entry()->cachePinnedIndex(_filterId, 0);
-		// cachePinnedIndex() may re-enter and erase from _data (for example
-		// while a filter is being removed), so re-check the size each
-		// iteration instead of caching it to avoid an out-of-bounds access.
-		for (auto i = index; i < int(size(_data)); ++i) {
-			_data[i].entry()->cachePinnedIndex(_filterId, i + 1);
-		}
-	}
-}
-
-void PinnedList::applyLimit(int limit) {
-	Expects(limit >= 0);
-
-	while (_data.size() > limit) {
-		setPinned(_data.back(), false);
-	}
+	Expects(key.entry()->folderKnown() || _state.info().filter != 0);
+	auto c = TgPinnedCommand();
+	c.kind = TG_PIN_SET;
+	c.first = _state.bind(key);
+	c.pinned = pinned;
+	drivePinned(c);
 }
 
 void PinnedList::clear() {
-	applyLimit(0);
+	auto c = TgPinnedCommand();
+	c.kind = TG_PIN_CLEAR;
+	drivePinned(c);
 }
 
-void PinnedList::applyList(
-		not_null<Data::Session*> owner,
-		const QVector<MTPDialogPeer> &list) {
+void PinnedList::applyList(not_null<Data::Session *> owner,
+                           const QVector<MTPDialogPeer> &list) {
 	Expects(this != owner->savedMessages().chatsList()->pinned());
+	using Peer = decltype(peerFromMTP(std::declval<MTPDdialogPeer>().vpeer()));
+	auto selectedChannel = decltype(owner->channelLoaded(ChannelId(0)))();
+	auto command = TgPinnedCommand();
+	command.kind = TG_PIN_APPLY;
+	command.family = TG_PIN_SESSION;
+	drivePinned(command, [&](const TgPinnedAction &a) {
+		auto reply = TgPinnedResponse();
+		if (a.kind == TG_PIN_INPUT_COUNT) {
+			reply.kind = TG_PIN_COUNT;
+			reply.identity = uint64_t(list.size());
+		} else if (a.kind == TG_PIN_INPUT) {
+			reply.kind = TG_PIN_ITEM;
+			const auto &item = list[decltype(list.size())(a.first)];
+			item.match(
+			    [&](const MTPDdialogPeer &d) {
+				    reply.subkind = TG_PIN_PEER;
+				    reply.identity = details::pinnedPeerBits(peerFromMTP(d.vpeer()));
+			    },
+			    [&](const MTPDdialogPeerFolder &d) {
+				    reply.subkind = TG_PIN_FOLDER_ITEM;
+				    reply.value = d.vfolder_id().v;
+			    },
+			    [&](const MTPDdialogPeerCommunity &d) {
+				    reply.subkind = TG_PIN_COMMUNITY;
+				    reply.identity = uint64_t(d.vcommunity_id().v);
+			    });
 
-	clear();
-	for (const auto &peer : list) {
-		peer.match([&](const MTPDdialogPeer &data) {
-			if (const auto peerId = peerFromMTP(data.vpeer())) {
-				addPinned(owner->history(peerId));
-			}
-		}, [&](const MTPDdialogPeerFolder &data) {
-			addPinned(owner->folder(data.vfolder_id().v));
-		}, [&](const MTPDdialogPeerCommunity &data) {
-			const auto channelId = ChannelId(data.vcommunity_id().v);
-			if (const auto channel = owner->channelLoaded(channelId)) {
-				const auto history = owner->history(channel);
-				if (!history->folderKnown()) {
-					history->clearFolder();
+		} else {
+			Assert(a.kind == TG_PIN_LOOKUP);
+			if (a.subkind == TG_PIN_CHANNEL_LOADED) {
+				selectedChannel = owner->channelLoaded(ChannelId(a.identity));
+				reply.kind = TG_PIN_TOKEN;
+				reply.identity = selectedChannel ? 1 : 0;
+			} else {
+				reply.kind = TG_PIN_KEY;
+				if (a.subkind == TG_PIN_SESSION_HISTORY)
+					reply.key = _state.bind(
+					    owner->history(details::pinnedPeerFromBits<Peer>(a.identity)));
+				else if (a.subkind == TG_PIN_FOLDER)
+					reply.key =
+					    _state.bind(owner->folder(details::pinnedSigned(a.identity)));
+				else {
+					Assert(a.subkind == TG_PIN_CHANNEL_HISTORY && a.identity == 1 &&
+					       selectedChannel);
+					reply.key = _state.bind(owner->history(selectedChannel));
 				}
-				addPinned(history);
 			}
-		});
-	}
-}
-
-void PinnedList::applyList(
-		not_null<Data::SavedMessages*> sublistsOwner,
-		const QVector<MTPDialogPeer> &list) {
-	Expects(this == sublistsOwner->chatsList()->pinned());
-
-	clear();
-	for (const auto &peer : list) {
-		peer.match([&](const MTPDdialogPeer &data) {
-			if (const auto peerId = peerFromMTP(data.vpeer())) {
-				const auto peer = sublistsOwner->owner().peer(peerId);
-				addPinned(sublistsOwner->sublist(peer));
-			}
-		}, [](const MTPDdialogPeerFolder &data) {
-		}, [](const MTPDdialogPeerCommunity &data) {
-		});
-	}
-}
-
-void PinnedList::applyList(
-		not_null<Data::Forum*> forum,
-		const QVector<MTPint> &list) {
-	Expects(this == forum->topicsList()->pinned());
-
-	clear();
-	for (const auto &topicId : list) {
-		addPinned(forum->topicFor(topicId.v));
-	}
-}
-
-void PinnedList::applyList(const std::vector<not_null<History*>> &list) {
-	Expects(_filterId != 0);
-
-	const auto old = base::take(_data);
-
-	const auto count = int(list.size());
-	_data.reserve(count);
-	for (auto i = 0; i != count; ++i) {
-		const auto history = list[i];
-		_data.emplace_back(history);
-		history->cachePinnedIndex(_filterId, i + 1);
-	}
-
-	for (const auto &key : old) {
-		const auto history = key.history();
-		if (!history || !ranges::contains(_data, history, &Key::history)) {
-			key.entry()->cachePinnedIndex(_filterId, 0);
 		}
-	}
+		return reply;
+	});
+}
+
+void PinnedList::applyList(not_null<Data::SavedMessages *> sublistsOwner,
+                           const QVector<MTPDialogPeer> &list) {
+	Expects(this == sublistsOwner->chatsList()->pinned());
+	using Peer = decltype(peerFromMTP(std::declval<MTPDdialogPeer>().vpeer()));
+	auto selectedPeer = std::optional<decltype(sublistsOwner->owner().peer(Peer()))>();
+	auto command = TgPinnedCommand();
+	command.kind = TG_PIN_APPLY;
+	command.family = TG_PIN_SAVED;
+	drivePinned(command, [&](const TgPinnedAction &a) {
+		auto reply = TgPinnedResponse();
+		if (a.kind == TG_PIN_INPUT_COUNT) {
+			reply.kind = TG_PIN_COUNT;
+			reply.identity = uint64_t(list.size());
+		} else if (a.kind == TG_PIN_INPUT) {
+			reply.kind = TG_PIN_ITEM;
+			const auto &item = list[decltype(list.size())(a.first)];
+			item.match(
+			    [&](const MTPDdialogPeer &d) {
+				    reply.subkind = TG_PIN_PEER;
+				    reply.identity = details::pinnedPeerBits(peerFromMTP(d.vpeer()));
+			    },
+			    [&](const MTPDdialogPeerFolder &d) {
+				    reply.subkind = TG_PIN_FOLDER_ITEM;
+				    reply.value = d.vfolder_id().v;
+			    },
+			    [&](const MTPDdialogPeerCommunity &d) {
+				    reply.subkind = TG_PIN_COMMUNITY;
+				    reply.identity = uint64_t(d.vcommunity_id().v);
+			    });
+
+		} else {
+			Assert(a.kind == TG_PIN_LOOKUP);
+			if (a.subkind == TG_PIN_SAVED_PEER) {
+				selectedPeer.emplace(sublistsOwner->owner().peer(
+				    details::pinnedPeerFromBits<Peer>(a.identity)));
+				reply.kind = TG_PIN_TOKEN;
+				reply.identity = 1;
+			} else {
+				Assert(a.subkind == TG_PIN_SAVED_SUBLIST && a.identity == 1 &&
+				       selectedPeer);
+				reply.kind = TG_PIN_KEY;
+				reply.key = _state.bind(sublistsOwner->sublist(*selectedPeer));
+			}
+		}
+		return reply;
+	});
+}
+
+void PinnedList::applyList(not_null<Data::Forum *> forum, const QVector<MTPint> &list) {
+	Expects(this == forum->topicsList()->pinned());
+	auto command = TgPinnedCommand();
+	command.kind = TG_PIN_APPLY;
+	command.family = TG_PIN_FORUM;
+	drivePinned(command, [&](const TgPinnedAction &a) {
+		auto reply = TgPinnedResponse();
+		if (a.kind == TG_PIN_INPUT_COUNT) {
+			reply.kind = TG_PIN_COUNT;
+			reply.identity = uint64_t(list.size());
+		} else if (a.kind == TG_PIN_INPUT) {
+			reply.kind = TG_PIN_ITEM;
+			reply.subkind = TG_PIN_TOPIC;
+			reply.value = list[decltype(list.size())(a.first)].v;
+		} else {
+			Assert(a.kind == TG_PIN_LOOKUP && a.subkind == TG_PIN_FORUM_TOPIC);
+			reply.kind = TG_PIN_KEY;
+			reply.key = _state.bind(forum->topicFor(details::pinnedSigned(a.identity)));
+		}
+		return reply;
+	});
+}
+
+void PinnedList::applyList(const std::vector<not_null<History *>> &list) {
+	Expects(_state.info().filter != 0);
+	auto command = TgPinnedCommand();
+	command.kind = TG_PIN_APPLY;
+	command.family = TG_PIN_HISTORIES;
+	command.count = list.size();
+	drivePinned(command, [&](const TgPinnedAction &a) {
+		Assert(a.kind == TG_PIN_INPUT);
+		auto reply = TgPinnedResponse();
+		reply.kind = TG_PIN_ITEM;
+		reply.subkind = TG_PIN_HISTORY;
+		reply.key = _state.bind(list[a.first]);
+		return reply;
+	});
 }
 
 void PinnedList::reorder(Key key1, Key key2) {
-	const auto index1 = ranges::find(_data, key1) - begin(_data);
-	const auto index2 = ranges::find(_data, key2) - begin(_data);
-	Assert(index1 >= 0 && index1 < _data.size());
-	Assert(index2 >= 0 && index2 < _data.size());
-	Assert(index1 != index2);
-	std::swap(_data[index1], _data[index2]);
-	key1.entry()->cachePinnedIndex(_filterId, index2 + 1);
-	key2.entry()->cachePinnedIndex(_filterId, index1 + 1);
+	auto c = TgPinnedCommand();
+	c.kind = TG_PIN_REORDER;
+	c.first = _state.bind(key1);
+	c.second = _state.bind(key2);
+	drivePinned(c);
 }
 
 } // namespace Dialogs

@@ -8,11 +8,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "dialogs/dialogs_main_list.h"
 
 #include "data/data_changes.h"
-#include "data/data_chat_filters.h"
 #include "data/data_session.h"
-#include "history/history.h"
-#include "history/history_unread_things.h"
+#include "data/data_chat_filters.h"
 #include "main/main_session.h"
+#include "history/history_unread_things.h"
+#include "history/history.h"
 
 namespace Dialogs {
 
@@ -23,8 +23,6 @@ MainList::MainList(
 : _filterId(filterId)
 , _all(SortMode::Date, filterId)
 , _pinned(filterId, 1) {
-	_unreadState.known = true;
-
 	std::move(
 		pinnedLimit
 	) | rpl::on_next([=](int limit) {
@@ -37,38 +35,69 @@ MainList::MainList(
 	}, _lifetime);
 }
 
+MainList::MainList(MainList &&other)
+: _filterId(std::move(other._filterId))
+, _all(std::move(other._all))
+, _pinned(std::move(other._pinned))
+, _unread(std::move(other._unread))
+, _unreadStateChanges(std::move(other._unreadStateChanges))
+, _fullListSize(std::move(other._fullListSize))
+, _lifetime(std::move(other._lifetime)) {
+}
+
+MainList &MainList::operator=(MainList &&other) {
+	_filterId = std::move(other._filterId);
+	_all = std::move(other._all);
+	_pinned = std::move(other._pinned);
+	_unread.copyPart(other._unread, 0);
+	_unreadStateChanges = std::move(other._unreadStateChanges);
+	_fullListSize = std::move(other._fullListSize);
+	_unread.copyPart(other._unread, 1);
+	_lifetime = std::move(other._lifetime);
+	return *this;
+}
+
 bool MainList::empty() const {
 	return _all.empty();
 }
 
 bool MainList::loaded() const {
-	return _loaded;
+	return _unread.snapshot().loaded != 0;
 }
 
 void MainList::setLoaded(bool loaded) {
-	if (_loaded == loaded) {
+	if (this->loaded() == loaded) {
 		return;
 	}
 	const auto recomputer = gsl::finally([&] {
 		recomputeFullListSize();
 	});
 	const auto notifier = unreadStateChangeNotifier(true);
-	_loaded = loaded;
+	auto command = TgMainListCommand();
+	command.operation = TG_MAIN_LIST_LOADED;
+	command.flag = loaded;
+	_unread.apply(command);
 }
 
 void MainList::setAllAreMuted(bool allAreMuted) {
-	if (_allAreMuted == allAreMuted) {
+	if ((_unread.snapshot().all_are_muted != 0) == allAreMuted) {
 		return;
 	}
 	const auto notifier = unreadStateChangeNotifier(true);
-	_allAreMuted = allAreMuted;
+	auto command = TgMainListCommand();
+	command.operation = TG_MAIN_LIST_MUTED;
+	command.flag = allAreMuted;
+	_unread.apply(command);
 }
 
 void MainList::setCloudListSize(int size) {
-	if (_cloudListSize == size) {
+	if (_unread.snapshot().cloud_list_size == size) {
 		return;
 	}
-	_cloudListSize = size;
+	auto command = TgMainListCommand();
+	command.operation = TG_MAIN_LIST_SIZE;
+	command.values[0] = size;
+	_unread.apply(command);
 	recomputeFullListSize();
 }
 
@@ -83,11 +112,9 @@ void MainList::clear() {
 	const auto notifier = unreadStateChangeNotifier(true);
 	_pinned.clear();
 	_all.clear();
-	_unreadState = UnreadState();
-	_cloudUnreadState = UnreadState();
-	_unreadState.known = true;
-	_cloudUnreadState.known = true;
-	_cloudListSize = 0;
+	auto command = TgMainListCommand();
+	command.operation = TG_MAIN_LIST_CLEAR;
+	_unread.apply(command);
 }
 
 RowsByLetter MainList::addEntry(Key key) {
@@ -109,113 +136,60 @@ void MainList::removeEntry(Key key) {
 }
 
 void MainList::recomputeFullListSize() {
-	_fullListSize = std::max(_all.size(), loaded() ? 0 : _cloudListSize);
+	_fullListSize = _unread.fullSize(_all.size());
 }
 
 void MainList::unreadStateChanged(
 		const UnreadState &wasState,
 		const UnreadState &nowState) {
-	const auto useClouded = _cloudUnreadState.known && !loaded();
-	// An entry can go from a known state to an unknown one, for example a
-	// forum channel losing the Forum flag while its own unread count was
-	// not loaded yet. The delta is meaningless then, so leave the cloud
-	// counters alone, like unreadEntryChanged() does.
-	const auto updateCloudUnread = _cloudUnreadState.known
-		&& wasState.known
-		&& nowState.known;
-	const auto notify = !useClouded || wasState.known;
-	const auto notifier = unreadStateChangeNotifier(notify);
-	_unreadState += nowState - wasState;
-	if (_unreadState.chatsMuted > _unreadState.chats
-		|| _unreadState.messagesMuted > _unreadState.messages) {
-		[[maybe_unused]] int a = 0;
-	}
-	if (updateCloudUnread) {
-		_cloudUnreadState += nowState - wasState;
-		finalizeCloudUnread();
-	}
+	auto command = TgMainListCommand();
+	command.operation = TG_MAIN_LIST_STATE;
+	command.a = details::MainListUnread::encode(wasState);
+	command.b = details::MainListUnread::encode(nowState);
+	const auto policy = _unread.policy(command);
+	const auto notifier = unreadStateChangeNotifier(policy.notify != 0);
+	_unread.apply(command);
 }
 
 void MainList::unreadEntryChanged(
 		const Dialogs::UnreadState &state,
 		bool added) {
-	if (!state.messages
-		&& !state.chats
-		&& !state.marks
-		&& !state.mentions
-		&& !state.reactions) {
+	auto command = TgMainListCommand();
+	command.operation = TG_MAIN_LIST_ENTRY;
+	command.flag = added;
+	command.a = details::MainListUnread::encode(state);
+	const auto policy = _unread.policy(command);
+	if (!policy.apply) {
 		return;
 	}
-	const auto updateCloudUnread = _cloudUnreadState.known && state.known;
-	const auto notify = !_cloudUnreadState.known || loaded() || state.known;
-	const auto notifier = unreadStateChangeNotifier(notify);
-	if (added) {
-		_unreadState += state;
-	} else {
-		_unreadState -= state;
-	}
-	if (_unreadState.chatsMuted > _unreadState.chats
-		|| _unreadState.messagesMuted > _unreadState.messages) {
-		[[maybe_unused]] int a = 0;
-	}
-	if (updateCloudUnread) {
-		if (added) {
-			_cloudUnreadState += state;
-		} else {
-			_cloudUnreadState -= state;
-		}
-		finalizeCloudUnread();
-	}
+	const auto notifier = unreadStateChangeNotifier(policy.notify != 0);
+	_unread.apply(command);
 }
 
 void MainList::updateCloudUnread(const MTPDdialogFolder &data) {
 	const auto notifier = unreadStateChangeNotifier(!loaded());
-
-	_cloudUnreadState.messages = data.vunread_muted_messages_count().v
-		+ data.vunread_unmuted_messages_count().v;
-	_cloudUnreadState.chats = data.vunread_muted_peers_count().v
-		+ data.vunread_unmuted_peers_count().v;
-	finalizeCloudUnread();
-
-	_cloudUnreadState.known = true;
+	auto command = TgMainListCommand();
+	command.operation = TG_MAIN_LIST_CLOUD;
+	command.values[0] = data.vunread_muted_messages_count().v;
+	command.values[1] = data.vunread_unmuted_messages_count().v;
+	command.values[2] = data.vunread_muted_peers_count().v;
+	command.values[3] = data.vunread_unmuted_peers_count().v;
+	_unread.apply(command);
 }
 
 bool MainList::cloudUnreadKnown() const {
-	return _cloudUnreadState.known;
-}
-
-void MainList::finalizeCloudUnread() {
-	// Cloud state for archive folder always counts everything as muted.
-	_cloudUnreadState.messagesMuted = _cloudUnreadState.messages;
-	_cloudUnreadState.chatsMuted = _cloudUnreadState.chats;
-
-	// We don't know the real value of marked chats counts in cloud unread.
-	_cloudUnreadState.marksMuted = _cloudUnreadState.marks = 0;
+	return _unread.snapshot().cloud.known != 0;
 }
 
 UnreadState MainList::unreadState() const {
-	const auto useCloudState = _cloudUnreadState.known && !loaded();
-	auto result = useCloudState ? _cloudUnreadState : _unreadState;
-
-	// We don't know the real value of marked chats counts in cloud unread.
-	if (useCloudState) {
-		result.marks = _unreadState.marks;
-		result.marksMuted = _unreadState.marksMuted;
-	}
-	if (_allAreMuted) {
-		result.messagesMuted = result.messages;
-		result.chatsMuted = result.chats;
-		result.marksMuted = result.marks;
-	}
+	const auto s = _unread.snapshot();
 #ifdef Q_OS_WIN
+	// Preserve the original volatile evaluation, in the original order.
+	const auto &v = s.local.counters;
 	[[maybe_unused]] volatile auto touch = 0
-		+ _unreadState.marks + _unreadState.marksMuted
-		+ _unreadState.messages + _unreadState.messagesMuted
-		+ _unreadState.chats + _unreadState.chatsMuted
-		+ _unreadState.reactions + _unreadState.reactionsMuted
-		+ _unreadState.mentions;
-#endif // Q_OS_WIN
-	return result;
+		+ v[4] + v[5] + v[0] + v[1] + v[2] + v[3] + v[6] + v[7] + v[8];
+#endif
+	return details::MainListUnread::decode(s.view);
 }
 
 rpl::producer<UnreadState> MainList::unreadStateChanges() const {
