@@ -711,6 +711,20 @@ struct JsonTopicEdit {
 	std::uint8_t hasIcon;
 };
 
+enum class JsonReplyActionKind : std::uint8_t {
+	Pin,
+	Score,
+	SetWallpaper,
+	SetSameWallpaper,
+};
+
+struct JsonReplyAction {
+	JsonBytes replyToPeerId;
+	std::int32_t replyToMsgId;
+	std::int32_t score;
+	JsonReplyActionKind action;
+};
+
 struct JsonRichNode {
 	JsonBytes text;
 	JsonBytes additional;
@@ -1160,6 +1174,10 @@ void desktop_export_json_section_start(
 	std::uint8_t hadItem,
 	std::uint8_t streamed,
 	JsonWrite write,
+	void *context);
+void desktop_export_json_reply_action(
+	const JsonReplyAction *input,
+	JsonWriteFields write,
 	void *context);
 void desktop_export_json_item_start(
 	const JsonBytes *key,

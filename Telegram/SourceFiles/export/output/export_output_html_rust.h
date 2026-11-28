@@ -861,6 +861,33 @@ struct RichCustomEmoji {
 	bool inert = false;
 };
 
+struct ServiceRowInput {
+	Bytes body;
+	Bytes avatar;
+	std::size_t depth;
+	std::int32_t messageId;
+	bool hasAvatar;
+};
+
+struct ProseBlock {
+	enum Kind : std::uint8_t {
+		Heading,
+		Paragraph,
+		Footer,
+		Thinking,
+	};
+
+	std::int32_t level = 0;
+	Kind kind = Heading;
+};
+
+struct ReplyActionInput {
+	Bytes from;
+	Bytes reply;
+	std::int32_t score;
+	bool isScore;
+};
+
 using Write = void (*)(void *, const char *, std::size_t);
 
 // All buffers are borrowed for the duration of the call. The sink consumes
@@ -1253,6 +1280,22 @@ void tg_export_html_history_calendar(
 
 void tg_export_html_rich_custom_emoji(
 	const RichCustomEmoji &input,
+	void *context,
+	Write write);
+
+void tg_export_html_service_row(
+	const ServiceRowInput &input,
+	void *context,
+	Write write);
+
+Bytes tg_export_html_open_prose_block(
+	const ProseBlock &input,
+	std::uint64_t depth,
+	void *context,
+	Write write);
+
+void tg_export_html_reply_action(
+	const ReplyActionInput &input,
 	void *context,
 	Write write);
 

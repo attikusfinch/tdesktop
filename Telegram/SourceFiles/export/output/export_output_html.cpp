@@ -401,6 +401,17 @@ QByteArray HtmlContext::pushRichFigure(const HtmlRust::RichFigure &figure) {
 	return result;
 }
 
+QByteArray HtmlContext::pushProseBlock(const HtmlRust::ProseBlock &block) {
+	auto result = QByteArray();
+	const auto tag = HtmlRust::tg_export_html_open_prose_block(
+		block,
+		_tags.size(),
+		&result,
+		WriteHtmlBytes);
+	_tags.push_back({ QByteArray(tag.data, qsizetype(tag.size)) });
+	return result;
+}
+
 QByteArray HtmlContext::popTag() {
 	Expects(!_tags.empty());
 
@@ -574,9 +585,8 @@ private:
 		const QByteArray &source,
 		RichSourceMetaKind kind);
 	[[nodiscard]] QByteArray renderTextBlock(
-		const QByteArray &tag,
-		std::map<QByteArray, QByteArray> attributes,
-		const Data::RichText &text);
+		HtmlRust::ProseBlock::Kind kind,
+		const Data::RichBlock &block);
 	[[nodiscard]] QByteArray renderAuthorDate(
 		const Data::RichBlock &block);
 	[[nodiscard]] QByteArray renderCode(const Data::RichBlock &block);
@@ -648,18 +658,6 @@ std::map<QByteArray, QByteArray> RichReferenceAttributes(
 		}
 	}
 	return attributes;
-}
-
-QByteArray RichHeadingTag(int level) {
-	switch (level) {
-	case 1: return "h1";
-	case 2: return "h2";
-	case 3: return "h3";
-	case 4: return "h4";
-	case 5: return "h5";
-	case 6: return "h6";
-	}
-	return "h6";
 }
 
 QByteArray RichBoolAttribute(bool value) {
@@ -2554,11 +2552,13 @@ QByteArray RichHtmlRenderer::renderBlocks(
 }
 
 QByteArray RichHtmlRenderer::renderTextBlock(
-		const QByteArray &tag,
-		std::map<QByteArray, QByteArray> attributes,
-		const Data::RichText &text) {
-	auto result = _context.pushTag(tag, std::move(attributes));
-	result += renderText(text);
+		HtmlRust::ProseBlock::Kind kind,
+		const Data::RichBlock &block) {
+	auto result = _context.pushProseBlock({
+		.level = block.headingLevel,
+		.kind = kind,
+	});
+	result += renderText(block.text);
 	result += _context.popTag();
 	return result;
 }
@@ -2863,31 +2863,14 @@ QByteArray RichHtmlRenderer::renderBlock(const Data::RichBlock &block) {
 	switch (block.kind) {
 	case Kind::Unsupported:
 		return renderFallback("unsupported", "Unsupported rich content");
-	case Kind::Heading: {
-		auto attributes = RichBlockAttributes("rich_heading", "heading");
-		attributes.emplace(
-			"data-level",
-			Data::NumberToString(block.headingLevel));
-		return renderTextBlock(
-			RichHeadingTag(block.headingLevel),
-			std::move(attributes),
-			block.text);
-	}
-	case Kind::Paragraph: {
-		auto attributes = RichBlockAttributes("rich_paragraph", "paragraph");
-		attributes.emplace("dir", "auto");
-		return renderTextBlock("p", std::move(attributes), block.text);
-	}
-	case Kind::Footer: {
-		auto attributes = RichBlockAttributes("rich_footer", "footer");
-		attributes.emplace("dir", "auto");
-		return renderTextBlock("footer", std::move(attributes), block.text);
-	}
-	case Kind::Thinking: {
-		auto attributes = RichBlockAttributes("rich_thinking", "thinking");
-		attributes.emplace("dir", "auto");
-		return renderTextBlock("p", std::move(attributes), block.text);
-	}
+	case Kind::Heading:
+		return renderTextBlock(HtmlRust::ProseBlock::Heading, block);
+	case Kind::Paragraph:
+		return renderTextBlock(HtmlRust::ProseBlock::Paragraph, block);
+	case Kind::Footer:
+		return renderTextBlock(HtmlRust::ProseBlock::Footer, block);
+	case Kind::Thinking:
+		return renderTextBlock(HtmlRust::ProseBlock::Thinking, block);
 	case Kind::AuthorDate:
 		return renderAuthorDate(block);
 	case Kind::Code:
@@ -3006,6 +2989,9 @@ public:
 		const QByteArray &style = {});
 
 	[[nodiscard]] QByteArray pushUserpic(const UserpicData &userpic);
+	[[nodiscard]] QByteArray pushUserpic(
+		const UserpicData &userpic,
+		std::size_t depth);
 	[[nodiscard]] QByteArray pushListEntry(
 		const UserpicData &userpic,
 		const QByteArray &name,
@@ -3236,6 +3222,12 @@ QByteArray HtmlWriter::Wrap::pushDiv(
 }
 
 QByteArray HtmlWriter::Wrap::pushUserpic(const UserpicData &userpic) {
+	return pushUserpic(userpic, std::size_t(indent().size()));
+}
+
+QByteArray HtmlWriter::Wrap::pushUserpic(
+		const UserpicData &userpic,
+		std::size_t depth) {
 	const auto hasImage = !userpic.imageLink.isEmpty();
 	const auto hasLink = !userpic.largeLink.isEmpty();
 	const auto initial = [](const QByteArray &name) {
@@ -3248,7 +3240,7 @@ QByteArray HtmlWriter::Wrap::pushUserpic(const UserpicData &userpic) {
 		hasImage ? QByteArray() : initial(userpic.firstName),
 		hasImage ? QByteArray() : initial(userpic.lastName),
 		userpic.tooltip,
-		std::size_t(indent().size()),
+		depth,
 		userpic.pixelSize,
 		userpic.colorIndex,
 		hasImage,
@@ -3453,13 +3445,8 @@ QByteArray HtmlWriter::Wrap::pushServiceMessage(
 		const QString &basePath,
 		const QByteArray &serialized,
 		const Data::Photo *photo) {
-	auto result = pushTag("div", {
-		{ "class", "message service" },
-		{ "id", "message" + Data::NumberToString(messageId) }
-	});
-	result.append(pushDiv("body details"));
-	result.append(serialized);
-	result.append(popTag());
+	const auto depth = std::size_t(indent().size());
+	auto avatar = QByteArray();
 	if (photo) {
 		auto userpic = UserpicData();
 		userpic.colorIndex = dialog.colorIndex;
@@ -3471,11 +3458,16 @@ QByteArray HtmlWriter::Wrap::pushServiceMessage(
 			basePath,
 			userpic.largeLink,
 			userpic);
-		result.append(pushDiv("userpic_wrap"));
-		result.append(pushUserpic(userpic));
-		result.append(popTag());
+		avatar = pushUserpic(userpic, depth + 2);
 	}
-	result.append(popTag());
+	auto result = QByteArray();
+	HtmlRust::tg_export_html_service_row({
+		serialized,
+		avatar,
+		depth,
+		messageId,
+		photo != nullptr,
+	}, &result, WriteHtmlBytes);
 	return result;
 }
 
@@ -3543,6 +3535,19 @@ auto HtmlWriter::Wrap::pushMessage(
 		HtmlRust::tg_export_html_membership(input, &result, WriteHtmlBytes);
 		return result;
 	};
+	const auto formatReplyAction = [&](
+			const QByteArray &replyLabel,
+			std::optional<int32> score) {
+		const auto reply = wrapReplyToLink(replyLabel);
+		auto result = QByteArray();
+		HtmlRust::tg_export_html_reply_action({
+			.from = serviceFrom,
+			.reply = reply,
+			.score = score.value_or(0),
+			.isScore = score.has_value(),
+		}, &result, WriteHtmlBytes);
+		return result;
+	};
 	const auto serviceText = v::match(message.action.content, [&](
 			const ActionChatCreate &data) {
 		const auto hasMembers = !data.userIds.empty();
@@ -3598,17 +3603,11 @@ auto HtmlWriter::Wrap::pushMessage(
 			.title = data.title,
 		});
 	}, [&](const ActionPinMessage &data) {
-		return serviceFrom
-			+ " pinned "
-			+ wrapReplyToLink("this message");
+		return formatReplyAction("this message", std::nullopt);
 	}, [&](const ActionHistoryClear &data) {
 		return QByteArray("History cleared");
 	}, [&](const ActionGameScore &data) {
-		return serviceFrom
-			+ " scored "
-			+ NumberToString(data.score)
-			+ " in "
-			+ wrapReplyToLink("this game");
+		return formatReplyAction("this game", data.score);
 	}, [&](const ActionPaymentSent &data) {
 		const auto amount = FormatMoneyAmount(data.amount, data.currency);
 		return formatGiftAction({
