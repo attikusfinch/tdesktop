@@ -459,6 +459,30 @@ struct JsonGroupCallScheduled {
 	std::int64_t date;
 };
 
+struct JsonMembershipAction {
+	enum Kind : std::uint8_t {
+		CreateGroup = 0,
+		EditGroupTitle = 1,
+		InviteMembers = 2,
+		RemoveMembers = 3,
+		JoinGroupByLink = 4,
+		CreateChannel = 5,
+		MigrateFromGroup = 6,
+	};
+
+	JsonBytes title;
+	JsonBytes names;
+	std::uint8_t kind;
+};
+
+struct JsonGroupPhotoAction {
+	JsonBytes path;
+	std::int64_t size;
+	std::int32_t width;
+	std::int32_t height;
+	std::uint8_t spoilered;
+};
+
 struct JsonRichNode {
 	JsonBytes text;
 	JsonBytes additional;
@@ -763,6 +787,15 @@ void desktop_export_json_group_call_scheduled(
 	const JsonGroupCallScheduled *input,
 	JsonWriteFields write,
 	void *context) noexcept;
+void desktop_export_json_membership_action(
+	const JsonMembershipAction *input,
+	JsonWriteFields write,
+	void *context);
+
+void desktop_export_json_group_photo_action(
+	const JsonGroupPhotoAction *input,
+	JsonWriteFields write,
+	void *context);
 void desktop_export_json_item_start(
 	const JsonBytes *key,
 	std::size_t depth,

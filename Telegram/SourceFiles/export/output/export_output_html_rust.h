@@ -586,6 +586,59 @@ struct BotAllowedInput {
 	bool hasApp;
 };
 
+enum class MembershipAction : std::uint8_t {
+	ChatCreate,
+	ChatEditTitle,
+	ChatEditPhoto,
+	ChatDeletePhoto,
+	ChatAddUser,
+	ChatDeleteUser,
+	ChatJoinedByLink,
+	ChannelCreate,
+	ChatMigrateTo,
+	ChannelMigrateFrom,
+};
+
+struct MembershipInput {
+	MembershipAction action;
+	Bytes from;
+	Bytes title;
+	Bytes members;
+	bool isChannel = false;
+	bool hasMembers = false;
+};
+
+struct GeoProximityInput {
+	Bytes from;
+	Bytes to;
+	std::int32_t distance;
+	bool from_self;
+	bool to_self;
+};
+
+struct GroupCallInput {
+	Bytes from;
+	Bytes duration;
+	bool is_channel;
+};
+
+struct GroupCallInviteInput {
+	Bytes from;
+	Bytes invitees;
+};
+
+struct MessagesTtlInput {
+	Bytes from;
+	std::int64_t period;
+	bool is_channel;
+};
+
+struct GroupCallScheduledInput {
+	Bytes from;
+	Bytes date;
+	bool is_channel;
+};
+
 using Write = void (*)(void *, const char *, std::size_t);
 
 // All buffers are borrowed for the duration of the call. The sink consumes
@@ -810,6 +863,38 @@ void tg_export_html_bot_allowed(
 void tg_export_html_secure_values_sent(
 	const std::int32_t *types,
 	std::size_t count,
+	void *context,
+	Write write);
+
+void tg_export_html_membership(
+	const MembershipInput &input,
+	void *context,
+	Write write);
+
+void tg_export_html_geo_proximity(
+	const GeoProximityInput &input,
+	void *number_context,
+	Bytes (*format_distance)(void *, std::int32_t, bool),
+	void *context,
+	Write write);
+
+void tg_export_html_group_call(
+	const GroupCallInput &input,
+	void *context,
+	Write write);
+
+void tg_export_html_group_call_invite(
+	const GroupCallInviteInput &input,
+	void *context,
+	Write write);
+
+void tg_export_html_messages_ttl(
+	const MessagesTtlInput &input,
+	void *context,
+	Write write);
+
+void tg_export_html_group_call_scheduled(
+	const GroupCallScheduledInput &input,
 	void *context,
 	Write write);
 

@@ -3797,55 +3797,68 @@ auto HtmlWriter::Wrap::pushMessage(
 		}, &result, WriteHtmlBytes);
 		return result;
 	};
+	using MembershipAction = HtmlRust::MembershipAction;
+	const auto formatMembership = [&](HtmlRust::MembershipInput input) {
+		input.from = serviceFrom;
+		input.isChannel = isChannel;
+		auto result = QByteArray();
+		HtmlRust::tg_export_html_membership(input, &result, WriteHtmlBytes);
+		return result;
+	};
 	const auto serviceText = v::match(message.action.content, [&](
 			const ActionChatCreate &data) {
-		return serviceFrom
-			+ " created group &laquo;"
-			+ SerializeString(data.title)
-			+ "&raquo;"
-			+ (data.userIds.empty()
-				? QByteArray()
-				: " with members " + peers.wrapUserNames(data.userIds));
+		const auto hasMembers = !data.userIds.empty();
+		const auto members = hasMembers
+			? peers.wrapUserNames(data.userIds)
+			: QByteArray();
+		return formatMembership({
+			.action = MembershipAction::ChatCreate,
+			.title = data.title,
+			.members = members,
+			.hasMembers = hasMembers,
+		});
 	}, [&](const ActionChatEditTitle &data) {
-		return isChannel
-			? ("Channel title changed to &laquo;"
-				+ SerializeString(data.title)
-				+ "&raquo;")
-			: (serviceFrom
-				+ " changed group title to &laquo;"
-				+ SerializeString(data.title)
-				+ "&raquo;");
+		return formatMembership({
+			.action = MembershipAction::ChatEditTitle,
+			.title = data.title,
+		});
 	}, [&](const ActionChatEditPhoto &data) {
-		return isChannel
-			? QByteArray("Channel photo changed")
-			: (serviceFrom + " changed group photo");
+		return formatMembership({
+			.action = MembershipAction::ChatEditPhoto,
+		});
 	}, [&](const ActionChatDeletePhoto &data) {
-		return isChannel
-			? QByteArray("Channel photo removed")
-			: (serviceFrom + " removed group photo");
+		return formatMembership({
+			.action = MembershipAction::ChatDeletePhoto,
+		});
 	}, [&](const ActionChatAddUser &data) {
-		return serviceFrom
-			+ " invited "
-			+ peers.wrapUserNames(data.userIds);
+		return formatMembership({
+			.action = MembershipAction::ChatAddUser,
+			.members = peers.wrapUserNames(data.userIds),
+		});
 	}, [&](const ActionChatDeleteUser &data) {
-		return serviceFrom
-			+ " removed "
-			+ peers.wrapUserName(data.userId);
+		return formatMembership({
+			.action = MembershipAction::ChatDeleteUser,
+			.members = peers.wrapUserName(data.userId),
+		});
 	}, [&](const ActionChatJoinedByLink &data) {
-		return serviceFrom
-			+ " joined group by link from "
-			+ peers.wrapUserName(data.inviterId);
+		return formatMembership({
+			.action = MembershipAction::ChatJoinedByLink,
+			.members = peers.wrapUserName(data.inviterId),
+		});
 	}, [&](const ActionChannelCreate &data) {
-		return "Channel &laquo;"
-			+ SerializeString(data.title)
-			+ "&raquo; created";
+		return formatMembership({
+			.action = MembershipAction::ChannelCreate,
+			.title = data.title,
+		});
 	}, [&](const ActionChatMigrateTo &data) {
-		return serviceFrom
-			+ " converted this group to a supergroup";
+		return formatMembership({
+			.action = MembershipAction::ChatMigrateTo,
+		});
 	}, [&](const ActionChannelMigrateFrom &data) {
-		return serviceFrom
-			+ " converted a basic group to this supergroup "
-			+ "&laquo;" + SerializeString(data.title) + "&raquo;";
+		return formatMembership({
+			.action = MembershipAction::ChannelMigrateFrom,
+			.title = data.title,
+		});
 	}, [&](const ActionPinMessage &data) {
 		return serviceFrom
 			+ " pinned "
@@ -3898,61 +3911,60 @@ auto HtmlWriter::Wrap::pushMessage(
 	}, [&](const ActionGeoProximityReached &data) {
 		const auto fromName = peers.wrapPeerName(data.fromId);
 		const auto toName = peers.wrapPeerName(data.toId);
-		const auto distance = [&]() -> QString {
-			if (data.distance >= 1000) {
-				const auto km = (10 * (data.distance / 10)) / 1000.;
-				return QString::number(km) + " km";
-			} else if (data.distance == 1) {
-				return "1 meter";
-			} else {
-				return QString::number(data.distance) + " meters";
-			}
-		}().toUtf8();
-		if (data.fromSelf) {
-			return "You are now within " + distance + " from " + toName;
-		} else if (data.toSelf) {
-			return fromName + " is now within " + distance + " from you";
-		} else {
-			return fromName
-				+ " is now within "
-				+ distance
-				+ " from "
-				+ toName;
-		}
+		auto number = QByteArray();
+		auto result = QByteArray();
+		HtmlRust::tg_export_html_geo_proximity({
+			fromName,
+			toName,
+			data.distance,
+			data.fromSelf,
+			data.toSelf,
+		}, &number, [](void *context, std::int32_t distance, bool kilometers) {
+			auto &text = *static_cast<QByteArray*>(context);
+			text = (kilometers
+				? QString::number(distance / 1000.)
+				: QString::number(distance)).toUtf8();
+			return HtmlRust::Bytes(text);
+		}, &result, WriteHtmlBytes);
+		return result;
 	}, [&](const ActionPhoneNumberRequest &data) {
 		return serviceFrom + " requested your phone number";
 	}, [&](const ActionGroupCall &data) {
-		const auto durationText = (data.duration
-			? (" (" + QString::number(data.duration) + " seconds)")
-			: QString()).toUtf8();
-		return isChannel
-			? ("Voice chat" + durationText)
-			: (serviceFrom + " started voice chat" + durationText);
-	}, [&](const ActionInviteToGroupCall &data) {
-		return serviceFrom
-			+ " invited "
-			+ peers.wrapUserNames(data.userIds)
-			+ " to the voice chat";
-	}, [&](const ActionSetMessagesTTL &data) {
-		const auto periodText = (data.period == 7 * 86400)
-			? "7 days"
-			: (data.period == 86400)
-			? "24 hours"
+		const auto duration = data.duration
+			? QString::number(data.duration).toUtf8()
 			: QByteArray();
-		return isChannel
-			? (data.period
-				? "New messages will auto-delete in " + periodText
-				: "New messages will not auto-delete")
-			: (data.period
-				? (serviceFrom
-					+ " has set messages to auto-delete in " + periodText)
-				: (serviceFrom
-					+ " has set messages not to auto-delete"));
+		auto result = QByteArray();
+		HtmlRust::tg_export_html_group_call({
+			serviceFrom,
+			duration,
+			isChannel,
+		}, &result, WriteHtmlBytes);
+		return result;
+	}, [&](const ActionInviteToGroupCall &data) {
+		const auto invitees = peers.wrapUserNames(data.userIds);
+		auto result = QByteArray();
+		HtmlRust::tg_export_html_group_call_invite({
+			serviceFrom,
+			invitees,
+		}, &result, WriteHtmlBytes);
+		return result;
+	}, [&](const ActionSetMessagesTTL &data) {
+		auto result = QByteArray();
+		HtmlRust::tg_export_html_messages_ttl({
+			serviceFrom,
+			data.period,
+			isChannel,
+		}, &result, WriteHtmlBytes);
+		return result;
 	}, [&](const ActionGroupCallScheduled &data) {
 		const auto dateText = FormatDateTime(data.date);
-		return isChannel
-			? ("Voice chat scheduled for " + dateText)
-			: (serviceFrom + " scheduled a voice chat for " + dateText);
+		auto result = QByteArray();
+		HtmlRust::tg_export_html_group_call_scheduled({
+			serviceFrom,
+			dateText,
+			isChannel,
+		}, &result, WriteHtmlBytes);
+		return result;
 	}, [&](const ActionSetChatTheme &data) {
 		if (data.emoji.isEmpty()) {
 			return isChannel
