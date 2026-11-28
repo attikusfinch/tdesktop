@@ -9,6 +9,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "base/timer.h"
 
+#include <cstdint>
+#include <memory>
+
+struct EmojiStatusesState;
+
 namespace Main {
 class Session;
 } // namespace Main
@@ -98,8 +103,6 @@ public:
 private:
 	struct GroupsType {
 		rpl::variable<Groups> data;
-		mtpRequestId requestId = 0;
-		int32 hash = 0;
 	};
 
 	void requestRecent();
@@ -109,23 +112,28 @@ private:
 	void requestChannelColored();
 	void requestCollectibles();
 
-	void updateRecent(const MTPDaccount_emojiStatuses &data);
-	void updateDefault(const MTPDaccount_emojiStatuses &data);
-	void updateColored(const MTPDmessages_stickerSet &data);
-	void updateChannelDefault(const MTPDaccount_emojiStatuses &data);
-	void updateChannelColored(const MTPDmessages_stickerSet &data);
-	void updateCollectibles(const MTPDaccount_emojiStatuses &data);
-
-	void processClearingIn(TimeId wait);
+	void updateAccountList(Type type, const MTPDaccount_emojiStatuses &data);
+	void updateColoredList(Type type, const MTPDmessages_stickerSet &data);
 	void processClearing();
+	static TimeId ReadClock(void *context);
+	static void ClearPeer(void *context, std::uintptr_t peer);
+	static void SetClearingTimer(void *context, std::int64_t timeout);
 
 	[[nodiscard]] std::vector<EmojiStatusId> parse(
 		const MTPDaccount_emojiStatuses &data);
 
-	template <typename Request>
-	void requestGroups(not_null<GroupsType*> type, Request &&request);
+	template <typename MakeRequest>
+	void requestAccountList(Type type, MakeRequest makeRequest);
+	void requestColoredList(Type type, const MTPInputStickerSet &set);
+	template <typename MakeRequest>
+	void requestGroups(uint8 slot, not_null<GroupsType*> type, MakeRequest makeRequest);
+
+	struct StateDeleter {
+		void operator()(EmojiStatusesState *state) const;
+	};
 
 	const not_null<Session*> _owner;
+	const std::unique_ptr<EmojiStatusesState, StateDeleter> _state;
 
 	std::vector<EmojiStatusId> _recent;
 	std::vector<EmojiStatusId> _default;
@@ -143,26 +151,8 @@ private:
 		CollectibleId,
 		std::shared_ptr<EmojiStatusCollectible>> _collectibleData;
 
-	mtpRequestId _recentRequestId = 0;
-	bool _recentRequestScheduled = false;
-	uint64 _recentHash = 0;
-
-	mtpRequestId _defaultRequestId = 0;
-	uint64 _defaultHash = 0;
-
-	mtpRequestId _coloredRequestId = 0;
-
-	mtpRequestId _channelDefaultRequestId = 0;
-	uint64 _channelDefaultHash = 0;
-
-	mtpRequestId _channelColoredRequestId = 0;
-
-	mtpRequestId _collectiblesRequestId = 0;
-	uint64 _collectiblesHash = 0;
-
 	base::flat_map<not_null<PeerData*>, mtpRequestId> _sentRequests;
 
-	base::flat_map<not_null<PeerData*>, TimeId> _clearing;
 	base::Timer _clearingTimer;
 
 	GroupsType _emojiGroups;

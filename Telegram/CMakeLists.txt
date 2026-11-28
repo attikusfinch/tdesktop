@@ -259,6 +259,7 @@ PRIVATE
     api/api_user_names.h
     api/api_user_privacy.cpp
     api/api_user_privacy.h
+    api/api_user_privacy_bridge.h
     api/api_views.cpp
     api/api_views.h
     api/api_websites.cpp
@@ -801,6 +802,7 @@ PRIVATE
     data/data_drafts_rust.h
     data/data_emoji_statuses.cpp
     data/data_emoji_statuses.h
+    data/data_emoji_statuses_bridge.h
     data/data_folder.cpp
     data/data_folder.h
     data/data_forum.cpp
