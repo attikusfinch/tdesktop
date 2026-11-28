@@ -818,6 +818,29 @@ struct RichLeafMarkup {
 	RichLeafKind kind = RichLeafKind::Fallback;
 };
 
+struct RichAuthorDate {
+	Bytes datetime;
+	Bytes label;
+	std::int64_t date;
+};
+
+struct RichFigure {
+	enum Kind : std::uint8_t {
+		Photo = 0,
+		Video = 1,
+		Audio = 2,
+		File = 3,
+	};
+
+	std::uint64_t mediaId;
+	std::uint64_t webpageId = 0;
+	Kind kind;
+	std::uint8_t hasWebpageId = 0;
+	std::uint8_t autoplay = 0;
+	std::uint8_t looping = 0;
+	std::uint8_t spoiler = 0;
+};
+
 using Write = void (*)(void *, const char *, std::size_t);
 
 // All buffers are borrowed for the duration of the call. The sink consumes
@@ -1188,6 +1211,17 @@ void tg_export_html_text_entities(
 
 void tg_export_html_rich_leaf(
 	const RichLeafMarkup &input,
+	void *context,
+	Write write);
+
+void tg_export_html_rich_author_date(
+	const RichAuthorDate &input,
+	void *context,
+	Write write);
+
+void tg_export_html_open_rich_figure(
+	const RichFigure &input,
+	std::uint64_t depth,
 	void *context,
 	Write write);
 
