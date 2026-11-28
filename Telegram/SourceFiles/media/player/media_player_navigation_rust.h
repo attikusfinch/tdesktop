@@ -56,6 +56,38 @@ TgPlayerPlaylistModeChange tdesktop_player_playlist_mode_change(
 	bool repeatChanged,
 	int mode);
 
+bool tdesktop_player_playlist_same_domain(
+	const void *left,
+	const void *right,
+	bool (*equal)(const void *, const void *, int));
+std::int64_t tdesktop_player_playlist_universal_id(
+	std::int64_t id,
+	bool currentPeer,
+	std::int64_t serverMaxId);
+std::int64_t tdesktop_player_playlist_key_topic(
+	const void *item,
+	const void *data,
+	bool (*matches)(const void *, int),
+	std::int64_t (*readTopic)(const void *),
+	std::int64_t scheduledTopic,
+	std::int64_t savedMusicTopic);
+bool tdesktop_player_playlist_other_valid(
+	bool hasKey,
+	bool hasSlice,
+	bool matchesRequest);
+bool tdesktop_player_playlist_has_opposite_edge(
+	const void *slice,
+	bool (*atEdge)(const void *, bool));
+
+bool tdesktop_player_repeat_all(int mode);
+bool tdesktop_player_repeat_current(int mode);
+bool tdesktop_player_order_shuffle(int mode);
+bool tdesktop_player_order_reverse(int mode);
+bool tdesktop_player_autoplay_advance(
+	bool disabled,
+	const void *context,
+	bool (*advance)(const void *));
+
 struct TgPlayerPlaylistMove {
 	int unwrapped;
 	int index;
@@ -82,6 +114,7 @@ int tdesktop_player_playlist_fallback(
 	int size,
 	bool atStart,
 	bool atEnd);
+bool tdesktop_player_playlist_moves_toward_start(int delta, bool reverse);
 bool tdesktop_player_playlist_available(
 	int index,
 	int size,

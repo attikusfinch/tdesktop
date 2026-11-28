@@ -958,6 +958,7 @@ PRIVATE
     data/data_wall_paper_rust.h
     data/data_web_page.cpp
     data/data_web_page.h
+    data/data_web_page_bridge.h
     dialogs/ui/dialogs_layout.cpp
     dialogs/ui/dialogs_layout.h
     dialogs/ui/dialogs_message_view.cpp

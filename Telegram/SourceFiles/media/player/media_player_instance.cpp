@@ -137,6 +137,9 @@ void SaveLastPlaybackPosition(
 	}
 }
 
+static_assert(int(RepeatMode::One) == 1 && int(RepeatMode::All) == 2);
+static_assert(int(OrderMode::Reverse) == 1 && int(OrderMode::Shuffle) == 2);
+
 bool IsRealPlaybackContext(not_null<const HistoryItem*> item) {
 	return item->isRegular()
 		|| (item->isScheduled() && !item->isSending() && !item->hasFailed())
@@ -182,7 +185,6 @@ Instance::Instance()
 	repeatChanges(
 		&_songData
 	) | rpl::on_next([=](RepeatMode mode) {
-		static_assert(int(RepeatMode::All) == 2);
 		const auto action = tdesktop_player_playlist_mode_change(true, int(mode));
 		if (action == TgPlayerPlaylistModeChange::Refresh) {
 			refreshPlaylist(&_songData);
@@ -192,7 +194,6 @@ Instance::Instance()
 	orderChanges(
 		&_songData
 	) | rpl::on_next([=](OrderMode mode) {
-		static_assert(int(OrderMode::Shuffle) == 2);
 		const auto action = tdesktop_player_playlist_mode_change(false, int(mode));
 		if (action == TgPlayerPlaylistModeChange::ValidateShuffle) {
 			validateShuffleData(&_songData);
@@ -396,7 +397,7 @@ void Instance::playlistUpdated(not_null<Data*> data) {
 	if (data->playlistSlice) {
 		const auto fullId = data->current.contextId();
 		data->playlistIndex = data->playlistSlice->indexOf(fullId);
-		if (order(data) == OrderMode::Shuffle) {
+		if (tdesktop_player_order_shuffle(int(order(data)))) {
 			validateShuffleData(data);
 		}
 	} else {
@@ -425,10 +426,20 @@ bool Instance::validPlaylist(not_null<const Data*> data) const {
 	}
 
 	const auto &requested = *data->playlistRequestedKey;
-	if (key->peerId != requested.peerId
-		|| key->topicRootId != requested.topicRootId
-		|| key->monoforumPeerId != requested.monoforumPeerId
-		|| key->migratedPeerId != requested.migratedPeerId) {
+	if (!tdesktop_player_playlist_same_domain(
+			&*key,
+			&requested,
+			[](const void *left, const void *right, int field) {
+				const auto &a = *static_cast<const SliceKey*>(left);
+				const auto &b = *static_cast<const SliceKey*>(right);
+				switch (field) {
+				case 0: return a.peerId == b.peerId;
+				case 1: return a.topicRootId == b.topicRootId;
+				case 2: return a.monoforumPeerId == b.monoforumPeerId;
+				case 3: return a.migratedPeerId == b.migratedPeerId;
+				}
+				Unexpected("Playlist key domain field.");
+			})) {
 		return false;
 	}
 	const auto distance = data->playlistSlice->distance(*key, requested);
@@ -478,27 +489,38 @@ auto Instance::playlistKey(not_null<const Data*> data) const
 		return {};
 	}
 
-	const auto universalId = (contextId.peer == history->peer->id)
-		? contextId.msg
-		: (contextId.msg - ServerMaxMsgId);
+	const auto universalId = MsgId(tdesktop_player_playlist_universal_id(
+		contextId.msg.bare,
+		contextId.peer == history->peer->id,
+		ServerMaxMsgId.bare));
 	return SliceKey(
 		data->history->peer->id,
-		(item->isScheduled()
-			? SparseIdsMergedSlice::kScheduledTopicId
-			: item->isSavedMusicItem()
-			? SparseIdsMergedSlice::kSavedMusicTopicId
-			: data->topicRootId),
+		MsgId(tdesktop_player_playlist_key_topic(
+			item,
+			&*data,
+			[](const void *context, int kind) {
+				const auto item = static_cast<const HistoryItem*>(context);
+				return kind == 0
+					? item->isScheduled()
+					: item->isSavedMusicItem();
+			},
+			[](const void *context) -> std::int64_t {
+				return static_cast<const Data*>(context)->topicRootId.bare;
+			},
+			SparseIdsMergedSlice::kScheduledTopicId.bare,
+			SparseIdsMergedSlice::kSavedMusicTopicId.bare)),
 		data->monoforumPeerId,
 		data->migrated ? data->migrated->peer->id : 0,
 		universalId);
 }
 
 bool Instance::validOtherPlaylist(not_null<const Data*> data) const {
-	if (const auto key = playlistOtherKey(data)) {
-		return data->playlistOtherSlice
-			&& (key == data->playlistOtherRequestedKey);
-	}
-	return !data->playlistOtherSlice;
+	const auto key = playlistOtherKey(data);
+	const auto hasSlice = data->playlistOtherSlice.has_value();
+	return tdesktop_player_playlist_other_valid(
+		key.has_value(),
+		hasSlice,
+		key && hasSlice && (key == data->playlistOtherRequestedKey));
 }
 
 void Instance::validateOtherPlaylist(not_null<Data*> data) {
@@ -524,15 +546,19 @@ void Instance::validateOtherPlaylist(not_null<Data*> data) {
 
 auto Instance::playlistOtherKey(not_null<const Data*> data) const
 -> std::optional<SliceKey> {
-	if (repeat(data) != RepeatMode::All
-		|| order(data) == OrderMode::Shuffle
+	if (!tdesktop_player_repeat_all(int(repeat(data)))
+		|| tdesktop_player_order_shuffle(int(order(data)))
 		|| !data->playlistSlice) {
 		return {};
 	}
-	const auto atStart = (data->playlistSlice->skippedBefore() == 0);
-	const auto atEnd = (data->playlistSlice->skippedAfter() == 0);
-	const auto edge = tdesktop_player_playlist_opposite_edge(atStart, atEnd);
-	if (!edge) {
+	if (!tdesktop_player_playlist_has_opposite_edge(
+			&*data->playlistSlice,
+			[](const void *context, bool before) {
+				const auto slice = static_cast<const SparseIdsMergedSlice*>(context);
+				return before
+					? (slice->skippedBefore() == 0)
+					: (slice->skippedAfter() == 0);
+			})) {
 		return {};
 	}
 	const auto contextId = data->current.contextId();
@@ -545,16 +571,18 @@ auto Instance::playlistOtherKey(not_null<const Data*> data) const
 		return {};
 	}
 
-	const auto anchorAtEnd = (data->playlistSlice->skippedBefore() == 0);
 	return SliceKey(
 		data->history->peer->id,
 		data->topicRootId,
 		data->monoforumPeerId,
 		data->migrated ? data->migrated->peer->id : 0,
-		MsgId(tdesktop_player_playlist_opposite_anchor(
-			anchorAtEnd,
-			!anchorAtEnd && data->migrated,
-			ServerMaxMsgId.bare)));
+		[&] {
+			const auto anchorAtEnd = (data->playlistSlice->skippedBefore() == 0);
+			return MsgId(tdesktop_player_playlist_opposite_anchor(
+				anchorAtEnd,
+				!anchorAtEnd && data->migrated,
+				ServerMaxMsgId.bare));
+		}());
 }
 
 HistoryItem *Instance::itemByIndex(not_null<Data*> data, int index) {
@@ -583,7 +611,7 @@ AudioMsgId Instance::trackInItem(
 	const auto move = tdesktop_player_playlist_move(
 		int(i - begin(tracks)),
 		delta,
-		order(data) == OrderMode::Reverse,
+		tdesktop_player_order_reverse(int(order(data))),
 		0);
 	return (move.index >= 0 && move.index < int(tracks.size()))
 		? AudioMsgId(tracks[move.index], data->current.contextId())
@@ -644,9 +672,9 @@ bool Instance::moveInPlaylist(
 	const auto jumpById = [&](FullMsgId id) {
 		return jumpByItem(data->history->owner().message(id));
 	};
-	const auto repeatAll = (repeat(data) == RepeatMode::All);
+	const auto repeatAll = (tdesktop_player_repeat_all(int(repeat(data))));
 
-	if (order(data) == OrderMode::Shuffle) {
+	if (tdesktop_player_order_shuffle(int(order(data)))) {
 		const auto raw = data->shuffleData.get();
 		if (!raw || !raw->history) {
 			return false;
@@ -667,7 +695,8 @@ bool Instance::moveInPlaylist(
 			&target) && byUniversal(MsgId(target));
 	}
 
-	const auto reverse = (order(data) == OrderMode::Reverse);
+	const auto reverse = (tdesktop_player_order_reverse(int(order(data))));
+	const auto currentIndex = *data->playlistIndex;
 	const auto completeSize = (repeatAll
 		&& data->playlistSlice
 		&& data->playlistSlice->skippedAfter() == 0
@@ -675,7 +704,7 @@ bool Instance::moveInPlaylist(
 		? data->playlistSlice->size()
 		: 0;
 	const auto move = tdesktop_player_playlist_move(
-		*data->playlistIndex,
+		currentIndex,
 		delta,
 		reverse,
 		completeSize);
@@ -685,11 +714,13 @@ bool Instance::moveInPlaylist(
 		&& data->playlistOtherSlice
 		&& data->playlistOtherSlice->size() > 0) {
 		const auto &other = *data->playlistOtherSlice;
+		const auto atEnd = move.unwrapped < 0 && other.skippedAfter() == 0;
+		const auto atStart = move.unwrapped > 0 && other.skippedBefore() == 0;
 		const auto index = tdesktop_player_playlist_fallback(
 			move.unwrapped,
-			other.size(),
-			move.unwrapped > 0 && other.skippedBefore() == 0,
-			move.unwrapped < 0 && other.skippedAfter() == 0);
+			atEnd ? other.size() : 0,
+			atStart,
+			atEnd);
 		if (index >= 0) {
 			return jumpById(other[index]);
 		}
@@ -735,7 +766,10 @@ MsgId Instance::computeCurrentUniversalId(not_null<const Data*> data) const {
 		: (item->history() == raw->history)
 		? item->id
 		: (item->history() == raw->migrated)
-		? (item->id - ServerMaxMsgId)
+		? MsgId(tdesktop_player_playlist_universal_id(
+			item->id.bare,
+			false,
+			ServerMaxMsgId.bare))
 		: MsgId(0);
 }
 
@@ -747,20 +781,21 @@ bool Instance::previousAvailable(AudioMsgId::Type type) const {
 		return true;
 	} else if (!data->playlistIndex || !data->playlistSlice) {
 		return false;
-	} else if (repeat(data) == RepeatMode::All) {
+	} else if (tdesktop_player_repeat_all(int(repeat(data)))) {
 		return true;
-	} else if (order(data) == OrderMode::Shuffle) {
+	} else if (tdesktop_player_order_shuffle(int(order(data)))) {
 		const auto raw = data->shuffleData.get();
 		return raw && tdesktop_player_shuffle_available(
 			raw->navigation.get(),
 			-1,
 			0);
 	}
-	return tdesktop_player_playlist_available(
-		*data->playlistIndex,
-		data->playlistSlice->size(),
-		-1,
-		order(data) == OrderMode::Reverse);
+	const auto reverse = tdesktop_player_order_reverse(int(order(data)));
+	const auto index = *data->playlistIndex;
+	const auto size = tdesktop_player_playlist_moves_toward_start(-1, reverse)
+		? 0
+		: data->playlistSlice->size();
+	return tdesktop_player_playlist_available(index, size, -1, reverse);
 }
 
 bool Instance::nextAvailable(AudioMsgId::Type type) const {
@@ -771,9 +806,9 @@ bool Instance::nextAvailable(AudioMsgId::Type type) const {
 		return true;
 	} else if (!data->playlistIndex || !data->playlistSlice) {
 		return false;
-	} else if (repeat(data) == RepeatMode::All) {
+	} else if (tdesktop_player_repeat_all(int(repeat(data)))) {
 		return true;
-	} else if (order(data) == OrderMode::Shuffle) {
+	} else if (tdesktop_player_order_shuffle(int(order(data)))) {
 		const auto raw = data->shuffleData.get();
 		const auto universal = computeCurrentUniversalId(data);
 		return raw && tdesktop_player_shuffle_available(
@@ -781,11 +816,12 @@ bool Instance::nextAvailable(AudioMsgId::Type type) const {
 			1,
 			universal.bare);
 	}
-	return tdesktop_player_playlist_available(
-		*data->playlistIndex,
-		data->playlistSlice->size(),
-		1,
-		order(data) == OrderMode::Reverse);
+	const auto reverse = tdesktop_player_order_reverse(int(order(data)));
+	const auto index = *data->playlistIndex;
+	const auto size = tdesktop_player_playlist_moves_toward_start(1, reverse)
+		? 0
+		: data->playlistSlice->size();
+	return tdesktop_player_playlist_available(index, size, 1, reverse);
 }
 
 rpl::producer<> Media::Player::Instance::playlistChanges(
@@ -1089,7 +1125,10 @@ void Instance::setupShuffleData(not_null<Data*> data) {
 		return (history == raw->history)
 			? item->id
 			: (history == raw->migrated)
-			? (item->id - ServerMaxMsgId)
+			? MsgId(tdesktop_player_playlist_universal_id(
+			item->id.bare,
+			false,
+			ServerMaxMsgId.bare))
 			: MsgId(0);
 	}) | rpl::filter(
 		rpl::mappers::_1 != MsgId(0)
@@ -1397,12 +1436,16 @@ void Instance::emitUpdate(AudioMsgId::Type type, CheckCallback check) {
 		auto finished = false;
 		_updatedNotifier.fire_copy({state});
 		if (data->isPlaying && state.state == State::StoppedAtEnd) {
-			if (repeat(data) == RepeatMode::One) {
+			if (tdesktop_player_repeat_current(int(repeat(data)))) {
 				play(data->current);
-			} else if (OptionDisableAutoplayNext.value()) {
-				finished = true;
-			} else if (!moveInPlaylist(data, 1, true)) {
-				finished = true;
+			} else {
+				const auto moveNext = [&] { return moveInPlaylist(data, 1, true); };
+				finished = !tdesktop_player_autoplay_advance(
+					OptionDisableAutoplayNext.value(),
+					&moveNext,
+					[](const void *context) {
+						return (*static_cast<const decltype(moveNext)*>(context))();
+					});
 			}
 		}
 		data->isPlaying = !IsStopped(state.state);

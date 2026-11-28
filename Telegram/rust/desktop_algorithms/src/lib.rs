@@ -148,3 +148,4 @@ mod voice_transcription;
 mod wallpaper;
 mod wallpaper_gallery;
 mod wallpaper_preview;
+mod webpage_preview;

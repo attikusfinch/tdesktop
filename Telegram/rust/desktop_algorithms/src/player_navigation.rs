@@ -5,7 +5,7 @@ the official desktop application for the Telegram messaging service.
 For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
-use std::slice;
+use std::{ffi::c_void, slice};
 
 const SHUFFLE_PLAYLIST_LIMIT: usize = 10_000;
 const REMEMBER_SHUFFLED_ITEMS: i32 = 16;
@@ -99,12 +99,113 @@ pub extern "C" fn tdesktop_player_playlist_mode_change(
     mode: i32,
 ) -> PlaylistModeChange {
     // The media mode discriminants are checked at the C++ call sites.
-    match (repeat_changed, mode) {
-        (true, 2) => PlaylistModeChange::Refresh,
-        (true, _) => PlaylistModeChange::Keep,
-        (false, 2) => PlaylistModeChange::ValidateShuffle,
-        (false, _) => PlaylistModeChange::ClearShuffle,
+    if repeat_changed {
+        if tdesktop_player_repeat_all(mode) {
+            PlaylistModeChange::Refresh
+        } else {
+            PlaylistModeChange::Keep
+        }
+    } else if tdesktop_player_order_shuffle(mode) {
+        PlaylistModeChange::ValidateShuffle
+    } else {
+        PlaylistModeChange::ClearShuffle
     }
+}
+
+#[no_mangle]
+pub extern "C" fn tdesktop_player_playlist_same_domain(
+    left: *const c_void,
+    right: *const c_void,
+    equal: extern "C" fn(*const c_void, *const c_void, i32) -> bool,
+) -> bool {
+    (0..4).all(|field| equal(left, right, field))
+}
+
+#[no_mangle]
+pub extern "C" fn tdesktop_player_playlist_universal_id(
+    id: i64,
+    current_peer: bool,
+    server_max_id: i64,
+) -> i64 {
+    if current_peer {
+        id
+    } else {
+        id - server_max_id
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn tdesktop_player_playlist_key_topic(
+    item: *const c_void,
+    data: *const c_void,
+    matches: extern "C" fn(*const c_void, i32) -> bool,
+    read_topic: extern "C" fn(*const c_void) -> i64,
+    scheduled_topic: i64,
+    saved_music_topic: i64,
+) -> i64 {
+    if matches(item, 0) {
+        scheduled_topic
+    } else if matches(item, 1) {
+        saved_music_topic
+    } else {
+        read_topic(data)
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn tdesktop_player_playlist_other_valid(
+    has_key: bool,
+    has_slice: bool,
+    matches_request: bool,
+) -> bool {
+    if has_key {
+        has_slice && matches_request
+    } else {
+        !has_slice
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn tdesktop_player_playlist_has_opposite_edge(
+    slice: *const c_void,
+    at_edge: extern "C" fn(*const c_void, bool) -> bool,
+) -> bool {
+    if !at_edge(slice, true) && !at_edge(slice, false) {
+        return false;
+    }
+    if at_edge(slice, true) {
+        return tdesktop_player_playlist_opposite_edge(true, at_edge(slice, false)) != 0;
+    }
+    true
+}
+
+#[no_mangle]
+pub extern "C" fn tdesktop_player_repeat_all(mode: i32) -> bool {
+    mode == 2
+}
+
+#[no_mangle]
+pub extern "C" fn tdesktop_player_repeat_current(mode: i32) -> bool {
+    mode == 1
+}
+
+#[no_mangle]
+pub extern "C" fn tdesktop_player_order_shuffle(mode: i32) -> bool {
+    mode == 2
+}
+
+#[no_mangle]
+pub extern "C" fn tdesktop_player_order_reverse(mode: i32) -> bool {
+    mode == 1
+}
+
+#[no_mangle]
+pub extern "C" fn tdesktop_player_autoplay_advance(
+    disabled: bool,
+    context: *const c_void,
+    advance: extern "C" fn(*const c_void) -> bool,
+) -> bool {
+    !disabled && advance(context)
 }
 
 #[repr(C)]
@@ -146,13 +247,18 @@ pub extern "C" fn tdesktop_player_playlist_fallback(
 }
 
 #[no_mangle]
+pub extern "C" fn tdesktop_player_playlist_moves_toward_start(delta: i32, reverse: bool) -> bool {
+    (delta < 0) != reverse
+}
+
+#[no_mangle]
 pub extern "C" fn tdesktop_player_playlist_available(
     index: i32,
     size: i32,
     delta: i32,
     reverse: bool,
 ) -> bool {
-    if (delta < 0) != reverse {
+    if tdesktop_player_playlist_moves_toward_start(delta, reverse) {
         index > 0
     } else {
         index + 1 < size
@@ -363,11 +469,8 @@ pub unsafe extern "C" fn tdesktop_player_shuffle_append_page(
     if count != 0 {
         let ids = unsafe { slice::from_raw_parts(ids, count) };
         for entry in ids.iter().rev() {
-            let id = if entry.current_peer {
-                entry.id
-            } else {
-                entry.id - server_max_id
-            };
+            let id =
+                tdesktop_player_playlist_universal_id(entry.id, entry.current_peer, server_max_id);
             if state.playlist.last().map_or(true, |&last| last > id) {
                 state.playlist.push(id);
                 state.unplayed.push(id);
