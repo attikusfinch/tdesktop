@@ -7,6 +7,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "inline_bots/bot_attach_web_view.h"
 
+#include "inline_bots/inline_bot_attach_rust.h"
+
+#include <QtCore/QVarLengthArray>
+
 #include "api/api_blocked_peers.h"
 #include "api/api_common.h"
 #include "api/api_sending.h"
@@ -240,22 +244,29 @@ constexpr auto kPopularAppBotsLimit = 100;
 	return result;
 }
 
+[[nodiscard]] Rust::PeerTypeText PeerTypeText(QStringView text) {
+	return {
+		.data = reinterpret_cast<const std::uint16_t*>(text.data()),
+		.size = std::size_t(text.size()),
+	};
+}
+
 [[nodiscard]] PeerTypes PeerTypesFromNames(
 		const std::vector<QString> &names) {
-	auto result = PeerTypes();
+	QVarLengthArray<Rust::PeerTypeText, 4> texts;
 	for (const auto &name : names) {
-		//, bots, groups, channels
-		result |= (name == u"users"_q)
-			? PeerType::User
-			: name == u"bots"_q
-			? PeerType::Bot
-			: name == u"groups"_q
-			? PeerType::Group
-			: name == u"channels"_q
-			? PeerType::Broadcast
-			: PeerType(0);
+		texts.append(PeerTypeText(name));
 	}
-	return result;
+	return PeerTypes::from_raw(td_inline_bot_peer_types_from_names(
+		texts.constData(),
+		texts.size()));
+}
+
+[[nodiscard]] PeerType RecipientType(not_null<PeerData*> peer) {
+	if (const auto user = peer->asUser()) {
+		return user->isBot() ? PeerType::Bot : PeerType::User;
+	}
+	return peer->isBroadcast() ? PeerType::Broadcast : PeerType::Group;
 }
 
 [[nodiscard]] QString JoinChatDecisionToast(
@@ -317,19 +328,8 @@ void ShowChooseBox(
 	};
 	auto filter = [=](not_null<Data::Thread*> thread) -> bool {
 		const auto peer = thread->peer();
-		if (!Data::CanSend(thread, ChatRestriction::SendInline, false)) {
-			return false;
-		} else if (const auto user = peer->asUser()) {
-			if (user->isBot()) {
-				return (types & PeerType::Bot);
-			} else {
-				return (types & PeerType::User);
-			}
-		} else if (peer->isBroadcast()) {
-			return (types & PeerType::Broadcast);
-		} else {
-			return (types & PeerType::Group);
-		}
+		return Data::CanSend(thread, ChatRestriction::SendInline, false)
+			&& (types & RecipientType(peer));
 	};
 	auto initBox = [=](not_null<PeerListBox*> box) {
 		if (titleOverride) {
@@ -920,36 +920,9 @@ void MenuBotIcon::validate() {
 	}
 }
 
-bool PeerMatchesTypes(
-		not_null<PeerData*> peer,
-		not_null<UserData*> bot,
-		PeerTypes types) {
-	if (const auto user = peer->asUser()) {
-		return (user == bot)
-			? (types & PeerType::SameBot)
-			: user->isBot()
-			? (types & PeerType::Bot)
-			: (types & PeerType::User);
-	} else if (peer->isBroadcast()) {
-		return (types & PeerType::Broadcast);
-	}
-	return (types & PeerType::Group);
-}
-
 PeerTypes ParseChooseTypes(QStringView choose) {
-	auto result = PeerTypes();
-	for (const auto &entry : choose.split(QChar(' '))) {
-		if (entry == u"users"_q) {
-			result |= PeerType::User;
-		} else if (entry == u"bots"_q) {
-			result |= PeerType::Bot;
-		} else if (entry == u"groups"_q) {
-			result |= PeerType::Group;
-		} else if (entry == u"channels"_q) {
-			result |= PeerType::Broadcast;
-		}
-	}
-	return result;
+	return PeerTypes::from_raw(td_inline_bot_parse_choose_types(
+		PeerTypeText(choose)));
 }
 
 WebViewInstance::WebViewInstance(WebViewDescriptor &&descriptor)
@@ -1482,26 +1455,31 @@ void WebViewInstance::show(ShowArgs &&args) {
 		bots,
 		not_null{ _bot },
 		&AttachWebViewBot::user);
-	const auto hasOpenBot = v::is<WebViewSourceMainMenu>(_source)
-		|| (_context.action && _context.action->history->peer != _bot);
-	const auto hasRemoveFromMenu = (attached != end(bots))
-		&& (!attached->inactive || attached->inMainMenu)
-		&& (v::is<WebViewSourceMainMenu>(_source)
-			|| v::is<WebViewSourceAttachMenu>(_source)
-			|| v::is<WebViewSourceLinkAttachMenu>(_source));
-	auto buttons = (hasOpenBot ? Button::OpenBot : Button::None)
-		| (!hasRemoveFromMenu
-			? Button::None
-			: attached->inMainMenu
-			? Button::RemoveFromMainMenu
-			: Button::RemoveFromMenu);
-	if (Info::Profile::CanReportBot(_bot)) {
-		buttons |= Button::Report;
-	}
-	const auto allowClipboardRead = v::is<WebViewSourceMainMenu>(_source)
-		|| v::is<WebViewSourceAttachMenu>(_source)
-		|| (attached != end(bots)
-			&& (attached->inAttachMenu || attached->inMainMenu));
+	using Source = Rust::PanelSource;
+	const auto source = v::is<WebViewSourceMainMenu>(_source)
+		? Source::MainMenu
+		: v::is<WebViewSourceAttachMenu>(_source)
+		? Source::AttachMenu
+		: v::is<WebViewSourceLinkAttachMenu>(_source)
+		? Source::LinkAttachMenu
+		: Source::Other;
+	const auto found = (attached != end(bots));
+	const auto policy = td_inline_bot_panel_policy(
+		source,
+		_context.action && _context.action->history->peer != _bot,
+		found,
+		found && attached->inactive,
+		found && attached->inMainMenu,
+		found && attached->inAttachMenu,
+		Info::Profile::CanReportBot(_bot));
+	static_assert(uint8(Button::OpenBot) == Rust::kOpenBot);
+	static_assert(uint8(Button::RemoveFromMenu) == Rust::kRemoveFromMenu);
+	static_assert(uint8(Button::RemoveFromMainMenu)
+		== Rust::kRemoveFromMainMenu);
+	static_assert(uint8(Button::Report) == Rust::kReport);
+	const auto buttons = Ui::BotWebView::MenuButtons::from_raw(
+		policy & ~Rust::kClipboardRead);
+	const auto allowClipboardRead = (policy & Rust::kClipboardRead) != 0;
 	const auto downloads = &_session->attachWebView().downloads();
 	_panelUrl = args.result.url;
 	_panel = Ui::BotWebView::Show({
@@ -3157,11 +3135,25 @@ std::unique_ptr<Ui::DropdownMenu> MakeAttachBotsMenu(
 	}
 	const auto addBots = Data::CanSend(peer, ChatRestriction::SendInline, false)
 		&& !peer->starsPerMessageChecked();
-	for (const auto &bot : bots->attachBots()) {
-		if (!addBots
-			|| !bot.inAttachMenu
-			|| !PeerMatchesTypes(peer, bot.user, bot.types)
-			|| bot.user->isOldWalletBot()) {
+	const auto &attachBots = bots->attachBots();
+	QVarLengthArray<std::uint8_t, 16> candidates;
+	if (addBots && !attachBots.empty()) {
+		const auto recipient = RecipientType(peer);
+		const auto user = peer->asUser();
+		candidates.reserve(qsizetype(attachBots.size()));
+		for (const auto &bot : attachBots) {
+			candidates.append(bot.types.value()
+				| (bot.inAttachMenu ? Rust::kInAttachMenu : 0)
+				| ((user == bot.user.get()) ? Rust::kSameBotRecipient : 0));
+		}
+		td_inline_bot_filter_attach_menu(
+			std::uint8_t(recipient),
+			candidates.data(),
+			candidates.size());
+	}
+	for (auto i = qsizetype(0); i != candidates.size(); ++i) {
+		const auto &bot = attachBots[i];
+		if (!candidates[i] || bot.user->isOldWalletBot()) {
 			continue;
 		}
 		const auto callback = [=] {

@@ -25,19 +25,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "styles/style_chat.h"
 
-#include <QtCore/QDataStream>
-#include <QtCore/QIODevice>
-
 #include "base/call_delayed.h"
 
 namespace InlineBots {
-namespace {
-
-constexpr auto kDownloadsVersion = 1;
-constexpr auto kMaxDownloadsBots = 4096;
-constexpr auto kMaxDownloadsPerBot = 16384;
-
-} // namespace
 
 Downloads::Downloads(not_null<Main::Session*> session)
 : _session(session) {
@@ -291,42 +281,43 @@ void Downloads::read() {
 
 	Assert(_lists.empty());
 
-	auto stream = QDataStream(&bytes, QIODevice::ReadOnly);
-	stream.setVersion(QDataStream::Qt_5_1);
-
-	quint32 version = 0, count = 0;
-	stream >> version;
-	if (version != kDownloadsVersion) {
-		return;
-	}
-	stream >> count;
-	if (!count || count > kMaxDownloadsBots) {
-		return;
-	}
-	auto lists = base::flat_map<PeerId, List>();
-	for (auto i = 0; i != count; ++i) {
-		quint64 rawBotId = 0;
-		quint32 count = 0;
-		stream >> rawBotId >> count;
+	struct Decoded {
+		base::flat_map<PeerId, List> lists;
+		DownloadId lastId = 0;
+	};
+	auto decoded = Decoded{ .lastId = _autoIncrementId };
+	const auto readGroup = [](
+			void *context,
+			std::uint64_t rawBotId,
+			const Rust::Download *entries,
+			std::size_t count) {
+		auto &result = *static_cast<Decoded*>(context);
 		const auto botId = DeserializePeerId(rawBotId);
-		if (!botId
-			|| !peerIsUser(botId)
-			|| count > kMaxDownloadsPerBot
-			|| lists.contains(botId)) {
-			return;
+		if (!botId || !peerIsUser(botId) || result.lists.contains(botId)) {
+			return false;
 		}
-		auto &list = lists[botId];
-		list.list.reserve(count);
-		for (auto j = 0; j != count; ++j) {
-			auto entry = DownloadsEntry();
-			auto size = int64();
-			stream >> entry.url >> entry.path >> size;
-			entry.total = entry.ready = size;
-			entry.id = ++_autoIncrementId;
-			list.list.push_back(std::move(entry));
+		auto &list = result.lists[botId].list;
+		list.reserve(count);
+		for (auto i = std::size_t(); i != count; ++i) {
+			const auto &entry = entries[i];
+			list.push_back({
+				.id = ++result.lastId,
+				.url = Rust::FromUtf16(entry.url),
+				.path = Rust::FromUtf16(entry.path),
+				.ready = entry.ready,
+				.total = entry.total,
+			});
 		}
+		return true;
+	};
+	if (Rust::tdesktop_inline_downloads_deserialize(
+			reinterpret_cast<const std::uint8_t*>(bytes.constData()),
+			std::size_t(bytes.size()),
+			&decoded,
+			readGroup)) {
+		_lists = std::move(decoded.lists);
+		_autoIncrementId = decoded.lastId;
 	}
-	_lists = std::move(lists);
 }
 
 void Downloads::write() {

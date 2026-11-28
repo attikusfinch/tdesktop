@@ -12,6 +12,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace InlineBots::Rust {
 
@@ -20,12 +21,6 @@ struct StorageState;
 struct Utf16 {
 	const std::uint16_t *data;
 	std::size_t size;
-};
-
-struct StorageEntry {
-	std::uint64_t hash;
-	Utf16 key;
-	Utf16 value;
 };
 
 enum class StorageChange : std::uint8_t {
@@ -56,11 +51,21 @@ struct DownloadBot {
 
 using WriteBytes = void (*)(void *, const std::uint8_t *, std::size_t);
 
+using HashKey = std::uint64_t (*)(Utf16);
+// Each group is borrowed until the callback returns. Publish only on success.
+using ReadDownloads = bool (*)(
+	void *,
+	std::uint64_t,
+	const Download *,
+	std::size_t);
+
 extern "C" {
 
-StorageState *tdesktop_inline_storage_load(
-	const StorageEntry *entries,
-	std::size_t count);
+[[nodiscard]] StorageState *tdesktop_inline_storage_new();
+[[nodiscard]] StorageState *tdesktop_inline_storage_deserialize(
+	const std::uint8_t *data,
+	std::size_t size,
+	HashKey hashKey);
 void tdesktop_inline_storage_drop(StorageState *state);
 [[nodiscard]] StorageChange tdesktop_inline_storage_write(
 	StorageState *state,
@@ -84,6 +89,11 @@ void tdesktop_inline_storage_serialize(
 	std::uint64_t total,
 	std::uint64_t ready,
 	bool loading);
+[[nodiscard]] bool tdesktop_inline_downloads_deserialize(
+	const std::uint8_t *data,
+	std::size_t size,
+	void *context,
+	ReadDownloads read);
 void tdesktop_inline_downloads_serialize(
 	const DownloadBot *bots,
 	std::size_t botCount,
@@ -101,6 +111,17 @@ inline Utf16 ToUtf16(const QString &text) {
 			: reinterpret_cast<const std::uint16_t*>(text.constData()),
 		.size = std::size_t(text.size()),
 	};
+}
+
+inline QString FromUtf16(Utf16 text) {
+	if (!text.data) {
+		return QString();
+	} else if (!text.size) {
+		return u""_q;
+	}
+	auto result = QString(qsizetype(text.size), Qt::Uninitialized);
+	std::memcpy(result.data(), text.data, text.size * sizeof(char16_t));
+	return result;
 }
 
 inline void SaveBytes(

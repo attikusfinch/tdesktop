@@ -9,6 +9,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "data/data_session.h"
 #include "data/data_user.h"
+#include "inline_bots/inline_bot_panel_rust.h"
 #include "inline_bots/inline_bot_result.h"
 #include "inline_bots/inline_results_inner.h"
 #include "main/main_session.h"
@@ -23,11 +24,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 namespace InlineBots {
 namespace Layout {
-namespace {
-
-constexpr auto kInlineBotRequestDelay = 400;
-
-} // namespace
 
 Widget::Widget(
 	QWidget *parent,
@@ -97,17 +93,13 @@ void Widget::moveBottom(int bottom) {
 }
 
 void Widget::updateContentHeight() {
-	auto addedHeight = innerPadding().top() + innerPadding().bottom();
-	const auto wanted
-		= int(base::SafeRound(st::emojiPanHeightRatio * _bottom));
-	auto wantedContentHeight = wanted - addedHeight;
-	auto contentHeight = std::clamp(
-		wantedContentHeight,
+	const auto [contentHeight, resultTop] = tdesktop_inline_panel_geometry(
+		_bottom,
+		innerPadding().top() + innerPadding().bottom(),
+		st::emojiPanHeightRatio,
 		st::inlineResultsMinHeight,
-		st::inlineResultsMaxHeight);
-	accumulate_min(contentHeight, _bottom - addedHeight);
-	accumulate_min(contentHeight, _contentMaxHeight);
-	auto resultTop = _bottom - addedHeight - contentHeight;
+		st::inlineResultsMaxHeight,
+		_contentMaxHeight);
 	if (contentHeight == _contentHeight) {
 		move(x(), resultTop);
 		return;
@@ -368,21 +360,31 @@ void Widget::inlineBotChanged() {
 }
 
 void Widget::inlineResultsDone(const MTPmessages_BotResults &result) {
+	const auto query = _inlineQuery;
+	const auto bot = _inlineBot;
 	_inlineRequestId = 0;
 	_requesting.fire(false);
 
-	auto it = _inlineCache.find(_inlineQuery);
-	auto adding = (it != _inlineCache.cend());
-	if (result.type() == mtpc_messages_botResults) {
+	const auto recognized = (result.type() == mtpc_messages_botResults);
+	if (recognized) {
+		_controller->session().data().processUsers(
+			result.c_messages_botResults().vusers());
+	}
+	if (_inlineBot != bot || _inlineQuery != query || _inlineRequestId) {
+		return;
+	}
+	auto it = _inlineCache.find(query);
+	const auto adding = (it != _inlineCache.cend());
+	auto added = false;
+	if (recognized) {
 		const auto &d = result.c_messages_botResults();
-		_controller->session().data().processUsers(d.vusers());
 
 		const auto &v = d.vresults().v;
 		auto queryId = d.vquery_id().v;
 
-		if (it == _inlineCache.cend()) {
+		if (!adding) {
 			it = _inlineCache.emplace(
-				_inlineQuery,
+				query,
 				std::make_unique<CacheEntry>()).first;
 		}
 		auto entry = it->second.get();
@@ -401,27 +403,31 @@ void Widget::inlineResultsDone(const MTPmessages_BotResults &result) {
 		if (const auto count = v.size()) {
 			entry->results.reserve(entry->results.size() + count);
 		}
-		auto added = 0;
 		for (const auto &res : v) {
 			auto result = InlineBots::Result::Create(
 				&_controller->session(),
 				queryId,
 				res);
 			if (result) {
-				++added;
+				added = true;
 				entry->results.push_back(std::move(result));
 			}
 		}
-
-		if (!added) {
-			entry->nextOffset = QString();
-		}
-	} else if (adding) {
+	}
+	const auto completion = tdesktop_inline_panel_complete(
+		adding,
+		recognized,
+		added);
+	if (completion.clearOffset) {
 		it->second->nextOffset = QString();
 	}
 
-	if (!showInlineRows(!adding)) {
-		it->second->nextOffset = QString();
+	const auto entry = (it != _inlineCache.cend()) ? it->second.get() : nullptr;
+	if (!showInlineRows(completion.resetScroll) && entry) {
+		const auto current = _inlineCache.find(query);
+		if (current != _inlineCache.cend() && current->second.get() == entry) {
+			current->second->nextOffset = QString();
+		}
 	}
 	onScroll();
 }
@@ -435,35 +441,46 @@ void Widget::queryInlineBot(UserData *bot, PeerData *peer, QString query) {
 		force = true;
 	}
 
-	if (_inlineQuery != query || force) {
-		if (_inlineRequestId) {
-			_api.request(_inlineRequestId).cancel();
-			_inlineRequestId = 0;
-			_requesting.fire(false);
-		}
-		if (_inlineCache.find(query) != _inlineCache.cend()) {
-			_inlineRequestTimer.cancel();
-			_inlineQuery = _inlineNextQuery = query;
-			showInlineRows(true);
-		} else {
-			_inlineNextQuery = query;
-			_inlineRequestTimer.callOnce(kInlineBotRequestDelay);
-		}
+	const auto changed = (_inlineQuery != query || force);
+	if (changed && _inlineRequestId) {
+		_api.request(_inlineRequestId).cancel();
+		_inlineRequestId = 0;
+		_requesting.fire(false);
+	}
+
+	const auto plan = tdesktop_inline_panel_query(
+		changed,
+		changed && _inlineCache.find(query) != _inlineCache.cend());
+	if (plan.refresh) {
+		_inlineRequestTimer.cancel();
+		_inlineQuery = _inlineNextQuery = query;
+		showInlineRows(true);
+	} else if (plan.delay) {
+		_inlineNextQuery = query;
+		_inlineRequestTimer.callOnce(plan.delay);
 	}
 }
 
 void Widget::onInlineRequest() {
-	if (_inlineRequestId || !_inlineBot || !_inlineQueryPeer) return;
-	_inlineQuery = _inlineNextQuery;
-
-	QString nextOffset;
-	auto it = _inlineCache.find(_inlineQuery);
-	if (it != _inlineCache.cend()) {
-		nextOffset = it->second->nextOffset;
-		if (nextOffset.isEmpty()) {
-			return;
-		}
+	const auto ready = !_inlineRequestId && _inlineBot && _inlineQueryPeer;
+	const auto it = ready
+		? _inlineCache.find(_inlineNextQuery)
+		: _inlineCache.end();
+	const auto cached = (it != _inlineCache.end());
+	const auto action = tdesktop_inline_panel_request(
+		ready,
+		cached,
+		cached && !it->second->nextOffset.isEmpty());
+	if (action == InlineBotPanelRequest::Skip) {
+		return;
 	}
+	_inlineQuery = _inlineNextQuery;
+	if (action == InlineBotPanelRequest::Exhausted) {
+		return;
+	}
+	const auto nextOffset = (action == InlineBotPanelRequest::NextPage)
+		? it->second->nextOffset
+		: QString();
 	_requesting.fire(true);
 	_inlineRequestId = _api.request(MTPmessages_GetInlineBotResults(
 		MTP_flags(0),
