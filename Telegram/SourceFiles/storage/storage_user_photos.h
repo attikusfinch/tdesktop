@@ -7,8 +7,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
+#include <memory>
 #include <rpl/event_stream.h>
 #include "storage/storage_facade.h"
+
+struct TgUserPhotos;
+struct TgUserPhotosOp;
 
 namespace Storage {
 
@@ -168,6 +172,7 @@ public:
 private:
 	class List {
 	public:
+		List(std::shared_ptr<TgUserPhotos> state, UserId user);
 		void setBack(PhotoId photoId);
 		void addNew(PhotoId photoId);
 		void addSlice(
@@ -185,14 +190,11 @@ private:
 		rpl::producer<SliceUpdate> sliceUpdated() const;
 
 	private:
-		void sendUpdate();
-		void detachBack();
-		void attachBack();
+		void run(const TgUserPhotosOp &operation);
 
-		std::optional<int> _count;
+		std::shared_ptr<TgUserPhotos> _state;
+		UserId _user;
 		std::deque<PhotoId> _photoIds;
-
-		PhotoId _backPhotoId = PhotoId(0);
 
 		rpl::event_stream<SliceUpdate> _sliceUpdated;
 
@@ -200,10 +202,12 @@ private:
 	using SliceUpdate = List::SliceUpdate;
 
 	std::map<UserId, List>::iterator enforceLists(UserId user);
+	const rpl::event_stream<UserPhotosSliceUpdate> &updates() const;
 
+	std::shared_ptr<TgUserPhotos> _state;
 	std::map<UserId, List> _lists;
 
-	rpl::event_stream<UserPhotosSliceUpdate> _sliceUpdated;
+	mutable std::unique_ptr<rpl::event_stream<UserPhotosSliceUpdate>> _sliceUpdated;
 
 	rpl::lifetime _lifetime;
 
