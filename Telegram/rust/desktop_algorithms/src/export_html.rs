@@ -15,6 +15,7 @@ mod media;
 mod membership;
 mod message_media;
 mod paid_posts;
+mod personal;
 mod polls;
 mod profile_media;
 mod reactions;

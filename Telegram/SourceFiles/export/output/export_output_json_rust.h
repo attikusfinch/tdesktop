@@ -495,6 +495,51 @@ struct JsonMessageOrigins {
 	JsonBytes viaBot;
 };
 
+struct JsonDialogHeader {
+	JsonBytes name;
+	std::uint64_t id;
+	std::int32_t type;
+};
+
+struct JsonListBlock {
+	JsonBytes items;
+	JsonBytes listType;
+	std::int32_t start;
+	std::uint8_t ordered;
+	std::uint8_t reversed;
+	std::uint8_t hasStart;
+};
+
+struct JsonQuoteBlock {
+	JsonBytes content;
+	JsonBytes caption;
+	std::uint8_t hasBlocks;
+	std::uint8_t pullquote;
+};
+
+struct JsonTableBlock {
+	JsonBytes title;
+	JsonBytes rows;
+	std::uint8_t bordered;
+	std::uint8_t striped;
+	std::uint8_t compact;
+};
+
+struct JsonDetailsBlock {
+	JsonBytes title;
+	JsonBytes blocks;
+	std::uint8_t open;
+};
+
+struct JsonPersonalInfo {
+	std::uint64_t userId;
+	JsonBytes firstName;
+	JsonBytes lastName;
+	JsonBytes phoneNumber;
+	JsonBytes username;
+	JsonBytes bio;
+};
+
 struct JsonRichNode {
 	JsonBytes text;
 	JsonBytes additional;
@@ -811,6 +856,42 @@ void desktop_export_json_group_photo_action(
 void desktop_export_json_message_origins(
 	const JsonMessageOrigins *input,
 	JsonWriteFields write,
+	void *context);
+void desktop_export_json_dialog_header(
+	const JsonDialogHeader *input,
+	std::size_t depth,
+	std::uint8_t singlePeer,
+	std::uint8_t hadItem,
+	JsonWrite write,
+	void *context);
+void desktop_export_json_list_block(
+	const JsonListBlock *block,
+	std::size_t depth,
+	JsonWrite write,
+	void *context) noexcept;
+
+void desktop_export_json_quote_block(
+	const JsonQuoteBlock *block,
+	std::size_t depth,
+	JsonWrite write,
+	void *context) noexcept;
+
+void desktop_export_json_table_block(
+	const JsonTableBlock *block,
+	std::size_t depth,
+	JsonWrite write,
+	void *context) noexcept;
+
+void desktop_export_json_details_block(
+	const JsonDetailsBlock *block,
+	std::size_t depth,
+	JsonWrite write,
+	void *context) noexcept;
+void desktop_export_json_personal(
+	JsonPersonalInfo input,
+	std::size_t depth,
+	bool hadItem,
+	JsonWrite write,
 	void *context);
 void desktop_export_json_item_start(
 	const JsonBytes *key,
