@@ -11,10 +11,58 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "media/streaming/media_streaming_loader.h"
 #include "storage/cache/storage_cache_database.h"
 
-#include <QtCore/QtEndian>
+#include <QtCore/QVarLengthArray>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
 
 namespace Media {
 namespace Streaming {
+namespace CacheBridge {
+
+struct CachePartView {
+	std::uint32_t offset;
+	std::size_t length;
+	const std::uint8_t *data;
+};
+
+struct CacheFillPlan {
+	std::size_t start;
+	std::size_t finish;
+	std::uint8_t ready;
+};
+
+extern "C" {
+using CacheEmitPart = void (*)(
+	void *, std::uint32_t, const std::uint8_t *, std::size_t);
+using CacheAllocate = std::uint8_t *(*)(void *, std::size_t);
+
+std::size_t tdesktop_streaming_cache_parse(
+	const std::uint8_t *data,
+	std::size_t length,
+	std::int32_t maxSize,
+	void *context,
+	CacheEmitPart emitPart);
+
+std::uint8_t tdesktop_streaming_cache_serialize(
+	const CachePartView *parts,
+	std::size_t count,
+	std::uint8_t forceComplex,
+	void *context,
+	CacheAllocate allocate);
+
+CacheFillPlan tdesktop_streaming_cache_plan_fill(
+	const CachePartView *parts,
+	std::size_t count,
+	std::uint32_t from,
+	std::uint32_t till,
+	std::uint32_t *requests,
+	std::size_t capacity);
+}
+
+} // namespace CacheBridge
+
 namespace {
 
 constexpr auto kPartSize = Loader::kPartSize;
@@ -25,11 +73,59 @@ constexpr auto kMaxOnlyInHeader = 80 * kPartSize;
 constexpr auto kPartsOutsideFirstSliceGood = 8;
 constexpr auto kSlicesInMemory = 2;
 
-// 1 MB of parts are requested from cloud ahead of reading demand.
-constexpr auto kPreloadPartsAhead = 8;
 constexpr auto kDownloaderRequestsLimit = 4;
 
+using CacheBridge::CachePartView;
+using CacheBridge::tdesktop_streaming_cache_parse;
+using CacheBridge::tdesktop_streaming_cache_plan_fill;
+using CacheBridge::tdesktop_streaming_cache_serialize;
+
 using PartsMap = base::flat_map<uint32, QByteArray>;
+
+auto CachePartViews(const PartsMap &parts) {
+	auto result = QVarLengthArray<CachePartView, 80>();
+	result.reserve(parts.size());
+	for (const auto &[offset, part] : parts) {
+		result.append(CachePartView{
+			offset,
+			std::size_t(part.size()),
+			reinterpret_cast<const std::uint8_t*>(part.constData()),
+		});
+	}
+	return result;
+}
+
+extern "C" void StreamingCacheInsertPart(
+		void *context,
+		std::uint32_t offset,
+		const std::uint8_t *data,
+		std::size_t length) {
+	static_cast<PartsMap*>(context)->try_emplace(
+		offset,
+		reinterpret_cast<const char*>(data),
+		qsizetype(length));
+}
+
+extern "C" std::uint8_t *StreamingCacheAllocate(
+		void *context,
+		std::size_t length) {
+	const auto output = static_cast<QByteArray*>(context);
+	output->resize(qsizetype(length));
+	return reinterpret_cast<std::uint8_t*>(output->data());
+}
+
+bool SerializeCacheParts(
+		const PartsMap &parts,
+		bool forceComplex,
+		QByteArray &output) {
+	const auto views = CachePartViews(parts);
+	return tdesktop_streaming_cache_serialize(
+		views.data(),
+		views.size(),
+		forceComplex,
+		&output,
+		StreamingCacheAllocate) != 0;
+}
 
 struct ParsedCacheEntry {
 	PartsMap parts;
@@ -72,74 +168,17 @@ int MaxSliceSize(int sliceNumber, uint32 size) {
 		: kInSlice;
 }
 
-bytes::const_span ParseComplexCachedMap(
-		PartsMap &result,
-		bytes::const_span data,
-		int maxSize) {
-	const auto takeInt = [&]() -> std::optional<uint32> {
-		if (data.size() < sizeof(uint32)) {
-			return std::nullopt;
-		}
-		const auto result = qFromUnaligned<uint32>(data.data());
-		data = data.subspan(sizeof(uint32));
-		return result;
-	};
-	const auto takeBytes = [&](int count) {
-		if (count <= 0 || data.size() < count) {
-			return bytes::const_span();
-		}
-		const auto result = data.subspan(0, count);
-		data = data.subspan(count);
-		return result;
-	};
-	const auto maybeCount = takeInt();
-	if (!maybeCount) {
-		return {};
-	}
-	const auto count = *maybeCount;
-	if (!count || count > (kMaxOnlyInHeader / kPartSize)) {
-		return data;
-	}
-	for (auto i = 0; i != count; ++i) {
-		const auto offset = takeInt().value_or(0);
-		const auto size = takeInt().value_or(0);
-		const auto bytes = takeBytes(size);
-		if (offset >= maxSize
-			|| !size
-			|| size > maxSize
-			|| offset + size > maxSize
-			|| bytes.size() != size) {
-			return {};
-		}
-		result.try_emplace(
-			offset,
-			reinterpret_cast<const char*>(bytes.data()),
-			bytes.size());
-	}
-	return data;
-}
-
 bytes::const_span ParseCachedMap(
 		PartsMap &result,
 		bytes::const_span data,
 		int maxSize) {
-	const auto size = int(data.size());
-	if (IsContiguousSerialization(size, maxSize)) {
-		if (size > maxSize) {
-			return {};
-		}
-		for (auto offset = int64(); offset < size; offset += kPartSize) {
-			const auto part = data.subspan(
-				offset,
-				std::min(kPartSize, size - offset));
-			result.try_emplace(
-				uint32(offset),
-				reinterpret_cast<const char*>(part.data()),
-				part.size());
-		}
-		return {};
-	}
-	return ParseComplexCachedMap(result, data, maxSize);
+	const auto consumed = tdesktop_streaming_cache_parse(
+		reinterpret_cast<const std::uint8_t*>(data.data()),
+		data.size(),
+		maxSize,
+		&result,
+		StreamingCacheInsertPart);
+	return data.subspan(consumed);
 }
 
 ParsedCacheEntry ParseCacheEntry(
@@ -154,21 +193,6 @@ ParsedCacheEntry ParseCacheEntry(
 	if (!sliceNumber && ComputeIsGoodHeader(size, result.parts)) {
 		result.included = PartsMap();
 		ParseCachedMap(*result.included, remaining, MaxSliceSize(1, size));
-	}
-	return result;
-}
-
-template <typename Range> // Range::value_type is Pair<int, QByteArray>
-uint32 FindNotLoadedStart(Range &&parts, uint32 offset) {
-	auto result = offset;
-	for (const auto &part : parts) {
-		const auto partStart = part.first;
-		const auto partEnd = partStart + part.second.size();
-		if (partStart <= result && partEnd >= result) {
-			result = partEnd;
-		} else {
-			break;
-		}
 	}
 	return result;
 }
@@ -274,69 +298,26 @@ auto Reader::Slice::prepareFill(
 		uint32 till) -> PrepareFillResult {
 	auto result = PrepareFillResult();
 
-	result.ready = false;
-	const auto fromOffset = (from / kPartSize) * kPartSize;
-	const auto tillPart = (till + kPartSize - 1) / kPartSize;
-	const auto preloadTillOffset = (tillPart + kPreloadPartsAhead)
-		* kPartSize;
-
-	const auto after = ranges::upper_bound(
-		parts,
+	const auto views = CachePartViews(parts);
+	auto requests = std::array<std::uint32_t, kLoadFromRemoteMax>();
+	requests.fill(std::uint32_t(-1));
+	const auto plan = tdesktop_streaming_cache_plan_fill(
+		views.data(),
+		views.size(),
 		from,
-		ranges::less(),
-		&PartsMap::value_type::first);
-	if (after == begin(parts)) {
-		result.offsetsFromLoader = offsetsFromLoader(
-			fromOffset,
-			preloadTillOffset);
-		return result;
-	}
-
-	const auto start = after - 1;
-	const auto finish = ranges::lower_bound(
-		start,
-		end(parts),
 		till,
-		ranges::less(),
-		&PartsMap::value_type::first);
-	const auto haveTill = FindNotLoadedStart(
-		ranges::make_subrange(start, finish),
-		fromOffset);
-	if (haveTill < till) {
-		result.offsetsFromLoader = offsetsFromLoader(
-			haveTill,
-			preloadTillOffset);
-		return result;
+		requests.data(),
+		requests.size());
+	result.ready = (plan.ready != 0);
+	if (result.ready) {
+		result.start = begin(parts) + std::ptrdiff_t(plan.start);
+		result.finish = begin(parts) + std::ptrdiff_t(plan.finish);
 	}
-	result.ready = true;
-	result.start = start;
-	result.finish = finish;
-	result.offsetsFromLoader = offsetsFromLoader(
-		tillPart * kPartSize,
-		preloadTillOffset);
-	return result;
-}
-
-auto Reader::Slice::offsetsFromLoader(uint32 from, uint32 till) const
--> StackIntVector<Reader::kLoadFromRemoteMax> {
-	auto result = StackIntVector<kLoadFromRemoteMax>();
-
-	const auto after = ranges::upper_bound(
-		parts,
-		from,
-		ranges::less(),
-		&PartsMap::value_type::first);
-	auto check = (after == begin(parts)) ? after : (after - 1);
-	const auto end = parts.end();
-	for (auto offset = from; offset != till; offset += kPartSize) {
-		while (check != end && check->first < offset) {
-			++check;
-		}
-		if (check != end && check->first == offset) {
-			continue;
-		} else if (!result.add(offset)) {
+	for (const auto offset : requests) {
+		if (offset == std::uint32_t(-1)) {
 			break;
 		}
+		result.offsetsFromLoader.add(offset);
 	}
 	return result;
 }
@@ -769,25 +750,13 @@ Reader::SerializedSlice Reader::Slices::serializeAndUnloadSlice(
 	const auto writeHeaderAndSlice = isGoodHeader() && !sliceNumber;
 
 	auto &slice = sliceNumber ? _data[sliceNumber - 1] : _header;
-	const auto count = slice.parts.size();
-	Assert(count > 0);
+	Assert(!slice.parts.empty());
 
 	auto result = SerializedSlice();
 	result.number = sliceNumber;
 
 	// We always use complex serialization for header + first slice.
-	const auto continuousTill = writeHeaderAndSlice
-		? 0
-		: FindNotLoadedStart(slice.parts, 0);
-	const auto continuous = (continuousTill > slice.parts.back().first);
-	if (continuous) {
-		// All data is continuous.
-		result.data.reserve(count * kPartSize);
-		for (const auto &[offset, part] : slice.parts) {
-			result.data.append(part);
-		}
-	} else {
-		result.data = serializeComplexSlice(slice);
+	if (!SerializeCacheParts(slice.parts, writeHeaderAndSlice, result.data)) {
 		if (writeHeaderAndSlice) {
 			result.data.append(serializeAndUnloadFirstSliceNoHeader());
 		}
@@ -818,10 +787,6 @@ void Reader::Slices::unloadSlice(Slice &slice) const {
 	}
 }
 
-QByteArray Reader::Slices::serializeComplexSlice(const Slice &slice) const {
-	return SerializeComplexPartsMap(slice.parts);
-}
-
 QByteArray Reader::Slices::serializeAndUnloadFirstSliceNoHeader() {
 	Expects(_data[0].flags & Slice::Flag::LoadedFromCache);
 
@@ -829,7 +794,7 @@ QByteArray Reader::Slices::serializeAndUnloadFirstSliceNoHeader() {
 	for (const auto &[offset, part] : _header.parts) {
 		slice.parts.erase(offset);
 	}
-	auto result = serializeComplexSlice(slice);
+	auto result = SerializeComplexPartsMap(slice.parts);
 	unloadSlice(slice);
 	return result;
 }
@@ -1424,21 +1389,7 @@ Reader::~Reader() {
 QByteArray SerializeComplexPartsMap(
 		const base::flat_map<uint32, QByteArray> &parts) {
 	auto result = QByteArray();
-	const auto count = parts.size();
-	const auto intSize = sizeof(int32);
-	result.reserve(count * kPartSize + 2 * intSize * (count + 1));
-	const auto appendInt = [&](int value) {
-		auto serialized = int32(value);
-		result.append(
-			reinterpret_cast<const char*>(&serialized),
-			intSize);
-	};
-	appendInt(count);
-	for (const auto &[offset, part] : parts) {
-		appendInt(offset);
-		appendInt(part.size());
-		result.append(part);
-	}
+	SerializeCacheParts(parts, true, result);
 	return result;
 }
 

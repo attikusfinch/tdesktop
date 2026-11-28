@@ -8,12 +8,22 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "countries/countries_instance.h"
 
 #include "base/qt/qt_common_adapters.h"
-#include "base/qt/qt_string_view.h"
+#include "countries/countries_phones_bridge.h"
+
+#include <cstring>
+#include <limits>
 
 namespace Countries {
 namespace {
 
 auto SingleInstance = CountriesInstance();
+
+details::PhoneText PhoneView(const QString &text) {
+	return {
+		reinterpret_cast<const char16_t*>(text.constData()),
+		std::size_t(text.size()),
+	};
+}
 
 const std::array<Info, 231> FallbackList = { {
 	{ "Andorra", "AD", "", { CallingCodeInfo{ "376", {}, { "XX XX XX" } } }, false },
@@ -263,6 +273,7 @@ const std::vector<Info> &CountriesInstance::list() const {
 
 void CountriesInstance::setList(std::vector<Info> &&infos) {
 	_list = std::move(infos);
+	_phoneData.reset();
 	_byCode.clear();
 	_byISO2.clear();
 	_updated.fire({});
@@ -290,16 +301,65 @@ const CountriesInstance::Map &CountriesInstance::byISO2() const {
 	return _byISO2;
 }
 
-QString CountriesInstance::validPhoneCode(QString fullCode) const {
-	const auto &listByCode = byCode();
-	while (fullCode.length()) {
-		const auto i = listByCode.constFind(fullCode);
-		if (i != listByCode.cend()) {
-			return fullCode;
+const PhoneData *CountriesInstance::phoneData() const {
+	if (!_phoneData) {
+		struct CodeViews {
+			std::vector<details::PhoneText> prefixes;
+			std::vector<std::vector<std::uint8_t>> classes;
+			std::vector<details::PhonePattern> patterns;
+		};
+		auto storage = std::vector<CodeViews>();
+		auto rows = std::vector<details::PhoneCode>();
+		const auto &countries = list();
+		for (auto i = std::size_t(0); i != countries.size(); ++i) {
+			const auto &codes = countries[i].codes;
+			for (auto j = std::size_t(0); j != codes.size(); ++j) {
+				const auto &code = codes[j];
+				auto &views = storage.emplace_back();
+				for (const auto &prefix : code.prefixes) {
+					views.prefixes.push_back(PhoneView(prefix));
+				}
+				// Classify pattern code units using the active Qt Unicode tables.
+				for (const auto &pattern : code.patterns) {
+					auto &classes = views.classes.emplace_back();
+					classes.reserve(pattern.size());
+					for (const auto unit : pattern) {
+						classes.push_back(unit.isDigit()
+							? details::kPatternDigit
+							: unit.isSpace()
+							? details::kPatternSpace
+							: 0);
+					}
+					views.patterns.push_back({
+						.text = PhoneView(pattern),
+						.classes = classes.data(),
+					});
+				}
+				rows.push_back({
+					.code = PhoneView(code.callingCode),
+					.prefixes = views.prefixes.data(),
+					.prefixCount = views.prefixes.size(),
+					.patterns = views.patterns.data(),
+					.patternCount = views.patterns.size(),
+					.countryIndex = i,
+					.codeIndex = j,
+				});
+			}
 		}
-		fullCode.chop(1);
+		_phoneData = std::shared_ptr<const PhoneData>(
+			details::td_country_phones_create(rows.data(), rows.size()),
+			details::td_country_phones_destroy);
 	}
-	return QString();
+	return _phoneData.get();
+}
+
+QString CountriesInstance::validPhoneCode(QString fullCode) const {
+	auto size = std::size_t(0);
+	const auto country = details::td_country_phones_lookup(
+		phoneData(), PhoneView(fullCode), 0, &size);
+	return (country == std::numeric_limits<std::size_t>::max())
+		? QString()
+		: fullCode.left(qsizetype(size));
 }
 
 QString CountriesInstance::countryNameByISO2(
@@ -315,10 +375,12 @@ QString CountriesInstance::countryNameByISO2(
 }
 
 QString CountriesInstance::countryISO2ByPhone(const QString &phone) const {
-	const auto &listByCode = byCode();
-	const auto code = validPhoneCode(phone);
-	const auto i = listByCode.find(code);
-	return (i != listByCode.cend()) ? (*i)->iso2 : QString();
+	auto size = std::size_t(0);
+	const auto country = details::td_country_phones_lookup(
+		phoneData(), PhoneView(phone), 1, &size);
+	return (country == std::numeric_limits<std::size_t>::max())
+		? QString()
+		: list()[country].iso2;
 }
 
 QString CountriesInstance::flagEmojiByISO2(const QString &iso) const {
@@ -339,178 +401,56 @@ QString CountriesInstance::flagEmojiByISO2(const QString &iso) const {
 }
 
 FormatResult CountriesInstance::format(FormatArgs args) const {
-	// Ported from TDLib.
 	if (args.phone.isEmpty()) {
 		return FormatResult();
 	}
-	const auto &phoneNumber = args.phone;
-
-	auto bestCountryPtr = (const Info*)nullptr;
-	auto bestCallingCodePtr = (const CallingCodeInfo*)nullptr;
-	auto bestLength = size_t(0);
-	[[maybe_unused]] auto isPrefix = false;
-	for (const auto &country : list()) {
-		for (auto &callingCode : country.codes) {
-			if (phoneNumber.startsWith(callingCode.callingCode)) {
-				const auto codeSize = callingCode.callingCode.size();
-				for (const auto &prefix : callingCode.prefixes) {
-					if (prefix.startsWith(base::StringViewMid(phoneNumber, codeSize))) {
-						isPrefix = true;
-					}
-					if ((codeSize + prefix.size()) > bestLength &&
-							base::StringViewMid(phoneNumber, codeSize).startsWith(prefix)) {
-						bestCountryPtr = &country;
-						bestCallingCodePtr = &callingCode;
-						bestLength = codeSize + prefix.size();
-					}
-				}
-			}
-			if (callingCode.callingCode.startsWith(phoneNumber)) {
-				isPrefix = true;
-			}
-		}
-	}
-	if (bestCountryPtr == nullptr) {
-		return FormatResult{ .formatted = phoneNumber };
-	}
-	if (args.onlyCode) {
-		return FormatResult{ .code = bestCallingCodePtr->callingCode };
-	}
-
-	const auto codeSize = int(bestCallingCodePtr->callingCode.size());
-
-	if (args.onlyGroups && args.incomplete) {
-		auto initialGroups = args.skipCode
-			? QVector<int>()
-			: QVector<int>{ codeSize };
-		auto initialGroupsSize = 0;
-		if (bestCallingCodePtr->patterns.empty()) {
-			return FormatResult{ .groups = std::move(initialGroups) };
-		}
-		auto bestGroups = initialGroups;
-		auto bestGroupsSize = initialGroupsSize;
-		auto bestPatternMaxMatches = -1;
-		for (const auto &pattern : bestCallingCodePtr->patterns) {
-			auto groups = initialGroups;
-			auto groupSize = initialGroupsSize;
-			auto lastSpacesCount = 0;
-			auto maxMatchedDigits = 0;
-			auto isNotBestPattern = false;
-			for (auto i = 0; i < pattern.size(); i++) {
-				const auto c = pattern.at(i);
-				if (c.isDigit()) {
-					const auto n = (i - lastSpacesCount) + codeSize;
-					if (n < phoneNumber.size()) {
-						if (phoneNumber.at(n) == c) {
-							maxMatchedDigits++;
-						} else {
-							isNotBestPattern = true;
-						}
-					} else {
-						isNotBestPattern = true;
-					}
-				}
-				if (c.isSpace()) {
-					groups.push_back(base::take(groupSize));
-					lastSpacesCount++;
-				} else {
-					groupSize++;
-				}
-			}
-			if (maxMatchedDigits > bestPatternMaxMatches) {
-				bestPatternMaxMatches = isNotBestPattern
-					? -1
-					: maxMatchedDigits;
-				bestGroups = std::move(groups);
-				bestGroupsSize = groupSize;
-			}
-		}
-		if (bestGroupsSize) {
-			bestGroups.push_back(base::take(bestGroupsSize));
-		}
-		return FormatResult{ .groups = std::move(bestGroups) };
-	}
-
-	const auto formattedPart = phoneNumber.mid(codeSize);
-	auto formattedResult = formattedPart;
-	auto groups = QVector<int>();
-	auto maxMatchedDigits = size_t(0);
-	for (auto &pattern : bestCallingCodePtr->patterns) {
-		auto resultGroups = QVector<int>();
-		auto result = QString();
-		auto currentPatternPos = int(0);
-		auto isFailedMatch = false;
-		auto matchedDigits = size_t(0);
-		auto groupSize = 0;
-		for (const auto &c : formattedPart) {
-			while ((currentPatternPos < pattern.size())
-				&& (pattern[currentPatternPos] != 'X')
-				&& !pattern[currentPatternPos].isDigit()) {
-				if (args.onlyGroups) {
-					resultGroups.push_back(groupSize);
-					groupSize = 0;
-				} else {
-					result += pattern[currentPatternPos];
-				}
-				currentPatternPos++;
-			}
-			// Don't add an extra space to the end.
-			// if (!args.onlyGroups && (currentPatternPos == pattern.size())) {
-			// 	result += ' ';
-			// }
-			if ((currentPatternPos >= pattern.size())
-				|| (pattern[currentPatternPos] == 'X')) {
-				currentPatternPos++;
-				if (args.onlyGroups) {
-					groupSize++;
-				} else {
-					result += c;
-				}
-			} else {
-				if (c == pattern[currentPatternPos]) {
-					matchedDigits++;
-					currentPatternPos++;
-					if (args.onlyGroups) {
-						groupSize++;
-					} else {
-						result += c;
-					}
-				} else {
-					isFailedMatch = true;
-					break;
-				}
-			}
-		}
-		if (groupSize) {
-			resultGroups.push_back(groupSize);
-		}
-		if (!isFailedMatch && matchedDigits >= maxMatchedDigits) {
-			maxMatchedDigits = matchedDigits;
-			if (args.onlyGroups) {
-				groups = std::move(resultGroups);
-			} else {
-				formattedResult = std::move(result);
-			}
-		}
-	}
-
-	if (!args.skipCode) {
-		if (args.onlyGroups) {
-			groups.push_front(codeSize);
-		} else {
-			formattedResult = '+'
-				+ bestCallingCodePtr->callingCode
-				+ ' '
-				+ std::move(formattedResult);
-		}
-	}
-
-	return FormatResult{
-		.formatted = (args.onlyGroups
-			? QString()
-			: std::move(formattedResult)),
-		.groups = std::move(groups),
+	struct Context {
+		const std::vector<Info> &countries;
+		const FormatArgs &args;
+		FormatResult result;
 	};
+	auto context = Context{ list(), args, { .formatted = args.phone } };
+	const auto flags = std::uint8_t(
+		(args.onlyGroups ? details::kOnlyGroups : 0)
+		| (args.skipCode ? details::kSkipCode : 0)
+		| (args.incomplete ? details::kIncomplete : 0)
+		| (args.onlyCode ? details::kOnlyCode : 0));
+	details::td_country_phones_format(
+		phoneData(),
+		PhoneView(args.phone),
+		flags,
+		&context,
+		[](
+				void *opaque,
+				std::size_t countryIndex,
+				std::size_t codeIndex,
+				const char16_t *formatted,
+				std::size_t formattedSize,
+				const std::int32_t *groups,
+				std::size_t groupCount) {
+			auto &context = *static_cast<Context*>(opaque);
+			auto &result = context.result;
+			result = FormatResult();
+			const auto &args = context.args;
+			const auto &code = context.countries[countryIndex].codes[codeIndex];
+			if (args.onlyCode) {
+				result.code = code.callingCode;
+			} else if (args.onlyGroups) {
+				result.groups.reserve(qsizetype(groupCount));
+				for (auto i = std::size_t(0); i != groupCount; ++i) {
+					result.groups.push_back(groups[i]);
+				}
+			} else if (!formatted) {
+				result.formatted = args.phone.mid(code.callingCode.size());
+			} else if (formattedSize) {
+				result.formatted.resize(qsizetype(formattedSize));
+				std::memcpy(
+					result.formatted.data(),
+					formatted,
+					formattedSize * sizeof(char16_t));
+			}
+		});
+	return std::move(context.result);
 }
 
 rpl::producer<> CountriesInstance::updated() const {

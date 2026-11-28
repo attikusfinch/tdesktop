@@ -8,7 +8,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #pragma once
 
+#include <memory>
+
 namespace Countries {
+
+struct PhoneData;
 
 struct CallingCodeInfo {
 	QString callingCode;
@@ -66,6 +70,9 @@ public:
 	[[nodiscard]] rpl::producer<> updated() const;
 
 private:
+	[[nodiscard]] const PhoneData *phoneData() const;
+
+	mutable std::shared_ptr<const PhoneData> _phoneData;
 	mutable std::vector<Info> _list;
 
 	mutable Map _byCode;

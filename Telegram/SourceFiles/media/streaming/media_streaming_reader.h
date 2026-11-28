@@ -136,11 +136,6 @@ private:
 		void addPart(uint32 offset, QByteArray bytes);
 		PrepareFillResult prepareFill(uint32 from, uint32 till);
 
-		// Get up to kLoadFromRemoteMax not loaded parts in from-till range.
-		StackIntVector<kLoadFromRemoteMax> offsetsFromLoader(
-			uint32 from,
-			uint32 till) const;
-
 		PartsMap parts;
 		Flags flags;
 
@@ -185,8 +180,6 @@ private:
 		[[nodiscard]] SerializedSlice serializeAndUnloadSlice(
 			int sliceNumber);
 		[[nodiscard]] SerializedSlice serializeAndUnloadUnused();
-		[[nodiscard]] QByteArray serializeComplexSlice(
-			const Slice &slice) const;
 		[[nodiscard]] QByteArray serializeAndUnloadFirstSliceNoHeader();
 		void markSliceUsed(int sliceIndex);
 		[[nodiscard]] bool computeIsGoodHeader() const;

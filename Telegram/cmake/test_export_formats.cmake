@@ -18,6 +18,7 @@ PRIVATE
     core/utils.h
     countries/countries_instance.cpp
     countries/countries_instance.h
+    countries/countries_phones_bridge.h
     data/data_birthday.cpp
     data/data_birthday.h
     data/data_location.cpp

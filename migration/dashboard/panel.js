@@ -99,7 +99,7 @@ function renderProject(project) {
     return row;
   }));
   $("target").hidden = !project.target;
-  $("target").textContent = project.target ? project.target+". Цель партии." : "";
+  $("target").textContent = project.target ? project.target+"." : "";
   $("pilotEvidence").textContent = project.pilotVerified && project.pilot
     ? project.pilot+" · штатный тест пройден, клиент слинкован."
     : project.pilot || "Сведения о пилоте недоступны.";
