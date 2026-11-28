@@ -27,6 +27,7 @@ PRIVATE
     lang/lang_text_entity.cpp
     lang/lang_text_entity.h
     lang/lang_values.h
+    lang/lang_values_runtime_rust.h
 )
 
 target_include_directories(td_lang

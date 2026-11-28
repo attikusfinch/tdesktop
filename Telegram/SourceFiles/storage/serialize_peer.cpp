@@ -13,194 +13,291 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_user.h"
 #include "main/main_session.h"
 #include "storage/serialize_common.h"
+#include "storage/serialize_peer_rust.h"
 #include "ui/image/image.h"
 #include "ui/text/format_values.h" // Ui::FormatPhone
+
+#include <array>
 
 namespace Serialize {
 namespace {
 
-constexpr auto kModernImageLocationTag = std::numeric_limits<qint32>::min();
-constexpr auto kVersionTag = uint64(0x77FF'FFFF'FFFF'FFFFULL);
-constexpr auto kVersion = 3;
+using namespace PeerCodec;
+
+struct Fields {
+	QDataStream *stream = nullptr;
+	int appVersion = 0;
+	bool peek = false;
+	PeerId peerId = {};
+	std::optional<ImageLocation> image;
+	const ImageLocation *imageToWrite = nullptr;
+	quint64 id = {};
+	quint64 versionTag = {};
+	qint32 version = {};
+	quint64 photoId = {};
+	qint32 photoVideo = {};
+	QString first = {};
+	QString last = {};
+	QString phone = {};
+	QString username = {};
+	quint64 access = {};
+	quint32 flags = {};
+	QString placeholder = {};
+	quint32 lastseen = {};
+	qint32 contact = {};
+	qint32 botVersion = {};
+	qint32 guest = {};
+	QString name = {};
+	qint32 count = {};
+	qint32 date = {};
+	qint32 bodyVersion = {};
+	qint32 creatorLow = {};
+	qint32 creatorHigh = {};
+	qint32 oldForbidden = {};
+	QString invite = {};
+	qint32 width = {};
+	qint32 height = {};
+	qint32 dc = {};
+	quint64 volume = {};
+	qint32 local = {};
+	quint64 secret = {};
+	QByteArray reference = {};
+	QByteArray imageBytes = {};
+};
+
+template <typename T>
+std::uint64_t Read(QDataStream &stream, T &value) {
+	stream >> value;
+	if constexpr (sizeof(T) == sizeof(quint64)) {
+		return std::uint64_t(value);
+	} else {
+		return quint32(value);
+	}
+}
+
+template <typename T>
+std::uint64_t ReadValue(QDataStream &stream, T &value) {
+	stream >> value;
+	return 0;
+}
+
+std::uint64_t ReadField(void *context, Field field, std::uint64_t) {
+	auto &f = *static_cast<Fields*>(context);
+	auto &stream = *f.stream;
+	switch (field) {
+	case Field::Id: return Read(stream, f.id);
+	case Field::VersionTag:
+		f.photoId = Read(stream, f.versionTag);
+		return f.versionTag;
+	case Field::ValidId:
+		f.peerId = DeserializePeerId(f.id);
+		if (f.peek) {
+			DEBUG_LOG(("peekUserPhone.id: %1").arg(f.peerId.value));
+		}
+		return f.peerId && (!f.peek || peerIsUser(f.peerId));
+	case Field::Image:
+		f.image = readImageLocation(f.appVersion, stream);
+		return f.image.has_value();
+	case Field::Version: return Read(stream, f.version);
+	case Field::PhotoId: return Read(stream, f.photoId);
+	case Field::PhotoVideo: return Read(stream, f.photoVideo);
+	case Field::First: return ReadValue(stream, f.first);
+	case Field::Last: return ReadValue(stream, f.last);
+	case Field::Phone: return ReadValue(stream, f.phone);
+	case Field::Username: return ReadValue(stream, f.username);
+	case Field::Access: return Read(stream, f.access);
+	case Field::Flags: return Read(stream, f.flags);
+	case Field::Placeholder: return ReadValue(stream, f.placeholder);
+	case Field::Lastseen: return Read(stream, f.lastseen);
+	case Field::Contact: return Read(stream, f.contact);
+	case Field::BotVersion: return Read(stream, f.botVersion);
+	case Field::Guest: return Read(stream, f.guest);
+	case Field::Name: return ReadValue(stream, f.name);
+	case Field::Count: return Read(stream, f.count);
+	case Field::Date: return Read(stream, f.date);
+	case Field::BodyVersion: return Read(stream, f.bodyVersion);
+	case Field::CreatorLow: return Read(stream, f.creatorLow);
+	case Field::CreatorHigh: return Read(stream, f.creatorHigh);
+	case Field::OldForbidden: return Read(stream, f.oldForbidden);
+	case Field::Invite: return ReadValue(stream, f.invite);
+	case Field::Width: return Read(stream, f.width);
+	case Field::Height: return Read(stream, f.height);
+	case Field::Dc: return Read(stream, f.dc);
+	case Field::Volume: return Read(stream, f.volume);
+	case Field::Local: return Read(stream, f.local);
+	case Field::Secret: return Read(stream, f.secret);
+	case Field::Reference: return ReadValue(stream, f.reference);
+	case Field::ImageBytes: return ReadValue(stream, f.imageBytes);
+	case Field::Status: return stream.status() == QDataStream::Ok;
+	case Field::ImageTag: break;
+	}
+	return 0;
+}
+
+template <typename T>
+std::uint64_t Write(QDataStream *stream, const T &value) {
+	*stream << value;
+	return 0;
+}
+
+std::uint64_t Write(QDataStream *stream, const QString &value) {
+	if (!stream) {
+		return stringSize(value);
+	}
+	*stream << value;
+	return 0;
+}
+
+std::uint64_t WriteField(void *context, Field field, std::uint64_t value) {
+	const auto &f = *static_cast<const Fields*>(context);
+	const auto stream = f.stream;
+	switch (field) {
+	case Field::Image:
+		if (!stream) {
+			return imageLocationSize(*f.imageToWrite);
+		}
+		writeImageLocation(*stream, *f.imageToWrite);
+		return 0;
+	case Field::ImageTag: return Write(stream, qint32(quint32(value)));
+	case Field::ImageBytes: return Write(stream, f.imageToWrite->serialize());
+	case Field::Id: return Write(stream, f.id);
+	case Field::VersionTag: return Write(stream, quint64(value));
+	case Field::Version: return Write(stream, qint32(value));
+	case Field::PhotoId: return Write(stream, f.photoId);
+	case Field::PhotoVideo: return Write(stream, f.photoVideo);
+	case Field::First: return Write(stream, f.first);
+	case Field::Last: return Write(stream, f.last);
+	case Field::Phone: return Write(stream, f.phone);
+	case Field::Username: return Write(stream, f.username);
+	case Field::Access: return Write(stream, f.access);
+	case Field::Flags: return Write(stream, f.flags);
+	case Field::Placeholder: return Write(stream, f.placeholder);
+	case Field::Lastseen: return Write(stream, f.lastseen);
+	case Field::Contact: return Write(stream, f.contact);
+	case Field::BotVersion: return Write(stream, f.botVersion);
+	case Field::Guest: return Write(stream, f.guest);
+	case Field::Name: return Write(stream, f.name);
+	case Field::Count: return Write(stream, f.count);
+	case Field::Date: return Write(stream, f.date);
+	case Field::BodyVersion: return Write(stream, f.bodyVersion);
+	case Field::CreatorLow: return Write(stream, qint32(value));
+	case Field::CreatorHigh: return Write(stream, qint32(value));
+	case Field::OldForbidden: return Write(stream, qint32(value));
+	case Field::Invite: return Write(stream, f.invite);
+	default: return 0;
+	}
+}
+
+uint32 WriteOrSize(QDataStream *stream, not_null<PeerData*> peer) {
+	auto f = Fields();
+	f.stream = stream;
+	f.id = SerializePeerId(peer->id);
+	f.photoId = peer->userpicPhotoId();
+	const auto image = peer->userpicLocation();
+	f.imageToWrite = &image;
+	f.photoVideo = peer->userpicHasVideo() ? 1 : 0;
+	auto kind = Kind::Unknown;
+	auto creator = uint64(0);
+	if (const auto user = peer->asUser()) {
+		kind = Kind::User;
+		f.first = user->firstName;
+		f.last = user->lastName;
+		f.phone = user->phone();
+		f.username = user->username();
+		f.access = user->accessHash();
+		f.flags = quint32(user->flags());
+		f.placeholder = user->isBot()
+			? user->botInfo->inlinePlaceholder
+			: QString();
+		f.lastseen = user->lastseen().serialize();
+		f.contact = user->isContact() ? 1 : 0;
+		f.botVersion = user->isBot() ? user->botInfo->version : -1;
+		f.guest = user->isBot() && user->botInfo
+			&& user->botInfo->supportsGuestChat;
+	} else if (const auto chat = peer->asChat()) {
+		kind = Kind::Chat;
+		f.name = chat->name();
+		f.count = chat->count;
+		f.date = chat->date;
+		f.bodyVersion = chat->version();
+		creator = chat->creator.bare;
+		f.flags = quint32(chat->flags());
+		f.invite = chat->inviteLink();
+	} else if (const auto channel = peer->asChannel()) {
+		kind = Kind::Channel;
+		f.name = channel->name();
+		f.access = channel->accessHash();
+		f.date = channel->date;
+		f.flags = quint32(channel->flags());
+		f.invite = channel->inviteLink();
+	}
+	return tdesktop_storage_peer_write_or_size(
+		&f, WriteField, kind, creator, !stream);
+}
+
+template <typename Saved, typename Flag>
+constexpr FlagMapping MapFlag(Saved saved, Flag current) {
+	return { std::uint64_t(saved), std::uint64_t(current) };
+}
 
 } // namespace
 
-std::optional<StorageImageLocation> readLegacyStorageImageLocationOrTag(
-		int streamAppVersion,
-		QDataStream &stream) {
-	qint32 width, height, dc, local;
-	quint64 volume, secret;
-	QByteArray fileReference;
-	stream >> width;
-	if (width == kModernImageLocationTag) {
-		return std::nullopt;
-	}
-	stream >> height >> dc >> volume >> local >> secret;
-	if (streamAppVersion >= 1003013) {
-		stream >> fileReference;
-	}
-	if (stream.status() != QDataStream::Ok) {
-		return std::nullopt;
-	}
-	return StorageImageLocation(
-		StorageFileLocation(
-			dc,
-			UserId(0), // self
-			MTP_inputFileLocation(
-				MTP_long(volume),
-				MTP_int(local),
-				MTP_long(secret),
-				MTP_bytes(fileReference))),
-		width,
-		height);
-}
-
 int imageLocationSize(const ImageLocation &location) {
-	// Modern image location tag + (size + content) of the serialization.
-	return sizeof(qint32) * 2 + location.serializeSize();
+	return tdesktop_storage_peer_image_size(location.serializeSize());
 }
 
 void writeImageLocation(QDataStream &stream, const ImageLocation &location) {
-	stream << kModernImageLocationTag << location.serialize();
+	auto fields = Fields();
+	fields.stream = &stream;
+	fields.imageToWrite = &location;
+	tdesktop_storage_peer_write_image(&fields, WriteField);
 }
 
 std::optional<ImageLocation> readImageLocation(
 		int streamAppVersion,
 		QDataStream &stream) {
-	const auto legacy = readLegacyStorageImageLocationOrTag(
-		streamAppVersion,
-		stream);
-	if (legacy) {
+	auto f = Fields();
+	f.stream = &stream;
+	const auto format = tdesktop_storage_peer_read_image(
+		&f, ReadField, streamAppVersion);
+	if (format == ImageFormat::Legacy) {
 		return ImageLocation(
-			DownloadLocation{ legacy->file() },
-			legacy->width(),
-			legacy->height());
+			DownloadLocation{ StorageFileLocation(
+				f.dc,
+				UserId(0), // self
+				MTP_inputFileLocation(
+					MTP_long(f.volume),
+					MTP_int(f.local),
+					MTP_long(f.secret),
+					MTP_bytes(f.reference))) },
+			f.width,
+			f.height);
+	} else if (format == ImageFormat::Modern) {
+		return ImageLocation::FromSerialized(f.imageBytes);
 	}
-	auto serialized = QByteArray();
-	stream >> serialized;
-	return (stream.status() == QDataStream::Ok)
-		? ImageLocation::FromSerialized(serialized)
-		: std::nullopt;
+	return std::nullopt;
 }
 
 uint32 peerSize(not_null<PeerData*> peer) {
-	uint32 result = sizeof(quint64) // id
-		+ sizeof(quint64) // version tag
-		+ sizeof(qint32) // version
-		+ sizeof(quint64) // userpic photo id
-		+ imageLocationSize(peer->userpicLocation())
-		+ sizeof(qint32); // userpic has video
-	if (const auto user = peer->asUser()) {
-		const auto botInlinePlaceholder = user->isBot()
-			? user->botInfo->inlinePlaceholder
-			: QString();
-		result += stringSize(user->firstName)
-			+ stringSize(user->lastName)
-			+ stringSize(user->phone())
-			+ stringSize(user->username())
-			+ sizeof(quint64) // access
-			+ sizeof(qint32) // flags
-			+ stringSize(botInlinePlaceholder)
-			+ sizeof(quint32) // lastseen
-			+ sizeof(qint32) // contact
-			+ sizeof(qint32) // botInfoVersion
-			+ sizeof(qint32); // supportsGuestChat
-	} else if (const auto chat = peer->asChat()) {
-		result += stringSize(chat->name())
-			+ sizeof(qint32) // count
-			+ sizeof(qint32) // date
-			+ sizeof(qint32) // version
-			+ sizeof(qint32) // creator id 1
-			+ sizeof(qint32) // creator id 2
-			+ sizeof(quint32) // flags
-			+ stringSize(chat->inviteLink());
-	} else if (const auto channel = peer->asChannel()) {
-		result += stringSize(channel->name())
-			+ sizeof(quint64) // access
-			+ sizeof(qint32) // date
-			+ sizeof(qint32) // version
-			+ sizeof(qint32) // old forbidden
-			+ sizeof(quint32) // flags
-			+ stringSize(channel->inviteLink());
-	}
-	return result;
+	return WriteOrSize(nullptr, peer);
 }
 
 void writePeer(QDataStream &stream, not_null<PeerData*> peer) {
-	stream
-		<< SerializePeerId(peer->id)
-		<< quint64(kVersionTag)
-		<< qint32(kVersion)
-		<< quint64(peer->userpicPhotoId());
-	writeImageLocation(stream, peer->userpicLocation());
-	stream << qint32(peer->userpicHasVideo() ? 1 : 0);
-	if (const auto user = peer->asUser()) {
-		const auto botInlinePlaceholder = user->isBot()
-			? user->botInfo->inlinePlaceholder
-			: QString();
-		stream
-			<< user->firstName
-			<< user->lastName
-			<< user->phone()
-			<< user->username()
-			<< quint64(user->accessHash())
-			<< qint32(user->flags())
-			<< botInlinePlaceholder
-			<< quint32(user->lastseen().serialize())
-			<< qint32(user->isContact() ? 1 : 0)
-			<< qint32(user->isBot() ? user->botInfo->version : -1)
-			<< qint32(user->isBot()
-				&& user->botInfo
-				&& user->botInfo->supportsGuestChat);
-	} else if (const auto chat = peer->asChat()) {
-		auto field1 = qint32(uint32(chat->creator.bare & 0xFFFFFFFFULL));
-		auto field2 = qint32(uint32(chat->creator.bare >> 32) << 8);
-		stream
-			<< chat->name()
-			<< qint32(chat->count)
-			<< qint32(chat->date)
-			<< qint32(chat->version())
-			<< field1
-			<< field2
-			<< quint32(chat->flags())
-			<< chat->inviteLink();
-	} else if (const auto channel = peer->asChannel()) {
-		stream
-			<< channel->name()
-			<< quint64(channel->accessHash())
-			<< qint32(channel->date)
-			<< qint32(0) // legacy - version
-			<< qint32(0)
-			<< quint32(channel->flags())
-			<< channel->inviteLink();
-	}
+	WriteOrSize(&stream, peer);
 }
 
 PeerData *readPeer(
 		not_null<Main::Session*> session,
 		int streamAppVersion,
 		QDataStream &stream) {
-	quint64 peerIdSerialized = 0, versionTag = 0, photoId = 0;
-	qint32 version = 0, photoHasVideo = 0;
-	stream >> peerIdSerialized >> versionTag;
-	const auto peerId = DeserializePeerId(peerIdSerialized);
-	if (!peerId) {
+	auto f = Fields();
+	f.stream = &stream;
+	f.appVersion = streamAppVersion;
+	if (!tdesktop_storage_peer_read_header(&f, ReadField)) {
 		return nullptr;
 	}
-	if (versionTag == kVersionTag) {
-		stream >> version >> photoId;
-	} else {
-		photoId = versionTag;
-	}
-
-	const auto userpic = readImageLocation(streamAppVersion, stream);
+	const auto peerId = f.peerId;
 	auto userpicAccessHash = uint64(0);
-	if (!userpic) {
-		return nullptr;
-	}
-	if (version > 0) {
-		stream >> photoHasVideo;
-	}
 
 	const auto selfId = session->userPeerId();
 	const auto loaded = (peerId == selfId)
@@ -212,246 +309,162 @@ PeerData *readPeer(
 		result->setLoadedStatus(PeerData::LoadedStatus::Normal);
 	}
 	if (const auto user = result->asUser()) {
-		QString first, last, phone, username, inlinePlaceholder;
-		quint64 access;
-		qint32 flags = 0, contact, botInfoVersion, supportsGuestChat = 0;
-		quint32 lastseen;
-		stream >> first >> last >> phone >> username >> access;
-		if (streamAppVersion >= 9012) {
-			stream >> flags;
-		}
-		if (streamAppVersion >= 9016) {
-			stream >> inlinePlaceholder;
-		}
-		stream >> lastseen >> contact >> botInfoVersion;
-		if (version > 2) {
-			stream >> supportsGuestChat;
-		}
-
-		userpicAccessHash = access;
+		const auto modernLastseen = tdesktop_storage_peer_read_body(
+			&f, ReadField, Kind::User, streamAppVersion, f.version);
+		userpicAccessHash = f.access;
 
 		if (apply) {
 			const auto showPhone = !user->isServiceUser()
 				&& (user->id != selfId)
-				&& (contact <= 0);
-			const auto pname = (showPhone && !phone.isEmpty())
-				? Ui::FormatPhone(phone)
+				&& (f.contact <= 0);
+			const auto pname = (showPhone && !f.phone.isEmpty())
+				? Ui::FormatPhone(f.phone)
 				: QString();
 
-			user->setPhone(phone);
-			user->setName(first, last, pname, username);
-			if (streamAppVersion >= 2008007) {
-				user->setFlags(UserDataFlags::from_raw(flags));
-			} else {
-				using Saved = MTPDuser::Flag;
-				using Flag = UserDataFlag;
-				struct Conversion {
-					Saved saved;
-					Flag flag;
-				};
-				const auto conversions = {
-					Conversion{ Saved::f_deleted, Flag::Deleted },
-					Conversion{ Saved::f_verified, Flag::Verified },
-					Conversion{ Saved::f_scam, Flag::Scam },
-					Conversion{ Saved::f_fake, Flag::Fake },
-					Conversion{ Saved::f_bot_inline_geo, Flag::BotInlineGeo },
-					Conversion{ Saved::f_support, Flag::Support },
-					Conversion{ Saved::f_contact, Flag::Contact },
-					Conversion{ Saved::f_mutual_contact, Flag::MutualContact },
-				};
-				auto flagsMask = Flag() | Flag();
-				auto flagsSet = Flag() | Flag();
-				for (const auto &conversion : conversions) {
-					flagsMask |= conversion.flag;
-					if (flags & int(conversion.saved)) {
-						flagsSet |= conversion.flag;
-					}
-				}
-				user->setFlags((user->flags() & ~flagsMask) | flagsSet);
-			}
-			user->setAccessHash(access);
-			user->updateLastseen((version > 1)
-				? Data::LastseenStatus::FromSerialized(lastseen)
-				: Data::LastseenStatus::FromLegacy(lastseen));
-			user->setIsContact(contact == 1);
-			user->setBotInfoVersion(botInfoVersion);
+			user->setPhone(f.phone);
+			user->setName(f.first, f.last, pname, f.username);
+			using Saved = MTPDuser::Flag;
+			using Flag = UserDataFlag;
+			static constexpr auto kMappings = std::array{
+				MapFlag(Saved::f_deleted, Flag::Deleted),
+				MapFlag(Saved::f_verified, Flag::Verified),
+				MapFlag(Saved::f_scam, Flag::Scam),
+				MapFlag(Saved::f_fake, Flag::Fake),
+				MapFlag(Saved::f_bot_inline_geo, Flag::BotInlineGeo),
+				MapFlag(Saved::f_support, Flag::Support),
+				MapFlag(Saved::f_contact, Flag::Contact),
+				MapFlag(Saved::f_mutual_contact, Flag::MutualContact),
+			};
+			const auto flags = tdesktop_storage_peer_flags(
+				Kind::User,
+				streamAppVersion,
+				f.flags,
+				user->flags().value(),
+				0,
+				0,
+				0,
+				kMappings.data(),
+				kMappings.size());
+			user->setFlags(UserDataFlags::from_raw(uint32(flags)));
+			user->setAccessHash(f.access);
+			user->updateLastseen(modernLastseen
+				? Data::LastseenStatus::FromSerialized(f.lastseen)
+				: Data::LastseenStatus::FromLegacy(f.lastseen));
+			user->setIsContact(f.contact == 1);
+			user->setBotInfoVersion(f.botVersion);
 			if (user->isBot() && user->botInfo) {
-				user->botInfo->supportsGuestChat = (supportsGuestChat == 1);
+				user->botInfo->supportsGuestChat = (f.guest == 1);
 			}
-			if (!inlinePlaceholder.isEmpty() && user->isBot()) {
-				user->botInfo->inlinePlaceholder = inlinePlaceholder;
+			if (!f.placeholder.isEmpty() && user->isBot()) {
+				user->botInfo->inlinePlaceholder = f.placeholder;
 			}
 		}
 	} else if (const auto chat = result->asChat()) {
-		QString name, inviteLink;
-		qint32 count, date, version, field1, field2;
-		quint32 flags;
-		stream
-			>> name
-			>> count
-			>> date
-			>> version
-			>> field1
-			>> field2
-			>> flags
-			>> inviteLink;
+		tdesktop_storage_peer_read_body(
+			&f, ReadField, Kind::Chat, streamAppVersion, f.version);
 		if (apply) {
-			const auto creator = UserId(
-				BareId(uint32(field1)) | (BareId(uint32(field2) >> 8) << 32));
-			chat->setName(name);
-			chat->count = count;
-			chat->date = date;
+			const auto creator = UserId(tdesktop_storage_peer_creator(
+				uint32(f.creatorLow), uint32(f.creatorHigh)));
+			chat->setName(f.name);
+			chat->count = f.count;
+			chat->date = f.date;
 
 			// We don't save participants, admin status and banned rights.
 			// So we don't restore the version field, info is still unknown.
 			chat->setVersion(0);
 
-			if (streamAppVersion >= 2008007) {
-				chat->setFlags(ChatDataFlags::from_raw(flags));
-			} else {
-				const auto oldForbidden = ((uint32(field2) & 0xFF) == 1);
-
-				using Saved = MTPDchat::Flag;
-				using Flag = ChatDataFlag;
-				struct Conversion {
-					Saved saved;
-					Flag flag;
-				};
-				const auto conversions = {
-					Conversion{ Saved::f_left, Flag::Left },
-					Conversion{ Saved::f_creator, Flag::Creator },
-					Conversion{ Saved::f_deactivated, Flag::Deactivated },
-					Conversion{ Saved(1U << 31), Flag::Forbidden },
-					Conversion{ Saved::f_call_active, Flag::CallActive },
-					Conversion{ Saved::f_call_not_empty, Flag::CallNotEmpty },
-				};
-				auto flagsMask = Flag() | Flag();
-				auto flagsSet = Flag() | Flag();
-				if (streamAppVersion >= 9012) {
-					for (const auto &conversion : conversions) {
-						flagsMask |= conversion.flag;
-						if (flags & int(conversion.saved)) {
-							flagsSet |= conversion.flag;
-						}
-					}
-				} else {
-					// flags was haveLeft
-					if (flags == 1) {
-						flagsSet |= Flag::Left;
-					}
-				}
-				if (oldForbidden) {
-					flagsSet |= Flag::Forbidden;
-				}
-				chat->setFlags((chat->flags() & ~flagsMask) | flagsSet);
-			}
+			using Saved = MTPDchat::Flag;
+			using Flag = ChatDataFlag;
+			static constexpr auto kMappings = std::array{
+				MapFlag(Saved::f_left, Flag::Left),
+				MapFlag(Saved::f_creator, Flag::Creator),
+				MapFlag(Saved::f_deactivated, Flag::Deactivated),
+				MapFlag(Saved(1U << 31), Flag::Forbidden),
+				MapFlag(Saved::f_call_active, Flag::CallActive),
+				MapFlag(Saved::f_call_not_empty, Flag::CallNotEmpty),
+			};
+			const auto flags = tdesktop_storage_peer_flags(
+				Kind::Chat,
+				streamAppVersion,
+				f.flags,
+				chat->flags().value(),
+				f.creatorHigh,
+				uint64(Flag::Left),
+				uint64(Flag::Forbidden),
+				kMappings.data(),
+				kMappings.size());
+			chat->setFlags(ChatDataFlags::from_raw(int(flags)));
 
 			chat->creator = creator;
-			chat->setInviteLink(inviteLink);
+			chat->setInviteLink(f.invite);
 		}
 	} else if (const auto channel = result->asChannel()) {
-		QString name, inviteLink;
-		quint64 access;
-		qint32 date, version, oldForbidden;
-		quint32 flags;
-		stream
-			>> name
-			>> access
-			>> date
-			>> version
-			>> oldForbidden
-			>> flags
-			>> inviteLink;
-
-		userpicAccessHash = access;
+		tdesktop_storage_peer_read_body(
+			&f, ReadField, Kind::Channel, streamAppVersion, f.version);
+		userpicAccessHash = f.access;
 
 		if (apply) {
-			channel->setName(name, QString());
-			channel->setAccessHash(access);
-			channel->date = date;
+			channel->setName(f.name, QString());
+			channel->setAccessHash(f.access);
+			channel->date = f.date;
 
-			if (streamAppVersion >= 2008007) {
-				channel->setFlags(ChannelDataFlags::from_raw(flags));
-			} else {
-				using Saved = MTPDchannel::Flag;
-				using Flag = ChannelDataFlag;
-				struct Conversion {
-					Saved saved;
-					Flag flag;
-				};
-				const auto conversions = {
-					Conversion{ Saved::f_broadcast, Flag::Broadcast },
-					Conversion{ Saved::f_verified, Flag::Verified},
-					Conversion{ Saved::f_scam, Flag::Scam},
-					Conversion{ Saved::f_fake, Flag::Fake},
-					Conversion{ Saved::f_megagroup, Flag::Megagroup},
-					Conversion{ Saved::f_gigagroup, Flag::Gigagroup},
-					Conversion{ Saved::f_username, Flag::Username},
-					Conversion{ Saved::f_signatures, Flag::Signatures},
-					Conversion{ Saved::f_has_link, Flag::HasLink},
-					Conversion{
-						Saved::f_slowmode_enabled,
-						Flag::SlowmodeEnabled },
-					Conversion{ Saved::f_call_active, Flag::CallActive },
-					Conversion{ Saved::f_call_not_empty, Flag::CallNotEmpty },
-					Conversion{ Saved(1U << 31), Flag::Forbidden },
-					Conversion{ Saved::f_left, Flag::Left },
-					Conversion{ Saved::f_creator, Flag::Creator },
-				};
-				auto flagsMask = Flag() | Flag();
-				auto flagsSet = Flag() | Flag();
-				for (const auto &conversion : conversions) {
-					flagsMask |= conversion.flag;
-					if (flags & int(conversion.saved)) {
-						flagsSet |= conversion.flag;
-					}
-				}
-				if (oldForbidden) {
-					flagsSet |= Flag::Forbidden;
-				}
-				channel->setFlags((channel->flags() & ~flagsMask) | flagsSet);
-			}
+			using Saved = MTPDchannel::Flag;
+			using Flag = ChannelDataFlag;
+			static constexpr auto kMappings = std::array{
+				MapFlag(Saved::f_broadcast, Flag::Broadcast),
+				MapFlag(Saved::f_verified, Flag::Verified),
+				MapFlag(Saved::f_scam, Flag::Scam),
+				MapFlag(Saved::f_fake, Flag::Fake),
+				MapFlag(Saved::f_megagroup, Flag::Megagroup),
+				MapFlag(Saved::f_gigagroup, Flag::Gigagroup),
+				MapFlag(Saved::f_username, Flag::Username),
+				MapFlag(Saved::f_signatures, Flag::Signatures),
+				MapFlag(Saved::f_has_link, Flag::HasLink),
+				MapFlag(Saved::f_slowmode_enabled, Flag::SlowmodeEnabled),
+				MapFlag(Saved::f_call_active, Flag::CallActive),
+				MapFlag(Saved::f_call_not_empty, Flag::CallNotEmpty),
+				MapFlag(Saved(1U << 31), Flag::Forbidden),
+				MapFlag(Saved::f_left, Flag::Left),
+				MapFlag(Saved::f_creator, Flag::Creator),
+			};
+			const auto flags = tdesktop_storage_peer_flags(
+				Kind::Channel,
+				streamAppVersion,
+				f.flags,
+				channel->flags().value(),
+				f.oldForbidden,
+				0,
+				uint64(Flag::Forbidden),
+				kMappings.data(),
+				kMappings.size());
+			channel->setFlags(ChannelDataFlags::from_raw(uint64(flags)));
 
-			channel->setInviteLink(inviteLink);
+			channel->setInviteLink(f.invite);
 		}
 	}
 	if (apply) {
-		const auto location = userpic->convertToModernPeerPhoto(
+		const auto location = f.image->convertToModernPeerPhoto(
 			result->id.value,
 			userpicAccessHash,
-			photoId);
-		result->setUserpic(photoId, location, (photoHasVideo == 1));
+			f.photoId);
+		result->setUserpic(f.photoId, location, (f.photoVideo == 1));
 	}
 	return result;
 }
 
 QString peekUserPhone(int streamAppVersion, QDataStream &stream) {
-	quint64 peerIdSerialized = 0, versionTag = 0, photoId = 0;
-	qint32 version = 0, photoHasVideo = 0;
-	stream >> peerIdSerialized >> versionTag;
-	const auto peerId = DeserializePeerId(peerIdSerialized);
-	DEBUG_LOG(("peekUserPhone.id: %1").arg(peerId.value));
-	if (!peerId || !peerIsUser(peerId)) {
+	auto f = Fields();
+	f.stream = &stream;
+	f.appVersion = streamAppVersion;
+	f.peek = true;
+	if (!tdesktop_storage_peer_read_header(&f, ReadField)) {
 		return nullptr;
 	}
-	if (versionTag == kVersionTag) {
-		stream >> version >> photoId;
-	} else {
-		photoId = versionTag;
-	}
-
-	if (!readImageLocation(streamAppVersion, stream)) {
-		return nullptr;
-	}
-	if (version > 0) {
-		stream >> photoHasVideo;
-	}
-
-	QString first, last, phone;
-	stream >> first >> last >> phone;
+	tdesktop_storage_peer_read_body(
+		&f, ReadField, Kind::PeekUserPhone, streamAppVersion, f.version);
 	DEBUG_LOG(("peekUserPhone.data: %1 %2 %3"
-		).arg(first, last, phone));
-	return phone;
+		).arg(f.first, f.last, f.phone));
+	return f.phone;
 }
 
 } // namespace Serialize

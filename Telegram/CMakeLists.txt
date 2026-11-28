@@ -2165,6 +2165,7 @@ PRIVATE
     storage/serialize_document_rust.h
     storage/serialize_peer.cpp
     storage/serialize_peer.h
+    storage/serialize_peer_rust.h
     storage/storage_account.cpp
     storage/storage_account.h
     storage/storage_cloud_blob.cpp

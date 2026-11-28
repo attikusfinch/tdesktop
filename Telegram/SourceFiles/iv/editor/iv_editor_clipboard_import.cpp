@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "iv/editor/iv_editor_clipboard_import.h"
 
+#include "iv/editor/iv_editor_clipboard_rust.h"
+
 #include "core/mime_type.h"
 #include "iv/editor/iv_editor_page_blocks.h"
 #include "iv/editor/iv_editor_session.h"
@@ -550,115 +552,76 @@ std::vector<RichPage::Block> ConvertImportedBlocks(
 	};
 }
 
-[[nodiscard]] std::vector<std::vector<QString>> ParseDelimited(
-		const QString &text,
-		QChar delimiter,
-		const TableImportLimits &limits,
-		bool *truncated) {
-	auto result = std::vector<std::vector<QString>>();
-	auto row = std::vector<QString>();
-	auto field = QString();
-	auto quoted = false;
-	auto cells = 0;
-	const auto appendToField = [&](QChar ch) {
-		if (field.size() < limits.maxCellLength) {
-			field.append(ch);
-		} else {
-			*truncated = true;
-		}
-	};
-	const auto finishField = [&] {
-		row.push_back(base::take(field));
-		++cells;
-	};
-	const auto finishRow = [&] {
-		finishField();
-		result.push_back(base::take(row));
-	};
-	for (auto i = 0, size = int(text.size()); i != size; ++i) {
-		const auto ch = text[i];
-		if (quoted) {
-			if (ch != '"') {
-				appendToField(ch);
-			} else if (i + 1 != size && text[i + 1] == '"') {
-				appendToField(ch);
-				++i;
-			} else {
-				quoted = false;
-			}
-			continue;
-		} else if (ch == '"' && field.isEmpty()) {
-			quoted = true;
-			continue;
-		} else if (ch == delimiter) {
-			finishField();
-			if (cells >= limits.maxCells) {
-				*truncated = true;
-				result.push_back(base::take(row));
-				return result;
-			}
-			continue;
-		} else if (ch != '\r' && ch != '\n') {
-			appendToField(ch);
-			continue;
-		}
-		if (ch == '\r' && i + 1 != size && text[i + 1] == '\n') {
-			++i;
-		}
-		finishRow();
-		if ((int(result.size()) >= limits.maxRows)
-			|| (cells >= limits.maxCells)) {
-			if (i + 1 != size) {
-				*truncated = true;
-			}
-			return result;
-		}
+class ClipboardRecords {
+public:
+	ClipboardRecords(const uint32_t *data, size_t size)
+	: _next(data)
+	, _end(data + size) {
 	}
-	if (!field.isEmpty() || !row.empty()) {
-		finishRow();
+
+	[[nodiscard]] uint32_t number() {
+		Expects(_next != _end);
+		return *_next++;
 	}
-	return result;
-}
+
+	[[nodiscard]] QString string() {
+		const auto length = number();
+		Expects(length <= size_t(_end - _next));
+		auto result = QString();
+		if (length) {
+			result.resize(length);
+			for (auto i = uint32_t(0); i != length; ++i) {
+				result[qsizetype(i)] = QChar(ushort(number()));
+			}
+		}
+		return result;
+	}
+
+	[[nodiscard]] std::vector<uint32_t> ids() {
+		const auto count = number();
+		Expects(count <= size_t(_end - _next));
+		const auto end = _next + count;
+		auto result = std::vector<uint32_t>(_next, end);
+		_next = end;
+		return result;
+	}
+
+private:
+	const uint32_t *_next;
+	const uint32_t *_end;
+};
 
 [[nodiscard]] std::optional<TableImportResult> TableFromDelimitedText(
 		const QString &text,
 		const TableImportLimits &limits) {
-	auto truncated = false;
-	auto rows = ParseDelimited(text, u'\t', limits, &truncated);
-	if (rows.empty()) {
-		return std::nullopt;
-	}
-	auto columns = 0;
-	for (const auto &row : rows) {
-		columns = std::max(columns, int(row.size()));
-	}
-	if (columns > limits.maxColumns) {
-		columns = limits.maxColumns;
-		truncated = true;
-	}
-	if (columns < 1 || (rows.size() < 2 && columns < 2)) {
-		return std::nullopt;
-	}
-	auto block = RichPage::Block();
-	block.kind = RichPage::BlockKind::Table;
-	block.bordered = true;
-	block.tableRows.reserve(rows.size());
-	for (auto &fields : rows) {
-		auto row = RichPage::TableRow();
-		row.cells.reserve(columns);
-		for (auto i = 0; i != columns; ++i) {
-			auto cell = RichPage::TableCell();
-			if (i < int(fields.size())) {
-				cell.text.text.text = std::move(fields[i]);
+	auto result = std::optional<TableImportResult>();
+	tdesktop_iv_clipboard_tsv(
+		text.utf16(),
+		text.size(),
+		limits.maxRows,
+		limits.maxColumns,
+		limits.maxCells,
+		limits.maxCellLength,
+		&result,
+		[](void *context, const uint32_t *data, size_t size) {
+			auto records = ClipboardRecords(data, size);
+			auto &result = static_cast<std::optional<TableImportResult>*>(
+				context)->emplace();
+			result.truncated = records.number() != 0;
+			const auto rows = records.number();
+			const auto columns = records.number();
+			auto &block = result.block;
+			block.kind = RichPage::BlockKind::Table;
+			block.bordered = true;
+			block.tableRows.resize(rows);
+			for (auto &row : block.tableRows) {
+				row.cells.resize(columns);
+				for (auto &cell : row.cells) {
+					cell.text.text.text = records.string();
+				}
 			}
-			row.cells.push_back(std::move(cell));
-		}
-		block.tableRows.push_back(std::move(row));
-	}
-	return TableImportResult{
-		.block = std::move(block),
-		.truncated = truncated,
-	};
+		});
+	return result;
 }
 
 [[nodiscard]] QString ExportedHtmlFilePath(not_null<const QMimeData*> data) {
@@ -716,25 +679,6 @@ std::vector<RichPage::Block> ConvertImportedBlocks(
 	return (kind == Kind::Paragraph)
 		|| (kind == Kind::Code)
 		|| (kind == Kind::Quote);
-}
-
-// Plain text lists read the same in the field, task checkboxes do not.
-[[nodiscard]] bool MarkdownBlocksCarryStructure(
-		const std::vector<RichPage::Block> &blocks) {
-	for (const auto &block : blocks) {
-		if (block.kind == RichPage::BlockKind::List) {
-			for (const auto &item : block.listItems) {
-				if (item.taskState != RichPage::TaskState::None
-					|| MarkdownBlocksCarryStructure(item.blocks)) {
-					return true;
-				}
-			}
-		} else if (!BlockKindFitsComposeField(block.kind)
-			|| MarkdownBlocksCarryStructure(block.blocks)) {
-			return true;
-		}
-	}
-	return false;
 }
 
 } // namespace
@@ -825,13 +769,6 @@ bool MimeDataHasRichStructure(
 	return imported && RichBlocksCarryStructure(imported->blocks);
 }
 
-bool TextHasMarkdownStructure(
-		const QString &text,
-		const RichMessageLimits &limits) {
-	const auto imported = BlocksFromMarkdown(text, limits, 0);
-	return imported && MarkdownBlocksCarryStructure(imported->blocks);
-}
-
 std::optional<BlocksImportResult> BlocksFromMimeData(
 		not_null<Main::Session*> session,
 		not_null<const QMimeData*> data,
@@ -877,750 +814,223 @@ bool CanPasteWithoutConfirmation(const BlocksImportResult &imported) {
 
 namespace {
 
-constexpr auto kMaxMarkdownImportLength = 256 * 1024;
-constexpr auto kMaxMarkdownQuoteDepth = 8;
-
-struct MarkdownBlocksBuilder {
-	int budget = 0;
-	bool truncated = false;
-	bool marked = false;
+struct MarkdownImport {
+	std::optional<BlocksImportResult> result;
 	bool beyondComposeField = false;
+};
 
-	[[nodiscard]] bool allot() {
-		if (budget > 0) {
-			--budget;
-			return true;
-		}
-		truncated = true;
-		return false;
+struct MarkdownBlockRecord {
+	RichPage::Block block;
+	std::vector<uint32_t> children;
+	std::vector<std::vector<uint32_t>> itemChildren;
+};
+
+[[nodiscard]] TextWithEntities ReadMarkdownText(
+		ClipboardRecords &records,
+		const std::vector<QString> &tags) {
+	auto text = TextWithTags();
+	text.text = records.string();
+	const auto count = records.number();
+	text.tags.reserve(count);
+	for (auto i = uint32_t(0); i != count; ++i) {
+		const auto offset = int(records.number());
+		const auto length = int(records.number());
+		text.tags.push_back({ offset, length, tags[records.number()] });
 	}
-};
-
-struct MarkdownInlineState {
-	TextWithTags text;
-	bool marked = false;
-	bool beyondComposeField = false;
-};
-
-[[nodiscard]] QString WithMarkdownTag(const QString &tag, QStringView added) {
-	return TextUtilities::TagWithAdded(tag, added.toString());
+	return ConvertImportedText(std::move(text));
 }
 
-void AppendMarkdownRun(
-		MarkdownInlineState &state,
-		QStringView text,
-		const QString &tag) {
-	if (text.isEmpty()) {
+[[nodiscard]] MarkdownBlockRecord ReadMarkdownBlock(
+		ClipboardRecords &records,
+		const std::vector<QString> &tags) {
+	using Kind = RichPage::BlockKind;
+	auto result = MarkdownBlockRecord();
+	auto &block = result.block;
+	switch (records.number()) {
+	case 0:
+		block.kind = Kind::Paragraph;
+		block.text.text = ReadMarkdownText(records, tags);
+		break;
+	case 1:
+		block.kind = Kind::Code;
+		block.language = records.string();
+		block.text.text.text = records.string();
+		break;
+	case 2:
+		block.kind = Kind::Heading;
+		block.headingLevel = int(records.number());
+		block.text.text = ReadMarkdownText(records, tags);
+		break;
+	case 3:
+		block.kind = Kind::Divider;
+		break;
+	case 4:
+		block.kind = Kind::Quote;
+		block.text.text = ReadMarkdownText(records, tags);
+		result.children = records.ids();
+		break;
+	case 5: {
+		block.kind = Kind::Table;
+		block.bordered = true;
+		const auto columns = records.number();
+		const auto rows = records.number();
+		auto alignments = std::vector<RichPage::TableAlignment>(columns);
+		for (auto &alignment : alignments) {
+			const auto value = records.number();
+			alignment = (value == 1)
+				? RichPage::TableAlignment::Center
+				: (value == 2)
+				? RichPage::TableAlignment::Right
+				: RichPage::TableAlignment::Left;
+		}
+		block.tableRows.resize(rows);
+		for (auto i = uint32_t(0); i != rows; ++i) {
+			auto &cells = block.tableRows[i].cells;
+			cells.resize(columns);
+			for (auto j = uint32_t(0); j != columns; ++j) {
+				cells[j].text.text = ReadMarkdownText(records, tags);
+				cells[j].header = (i == 0);
+				cells[j].alignment = alignments[j];
+			}
+		}
+	} break;
+	case 6: {
+		block.kind = Kind::List;
+		const auto ordered = records.number() != 0;
+		const auto start = int(records.number());
+		block.listKind = ordered
+			? RichPage::ListKind::Ordered
+			: RichPage::ListKind::Bullet;
+		if (ordered && start != 1) {
+			block.orderedList.start = start;
+		}
+		const auto count = records.number();
+		block.listItems.resize(count);
+		result.itemChildren.reserve(count);
+		for (auto &item : block.listItems) {
+			const auto task = records.number();
+			item.taskState = (task == 1)
+				? RichPage::TaskState::Unchecked
+				: (task == 2)
+				? RichPage::TaskState::Checked
+				: RichPage::TaskState::None;
+			item.text.text = ReadMarkdownText(records, tags);
+			result.itemChildren.push_back(records.ids());
+		}
+	} break;
+	}
+	return result;
+}
+
+[[nodiscard]] std::vector<RichPage::Block> TakeMarkdownBlocks(
+		std::vector<MarkdownBlockRecord> &arena,
+		const std::vector<uint32_t> &ids) {
+	auto result = std::vector<RichPage::Block>();
+	result.reserve(ids.size());
+	for (const auto id : ids) {
+		auto &entry = arena[id];
+		auto &block = entry.block;
+		if (!entry.children.empty()) {
+			block.blocks = TakeMarkdownBlocks(arena, entry.children);
+		}
+		for (auto i = size_t(0); i != entry.itemChildren.size(); ++i) {
+			block.listItems[i].blocks = TakeMarkdownBlocks(
+				arena,
+				entry.itemChildren[i]);
+		}
+		result.push_back(std::move(block));
+	}
+	return result;
+}
+
+void ReadMarkdownImport(void *context, const uint32_t *data, size_t size) {
+	auto &import = *static_cast<MarkdownImport*>(context);
+	auto records = ClipboardRecords(data, size);
+	auto &result = import.result.emplace();
+	result.truncated = records.number() != 0;
+	import.beyondComposeField = records.number() != 0;
+	const auto tagCount = records.number();
+	auto tags = std::vector<QString>();
+	tags.reserve(tagCount + 1);
+	tags.emplace_back();
+	for (auto i = uint32_t(0); i != tagCount; ++i) {
+		const auto parent = records.number();
+		tags.push_back(TextUtilities::TagWithAdded(
+			tags[parent],
+			records.string()));
+	}
+	const auto blockCount = records.number();
+	auto arena = std::vector<MarkdownBlockRecord>();
+	arena.reserve(blockCount);
+	for (auto i = uint32_t(0); i != blockCount; ++i) {
+		arena.push_back(ReadMarkdownBlock(records, tags));
+	}
+	result.blocks = TakeMarkdownBlocks(arena, records.ids());
+}
+
+void ImportMarkdown(
+		const QString &text,
+		const RichMessageLimits &limits,
+		int usedBlocks,
+		bool structureOnly,
+		void *context,
+		IvClipboardRecords output) {
+	constexpr auto kMaxMarkdownImportLength = 256 * 1024;
+	const auto budget = limits.maxBlocks - usedBlocks - 1;
+	if (text.isEmpty()
+		|| text.size() > kMaxMarkdownImportLength
+		|| text.size() > limits.lengthLimit
+		|| budget <= 0) {
 		return;
 	}
-	const auto offset = int(state.text.text.size());
-	state.text.text.append(text);
-	if (!tag.isEmpty()) {
-		state.text.tags.push_back({ offset, int(text.size()), tag });
+	auto properties = std::vector<uint8_t>();
+	properties.reserve(text.size());
+	for (const auto ch : text) {
+		properties.push_back(uint8_t(
+			(ch.isSpace() ? 1 : 0)
+			| (ch.isLetterOrNumber() ? 2 : 0)
+			| (ch.isDigit() ? ((ch.digitValue() + 1) << 2) : 0)));
 	}
-}
-
-[[nodiscard]] bool MarkdownEscapable(QChar ch) {
-	switch (ch.unicode()) {
-	case '\\':
-	case '*':
-	case '_':
-	case '~':
-	case '|':
-	case '`':
-	case '[':
-	case ']':
-	case '(':
-	case ')':
-	case '#':
-	case '!':
-	case '-':
-	case '.':
-	case '>':
-		return true;
-	default:
-		return false;
-	}
-}
-
-[[nodiscard]] QString MarkdownLinkUrl(QStringView inside) {
-	auto url = inside.trimmed();
-	const auto space = url.indexOf(u' ');
-	if (space >= 0) {
-		url = url.mid(0, space);
-	}
-	if (url.isEmpty()) {
-		return QString();
-	} else if (url.startsWith(u"www.")) {
-		return u"https://"_q + url.toString();
-	}
-	const auto scheme = url.indexOf(u"://");
-	return (scheme > 0 || url.startsWith(u"mailto:"))
-		? url.toString()
-		: QString();
-}
-
-[[nodiscard]] int FindMarkdownLinkClose(QStringView text, int from) {
-	auto depth = 0;
-	for (auto i = from; i < text.size(); ++i) {
-		const auto ch = text[i];
-		if (ch == u'\\') {
-			++i;
-		} else if (ch == u'(') {
-			++depth;
-		} else if (ch == u')') {
-			if (!depth) {
-				return i;
-			}
-			--depth;
-		}
-	}
-	return -1;
-}
-
-[[nodiscard]] int FindMarkdownCloser(
-		QStringView text,
-		int from,
-		QStringView marker,
-		bool wordBounded) {
-	for (auto i = from; i + marker.size() <= text.size(); ++i) {
-		if (text.mid(i, marker.size()) != marker
-			|| text[i - 1].isSpace()) {
-			continue;
-		} else if (wordBounded
-			&& (i + marker.size() < text.size())
-			&& text[i + marker.size()].isLetterOrNumber()) {
-			continue;
-		}
-		return i;
-	}
-	return -1;
-}
-
-void ParseMarkdownInline(
-		MarkdownInlineState &state,
-		QStringView text,
-		const QString &tag) {
-	struct Marker {
-		QStringView marker;
-		QStringView applied;
-		bool wordBounded = false;
-		QStringView appliedNested;
-		bool beyondComposeField = false;
-	};
-	static const auto kMarkers = std::array{
-		Marker{ u"***", u"**", false, u"__", true },
-		Marker{ u"___", u"**", true, u"__", true },
-		Marker{ u"**", u"**" },
-		Marker{ u"__", u"__", true },
-		Marker{ u"~~", u"~~" },
-		Marker{ u"||", u"||" },
-		Marker{ u"*", u"__", true, QStringView(), true },
-		Marker{ u"_", u"__", true, QStringView(), true },
-	};
-	auto literalFrom = 0;
-	auto i = 0;
-	const auto flush = [&](int till) {
-		AppendMarkdownRun(
-			state,
-			text.mid(literalFrom, till - literalFrom),
-			tag);
-	};
-	while (i < text.size()) {
-		const auto ch = text[i];
-		if (ch == u'\\'
-			&& (i + 1 < text.size())
-			&& MarkdownEscapable(text[i + 1])) {
-			flush(i);
-			AppendMarkdownRun(state, text.mid(i + 1, 1), tag);
-			state.marked = true;
-			state.beyondComposeField = true;
-			i += 2;
-			literalFrom = i;
-			continue;
-		} else if (ch == u'`') {
-			const auto closer = text.indexOf(u'`', i + 1);
-			if (closer > i + 1) {
-				flush(i);
-				AppendMarkdownRun(
-					state,
-					text.mid(i + 1, closer - i - 1),
-					WithMarkdownTag(tag, u"`"));
-				state.marked = true;
-				i = closer + 1;
-				literalFrom = i;
-				continue;
-			}
-		} else if ((ch == u'<')
-			&& (text.mid(i + 1).indexOf(u'>') > 0)) {
-			const auto closer = text.indexOf(u'>', i + 1);
-			const auto url = MarkdownLinkUrl(text.mid(i + 1, closer - i - 1));
-			if (!url.isEmpty()) {
-				flush(i);
-				AppendMarkdownRun(
-					state,
-					text.mid(i + 1, closer - i - 1),
-					WithMarkdownTag(tag, url));
-				state.marked = true;
-				state.beyondComposeField = true;
-				i = closer + 1;
-				literalFrom = i;
-				continue;
-			}
-		} else if ((ch == u'[')
-			|| ((ch == u'!')
-				&& (i + 1 < text.size())
-				&& (text[i + 1] == u'['))) {
-			const auto open = (ch == u'!') ? (i + 1) : i;
-			const auto closeBracket = text.indexOf(u"](", open + 1);
-			const auto closeParen = (closeBracket > open)
-				? FindMarkdownLinkClose(text, closeBracket + 2)
-				: -1;
-			if (closeParen > closeBracket + 2) {
-				const auto url = MarkdownLinkUrl(text.mid(
-					closeBracket + 2,
-					closeParen - closeBracket - 2));
-				const auto inner = text.mid(
-					open + 1,
-					closeBracket - open - 1);
-				if (!url.isEmpty() && !inner.isEmpty()) {
-					flush(i);
-					ParseMarkdownInline(
-						state,
-						inner,
-						WithMarkdownTag(tag, url));
-					state.marked = true;
-					state.beyondComposeField = true;
-					i = closeParen + 1;
-					literalFrom = i;
-					continue;
-				}
-			}
-		} else {
-			auto matched = false;
-			for (const auto &marker : kMarkers) {
-				if (text.mid(i, marker.marker.size()) != marker.marker) {
-					continue;
-				} else if (marker.wordBounded
-					&& (i > 0)
-					&& text[i - 1].isLetterOrNumber()) {
-					continue;
-				}
-				const auto contentFrom = i + int(marker.marker.size());
-				if (contentFrom >= text.size()
-					|| text[contentFrom].isSpace()) {
-					continue;
-				}
-				const auto closer = FindMarkdownCloser(
-					text,
-					contentFrom + 1,
-					marker.marker,
-					marker.wordBounded);
-				if (closer < 0) {
-					continue;
-				}
-				auto applied = WithMarkdownTag(tag, marker.applied);
-				if (!marker.appliedNested.isEmpty()) {
-					applied = WithMarkdownTag(applied, marker.appliedNested);
-				}
-				flush(i);
-				ParseMarkdownInline(
-					state,
-					text.mid(contentFrom, closer - contentFrom),
-					applied);
-				state.marked = true;
-				if (marker.beyondComposeField) {
-					state.beyondComposeField = true;
-				}
-				i = closer + int(marker.marker.size());
-				literalFrom = i;
-				matched = true;
-				break;
-			}
-			if (matched) {
-				continue;
-			}
-		}
-		++i;
-	}
-	flush(int(text.size()));
-}
-
-[[nodiscard]] TextWithTags MarkdownInlineText(
-		QStringView line,
-		MarkdownBlocksBuilder *to) {
-	auto state = MarkdownInlineState();
-	ParseMarkdownInline(state, line, QString());
-	if (to) {
-		to->marked = to->marked || state.marked;
-		to->beyondComposeField = to->beyondComposeField
-			|| state.beyondComposeField;
-	}
-	return std::move(state.text);
-}
-
-struct MarkdownListMarker {
-	int indent = 0;
-	bool ordered = false;
-	int number = 1;
-	RichPage::TaskState task = RichPage::TaskState::None;
-	int contentFrom = 0;
-};
-
-[[nodiscard]] std::optional<MarkdownListMarker> ParseMarkdownListMarker(
-		QStringView line) {
-	auto result = MarkdownListMarker();
-	auto i = 0;
-	while (i < line.size() && (line[i] == u' ' || line[i] == u'\t')) {
-		result.indent += (line[i] == u'\t') ? 4 : 1;
-		++i;
-	}
-	if (i >= line.size()) {
-		return std::nullopt;
-	}
-	const auto ch = line[i];
-	if (ch == u'-' || ch == u'*' || ch == u'+') {
-		++i;
-	} else if (ch.isDigit()) {
-		auto digits = 0;
-		auto value = 0;
-		while (i < line.size() && line[i].isDigit() && digits < 9) {
-			value = value * 10 + line[i].digitValue();
-			++i;
-			++digits;
-		}
-		if (i >= line.size() || (line[i] != u'.' && line[i] != u')')) {
-			return std::nullopt;
-		}
-		++i;
-		result.ordered = true;
-		result.number = value;
-	} else {
-		return std::nullopt;
-	}
-	if (i >= line.size() || line[i] != u' ') {
-		return std::nullopt;
-	}
-	while (i < line.size() && line[i] == u' ') {
-		++i;
-	}
-	if ((i + 2 < line.size())
-		&& (line[i] == u'[')
-		&& (line[i + 2] == u']')
-		&& ((i + 3 == line.size()) || (line[i + 3] == u' '))) {
-		const auto mark = line[i + 1];
-		if (mark == u' ' || mark == u'x' || mark == u'X') {
-			result.task = (mark == u' ')
-				? RichPage::TaskState::Unchecked
-				: RichPage::TaskState::Checked;
-			i += 3;
-			while (i < line.size() && line[i] == u' ') {
-				++i;
-			}
-		}
-	}
-	result.contentFrom = i;
-	return result;
-}
-
-[[nodiscard]] bool MarkdownDividerLine(QStringView trimmed) {
-	if (trimmed.size() < 3) {
-		return false;
-	}
-	const auto ch = trimmed[0];
-	if (ch != u'-' && ch != u'*' && ch != u'_') {
-		return false;
-	}
-	auto count = 0;
-	for (const auto c : trimmed) {
-		if (c == ch) {
-			++count;
-		} else if (c != u' ') {
-			return false;
-		}
-	}
-	return count >= 3;
-}
-
-[[nodiscard]] bool MarkdownSetextH1Line(QStringView trimmed) {
-	if (trimmed.isEmpty()) {
-		return false;
-	}
-	for (const auto ch : trimmed) {
-		if (ch != u'=') {
-			return false;
-		}
-	}
-	return true;
-}
-
-[[nodiscard]] bool MarkdownTableSeparatorLine(QStringView trimmed) {
-	if (!trimmed.contains(u'-') || !trimmed.contains(u'|')) {
-		return false;
-	}
-	for (const auto ch : trimmed) {
-		if (ch != u'-' && ch != u'|' && ch != u':' && ch != u' ') {
-			return false;
-		}
-	}
-	return true;
-}
-
-[[nodiscard]] QList<QStringView> SplitMarkdownTableRow(QStringView line) {
-	auto trimmed = line.trimmed();
-	if (trimmed.startsWith(u'|')) {
-		trimmed = trimmed.mid(1);
-	}
-	if (trimmed.endsWith(u'|') && !trimmed.endsWith(u"\\|")) {
-		trimmed = trimmed.mid(0, trimmed.size() - 1);
-	}
-	auto result = QList<QStringView>();
-	auto from = 0;
-	for (auto i = 0; i <= trimmed.size(); ++i) {
-		if (i == trimmed.size()
-			|| (trimmed[i] == u'|' && (i == 0 || trimmed[i - 1] != u'\\'))) {
-			result.push_back(trimmed.mid(from, i - from).trimmed());
-			from = i + 1;
-		}
-	}
-	return result;
-}
-
-[[nodiscard]] RichPage::TableAlignment MarkdownCellAlignment(
-		QStringView separator) {
-	const auto left = separator.startsWith(u':');
-	const auto right = separator.endsWith(u':');
-	return (left && right)
-		? RichPage::TableAlignment::Center
-		: right
-		? RichPage::TableAlignment::Right
-		: RichPage::TableAlignment::Left;
-}
-
-void ParseMarkdownBlocks(
-	MarkdownBlocksBuilder &builder,
-	std::vector<RichPage::Block> &out,
-	QStringView text,
-	int depth);
-
-[[nodiscard]] RichPage::Block MarkdownParagraph(
-		MarkdownBlocksBuilder &builder,
-		QStringView line) {
-	auto block = RichPage::Block();
-	block.kind = RichPage::BlockKind::Paragraph;
-	block.text.text = ConvertImportedText(
-		MarkdownInlineText(line, &builder));
-	return block;
-}
-
-void ParseMarkdownBlocks(
-		MarkdownBlocksBuilder &builder,
-		std::vector<RichPage::Block> &out,
-		QStringView text,
-		int depth) {
-	auto lines = QList<QStringView>();
-	auto from = 0;
-	for (auto i = 0; i <= text.size(); ++i) {
-		if (i == text.size() || text[i] == u'\n') {
-			auto line = text.mid(from, i - from);
-			if (line.endsWith(u'\r')) {
-				line = line.mid(0, line.size() - 1);
-			}
-			lines.push_back(line);
-			from = i + 1;
-		}
-	}
-	auto index = 0;
-	const auto count = int(lines.size());
-	while (index != count) {
-		if (builder.truncated) {
-			return;
-		}
-		const auto line = lines[index];
-		const auto trimmed = line.trimmed();
-		if (trimmed.isEmpty()) {
-			++index;
-			continue;
-		}
-		const auto fence = trimmed.startsWith(u"```");
-		if (fence) {
-			const auto language = trimmed.mid(3).trimmed().toString();
-			auto content = QStringList();
-			++index;
-			while (index != count
-				&& !lines[index].trimmed().startsWith(u"```")) {
-				content.push_back(lines[index].toString());
-				++index;
-			}
-			if (index != count) {
-				++index;
-			}
-			if (!builder.allot()) {
-				return;
-			}
-			auto block = RichPage::Block();
-			block.kind = RichPage::BlockKind::Code;
-			block.language = language;
-			block.text.text.text = content.join(u'\n');
-			out.push_back(std::move(block));
-			builder.marked = true;
-			continue;
-		}
-		auto headingLevel = 0;
-		while (headingLevel < trimmed.size()
-			&& (headingLevel < 6)
-			&& (trimmed[headingLevel] == u'#')) {
-			++headingLevel;
-		}
-		if (headingLevel > 0
-			&& headingLevel < trimmed.size()
-			&& trimmed[headingLevel] == u' ') {
-			if (!builder.allot()) {
-				return;
-			}
-			auto block = RichPage::Block();
-			block.kind = RichPage::BlockKind::Heading;
-			block.headingLevel = headingLevel;
-			block.text.text = ConvertImportedText(MarkdownInlineText(
-				trimmed.mid(headingLevel + 1).trimmed(),
-				&builder));
-			out.push_back(std::move(block));
-			builder.marked = true;
-			++index;
-			continue;
-		}
-		if (MarkdownDividerLine(trimmed)) {
-			if (!builder.allot()) {
-				return;
-			}
-			auto block = RichPage::Block();
-			block.kind = RichPage::BlockKind::Divider;
-			out.push_back(std::move(block));
-			builder.marked = true;
-			++index;
-			continue;
-		}
-		if (trimmed.startsWith(u'>') && depth < kMaxMarkdownQuoteDepth) {
-			auto inner = QStringList();
-			while (index != count) {
-				const auto quoteLine = lines[index].trimmed();
-				if (!quoteLine.startsWith(u'>')) {
-					break;
-				}
-				auto stripped = quoteLine.mid(1);
-				if (stripped.startsWith(u' ')) {
-					stripped = stripped.mid(1);
-				}
-				inner.push_back(stripped.toString());
-				++index;
-			}
-			if (!builder.allot()) {
-				return;
-			}
-			auto blocks = std::vector<RichPage::Block>();
-			ParseMarkdownBlocks(
-				builder,
-				blocks,
-				inner.join(u'\n'),
-				depth + 1);
-			auto block = RichPage::Block();
-			block.kind = RichPage::BlockKind::Quote;
-			if ((blocks.size() == 1)
-				&& (blocks.front().kind == RichPage::BlockKind::Paragraph)) {
-				block.text = std::move(blocks.front().text);
-			} else {
-				block.blocks = std::move(blocks);
-			}
-			out.push_back(std::move(block));
-			builder.marked = true;
-			builder.beyondComposeField = true;
-			continue;
-		}
-		if (trimmed.contains(u'|')
-			&& (index + 1 != count)
-			&& MarkdownTableSeparatorLine(lines[index + 1].trimmed())) {
-			const auto header = SplitMarkdownTableRow(line);
-			const auto separators = SplitMarkdownTableRow(lines[index + 1]);
-			if (!header.isEmpty()
-				&& (separators.size() == header.size())) {
-				if (!builder.allot()) {
-					return;
-				}
-				auto block = RichPage::Block();
-				block.kind = RichPage::BlockKind::Table;
-				block.bordered = true;
-				const auto appendRow = [&](
-						const QList<QStringView> &cells,
-						bool isHeader) {
-					auto row = RichPage::TableRow();
-					row.cells.reserve(cells.size());
-					for (auto i = 0; i != cells.size(); ++i) {
-						const auto full = cells[i].toString().replace(
-							u"\\|"_q,
-							u"|"_q);
-						row.cells.push_back({
-							.text = {
-								.text = ConvertImportedText(
-									MarkdownInlineText(
-										QStringView(full)
-											.left(kMaxCellLength),
-										&builder)),
-							},
-							.header = isHeader,
-							.alignment = (i < separators.size())
-								? MarkdownCellAlignment(separators[i])
-								: RichPage::TableAlignment::Left,
-						});
-					}
-					block.tableRows.push_back(std::move(row));
-				};
-				appendRow(header, true);
-				index += 2;
-				while (index != count) {
-					const auto rowLine = lines[index].trimmed();
-					if (!rowLine.contains(u'|')) {
-						break;
-					}
-					auto cells = SplitMarkdownTableRow(lines[index]);
-					while (cells.size() > header.size()) {
-						cells.removeLast();
-					}
-					while (cells.size() < header.size()) {
-						cells.push_back(QStringView());
-					}
-					appendRow(cells, false);
-					++index;
-				}
-				out.push_back(std::move(block));
-				builder.marked = true;
-				continue;
-			}
-		}
-		if (ParseMarkdownListMarker(line)) {
-			auto stack = std::vector<std::pair<int, RichPage::Block*>>();
-			const auto startList = [&](
-					const MarkdownListMarker &item)
-			-> RichPage::Block* {
-				auto block = RichPage::Block();
-				block.kind = RichPage::BlockKind::List;
-				block.listKind = item.ordered
-					? RichPage::ListKind::Ordered
-					: RichPage::ListKind::Bullet;
-				if (item.ordered && item.number != 1) {
-					block.orderedList.start = item.number;
-				}
-				if (stack.empty()) {
-					out.push_back(std::move(block));
-					return &out.back();
-				}
-				auto &parent = *stack.back().second;
-				auto &owner = parent.listItems.back();
-				if (!owner.text.text.text.isEmpty()) {
-					auto paragraph = RichPage::Block();
-					paragraph.kind = RichPage::BlockKind::Paragraph;
-					paragraph.text = std::move(owner.text);
-					owner.text = RichPage::RichText();
-					owner.blocks.push_back(std::move(paragraph));
-				}
-				owner.blocks.push_back(std::move(block));
-				return &owner.blocks.back();
-			};
-			while (index != count) {
-				const auto itemLine = lines[index];
-				const auto item = ParseMarkdownListMarker(itemLine);
-				if (!item) {
-					break;
-				}
-				while (!stack.empty()
-					&& (item->indent < stack.back().first)) {
-					stack.pop_back();
-				}
-				const auto sameLevel = !stack.empty()
-					&& (item->indent == stack.back().first);
-				if (sameLevel) {
-					const auto list = stack.back().second;
-					const auto ordered = (list->listKind
-						== RichPage::ListKind::Ordered);
-					if (ordered != item->ordered) {
-						if (stack.size() > 1) {
-							stack.pop_back();
-						} else {
-							break;
-						}
-					}
-				}
-				if (stack.empty()
-					|| (item->indent > stack.back().first)) {
-					if (!builder.allot()) {
-						return;
-					}
-					const auto list = startList(*item);
-					stack.push_back({ item->indent, list });
-				}
-				auto &list = *stack.back().second;
-				auto entry = RichPage::ListItem();
-				entry.taskState = item->task;
-				entry.text.text = ConvertImportedText(MarkdownInlineText(
-					itemLine.mid(item->contentFrom),
-					&builder));
-				list.listItems.push_back(std::move(entry));
-				builder.marked = true;
-				++index;
-			}
-			continue;
-		}
-		if ((index + 1 != count)
-			&& MarkdownSetextH1Line(lines[index + 1].trimmed())) {
-			if (!builder.allot()) {
-				return;
-			}
-			auto block = RichPage::Block();
-			block.kind = RichPage::BlockKind::Heading;
-			block.headingLevel = 1;
-			block.text.text = ConvertImportedText(
-				MarkdownInlineText(trimmed, &builder));
-			out.push_back(std::move(block));
-			builder.marked = true;
-			index += 2;
-			continue;
-		}
-		if (!builder.allot()) {
-			return;
-		}
-		out.push_back(MarkdownParagraph(builder, trimmed));
-		++index;
-	}
+	tdesktop_iv_clipboard_markdown(
+		text.utf16(),
+		properties.data(),
+		text.size(),
+		limits.lengthLimit,
+		budget,
+		uint8_t(structureOnly),
+		context,
+		output);
 }
 
 } // namespace
+
+bool TextHasMarkdownStructure(
+		const QString &text,
+		const RichMessageLimits &limits) {
+	auto result = false;
+	ImportMarkdown(
+		text,
+		limits,
+		0,
+		true,
+		&result,
+		[](void *context, const uint32_t *, size_t) {
+			*static_cast<bool*>(context) = true;
+		});
+	return result;
+}
 
 std::optional<BlocksImportResult> BlocksFromMarkdown(
 		const QString &text,
 		const RichMessageLimits &limits,
 		int usedBlocks,
 		bool *beyondComposeField) {
-	const auto budget = limits.maxBlocks - usedBlocks - 1;
-	if (text.isEmpty()
-		|| (text.size() > kMaxMarkdownImportLength)
-		|| (text.size() > limits.lengthLimit)
-		|| (budget <= 0)) {
-		return std::nullopt;
+	auto import = MarkdownImport();
+	ImportMarkdown(text, limits, usedBlocks, false, &import, &ReadMarkdownImport);
+	if (import.result && beyondComposeField) {
+		*beyondComposeField = import.beyondComposeField;
 	}
-	auto builder = MarkdownBlocksBuilder{
-		.budget = budget,
-	};
-	auto blocks = std::vector<RichPage::Block>();
-	ParseMarkdownBlocks(builder, blocks, text, 0);
-	if (blocks.empty() || !builder.marked) {
-		return std::nullopt;
-	}
-	if (beyondComposeField) {
-		*beyondComposeField = builder.beyondComposeField;
-	}
-	return BlocksImportResult{
-		.blocks = std::move(blocks),
-		.truncated = builder.truncated,
-	};
+	return std::move(import.result);
 }
 
 std::optional<TextWithTags> ComposeFieldMarkdown(
