@@ -167,6 +167,117 @@ struct GiveawayResultsInput {
 	std::size_t winnerCount;
 };
 
+struct ArticleInput {
+	Bytes title;
+	Bytes author;
+	Bytes date;
+	Bytes description;
+	Bytes fileDescription;
+};
+
+struct ArticlePlan {
+	Bytes title;
+	Bytes cardDescription;
+	Bytes afterCardDescription;
+};
+
+struct SessionDates {
+	Bytes lastActive;
+	Bytes created;
+};
+
+struct SessionInput {
+	Bytes applicationName;
+	Bytes applicationVersion;
+	Bytes deviceModel;
+	Bytes platform;
+	Bytes systemVersion;
+	Bytes ip;
+	Bytes region;
+	Bytes country;
+	SessionDates dates;
+};
+
+struct WebSessionInput {
+	Bytes domain;
+	Bytes platform;
+	Bytes browser;
+	Bytes ip;
+	Bytes region;
+	Bytes botUsername;
+	SessionDates dates;
+};
+
+struct SessionEntry {
+	Bytes name;
+	Bytes subname;
+	Bytes location;
+	Bytes lastActive;
+	Bytes created;
+	Bytes info;
+};
+
+enum class DocumentMediaMode : std::uint32_t {
+	Message,
+	Audio,
+	File,
+};
+
+enum class DocumentMediaTitle : std::uint32_t {
+	Fixed,
+	Name,
+	Song,
+};
+
+enum class DocumentMediaStatus : std::uint32_t {
+	Fixed,
+	Duration,
+	DurationAndSize,
+	Size,
+};
+
+struct DocumentMediaInput {
+	DocumentMediaMode mode;
+	bool selfDestructing;
+	bool hasId;
+	bool hasFile;
+	bool hasName;
+	bool hasPerformer;
+	bool hasSongTitle;
+	bool sticker;
+	bool videoMessage;
+	bool voiceMessage;
+	bool animated;
+	bool videoFile;
+	bool audioFile;
+};
+
+struct DocumentMediaPlan {
+	const char *classes;
+	const char *fixedTitle;
+	const char *fixedStatus;
+	DocumentMediaTitle title;
+	DocumentMediaStatus status;
+	bool useFile;
+	bool useThumb;
+};
+
+struct CallMediaInput {
+	bool outgoing;
+	bool invitation;
+	bool active;
+	bool missed;
+	bool busy;
+	bool hasDuration;
+};
+
+struct CallMediaPlan {
+	const char *classes;
+	const char *status;
+	bool titleFromPeer;
+	bool showDuration;
+};
+
 using Write = void (*)(void *, const char *, std::size_t);
 
 // All buffers are borrowed for the duration of the call. The sink consumes
@@ -224,6 +335,29 @@ void tg_export_html_giveaway_results(
 	const GiveawayResultsInput &input,
 	void *context,
 	Write write);
+
+void tg_export_html_plan_article(
+	const ArticleInput &input,
+	ArticlePlan &plan,
+	void *context,
+	Write writeStatus);
+
+void tg_export_html_session_entries(
+	const SessionInput *rows,
+	std::size_t count,
+	void *context,
+	void (*write)(void*, std::size_t, const SessionEntry*));
+
+void tg_export_html_web_session_entries(
+	const WebSessionInput *rows,
+	std::size_t count,
+	void *context,
+	void (*write)(void*, std::size_t, const SessionEntry*));
+
+DocumentMediaPlan tg_export_html_plan_document_media(
+	DocumentMediaInput input);
+
+CallMediaPlan tg_export_html_plan_call_media(CallMediaInput input);
 
 void tg_export_html_escape(
 	Bytes value, bool linkify, void *context, Write write);

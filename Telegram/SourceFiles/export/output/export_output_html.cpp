@@ -484,33 +484,61 @@ bool HtmlContext::empty() const {
 
 namespace {
 
-MediaData PrepareAudioMediaData(const Data::Document &data) {
-	const auto hasFile = !data.file.relativePath.isEmpty();
+MediaData PrepareFileMediaData(
+		const Data::Document &data,
+		HtmlRust::DocumentMediaMode mode = HtmlRust::DocumentMediaMode::File,
+		bool selfDestructing = false) {
+	using Title = HtmlRust::DocumentMediaTitle;
+	using Status = HtmlRust::DocumentMediaStatus;
+	const auto plan = HtmlRust::tg_export_html_plan_document_media({
+		.mode = mode,
+		.selfDestructing = selfDestructing,
+		.hasId = data.id != 0,
+		.hasFile = !data.file.relativePath.isEmpty(),
+		.hasName = !data.name.isEmpty(),
+		.hasPerformer = !data.songPerformer.isEmpty(),
+		.hasSongTitle = !data.songTitle.isEmpty(),
+		.sticker = data.isSticker,
+		.videoMessage = data.isVideoMessage,
+		.voiceMessage = data.isVoiceMessage,
+		.animated = data.isAnimated,
+		.videoFile = data.isVideoFile,
+		.audioFile = data.isAudioFile,
+	});
 	auto result = MediaData();
-	result.title = (!data.songPerformer.isEmpty()
-		&& !data.songTitle.isEmpty())
-		? (data.songPerformer + " \xe2\x80\x93 " + data.songTitle)
-		: !data.name.isEmpty()
-		? data.name
-		: QByteArray("Audio file");
-	result.status = Data::FormatDuration(data.duration);
-	if (!hasFile) {
-		result.status += ", " + Data::FormatFileSize(data.file.size);
+	result.classes = plan.classes;
+	switch (plan.title) {
+	case Title::Fixed: result.title = plan.fixedTitle; break;
+	case Title::Name: result.title = data.name; break;
+	case Title::Song:
+		result.title = data.songPerformer + " \xe2\x80\x93 " + data.songTitle;
+		break;
 	}
-	result.classes = "media_audio_file";
-	result.link = data.file.relativePath;
-	result.description = NoFileDescription(data.file.skipReason);
+	switch (plan.status) {
+	case Status::Fixed: result.status = plan.fixedStatus; break;
+	case Status::Duration:
+		result.status = Data::FormatDuration(data.duration);
+		break;
+	case Status::DurationAndSize:
+		result.status = Data::FormatDuration(data.duration)
+			+ ", " + Data::FormatFileSize(data.file.size);
+		break;
+	case Status::Size:
+		result.status = Data::FormatFileSize(data.file.size);
+		break;
+	}
+	if (plan.useFile) {
+		result.link = data.file.relativePath;
+		result.description = NoFileDescription(data.file.skipReason);
+	}
+	if (plan.useThumb) {
+		result.thumb = data.thumb.file.relativePath;
+	}
 	return result;
 }
 
-MediaData PrepareFileMediaData(const Data::Document &data) {
-	auto result = MediaData();
-	result.title = data.name.isEmpty() ? QByteArray("File") : data.name;
-	result.status = Data::FormatFileSize(data.file.size);
-	result.classes = "media_file";
-	result.link = data.file.relativePath;
-	result.description = NoFileDescription(data.file.skipReason);
-	return result;
+MediaData PrepareAudioMediaData(const Data::Document &data) {
+	return PrepareFileMediaData(data, HtmlRust::DocumentMediaMode::Audio);
 }
 
 struct RichMediaCallbacks {
@@ -2035,6 +2063,28 @@ QByteArray RichHtmlRenderer::renderMap(
 QByteArray RichHtmlRenderer::renderRelatedArticle(
 		const Data::RichRelatedArticle &article,
 		int index) {
+	const auto date = article.publishedDate
+		? Data::FormatDateTime(*article.publishedDate)
+		: QByteArray();
+	const auto photo = article.photoId ? findPhoto(*article.photoId) : nullptr;
+	const auto fileDescription = article.photoId
+		? RichFileDescription(photo ? &photo->image.file : nullptr)
+		: QByteArray();
+	auto media = MediaData();
+	auto plan = HtmlRust::ArticlePlan();
+	HtmlRust::tg_export_html_plan_article({
+		.title = article.title
+			? HtmlRust::Bytes(*article.title)
+			: HtmlRust::Bytes(),
+		.author = article.author
+			? HtmlRust::Bytes(*article.author)
+			: HtmlRust::Bytes(),
+		.date = date,
+		.description = article.description
+			? HtmlRust::Bytes(*article.description)
+			: HtmlRust::Bytes(),
+		.fileDescription = fileDescription,
+	}, plan, &media.status, WriteHtmlBytes);
 	auto attributes = std::map<QByteArray, QByteArray>{
 		{ "class", "rich_related_article" },
 		{ "data-rich-article-index", Data::NumberToString(index) },
@@ -2051,47 +2101,22 @@ QByteArray RichHtmlRenderer::renderRelatedArticle(
 			Data::NumberToString(*article.publishedDate));
 	}
 	auto result = _context.pushTag("article", std::move(attributes));
-	auto media = MediaData();
-	media.title = (article.title && !article.title->isEmpty())
-		? *article.title
-		: QByteArray("Related article");
-	if (article.author && !article.author->isEmpty()) {
-		media.status = *article.author;
-	}
-	const auto publishedDate = article.publishedDate
-		? Data::FormatDateTime(*article.publishedDate)
-		: QByteArray();
-	if (!publishedDate.isEmpty()) {
-		if (!media.status.isEmpty()) {
-			media.status += ", ";
-		}
-		media.status += publishedDate;
-	}
-	const auto description = article.description
-		? *article.description
-		: QByteArray();
-	auto displacedDescription = false;
-	if (article.photoId) {
-		const auto photo = findPhoto(*article.photoId);
-		const auto fileDescription = RichFileDescription(
-			photo ? &photo->image.file : nullptr);
-		media.classes = "media_photo";
-		media.description = fileDescription.isEmpty()
-			? description
-			: fileDescription;
-		displacedDescription = !fileDescription.isEmpty()
-			&& !description.isEmpty();
-		result += _media.photoCard(media, photo);
-	} else {
-		media.classes = "media_file";
-		media.description = description;
-		result += _media.generic(media);
-	}
-	if (displacedDescription) {
+	const auto copy = [](HtmlRust::Bytes bytes) {
+		return bytes.size
+			? QByteArray(bytes.data, qsizetype(bytes.size))
+			: QByteArray();
+	};
+	media.title = copy(plan.title);
+	media.description = copy(plan.cardDescription);
+	media.classes = article.photoId ? "media_photo" : "media_file";
+	result += article.photoId
+		? _media.photoCard(media, photo)
+		: _media.generic(media);
+	if (plan.afterCardDescription.size) {
 		result += _context.pushTag("div", {
 			{ "class", "rich_article_description" },
 		});
-		result += SerializeString(description);
+		result += SerializeString(copy(plan.afterCardDescription));
 		result += _context.popTag();
 	}
 	result += renderSourceMeta(article.url, RichSourceMetaKind::Source);
@@ -5228,28 +5253,21 @@ MediaData HtmlWriter::Wrap::prepareMediaData(
 	auto result = MediaData();
 	const auto &action = message.action;
 	if (const auto call = std::get_if<ActionPhoneCall>(&action.content)) {
-		result.classes = "media_call";
-		result.title = peers.peer(message.out
+		using State = ActionPhoneCall::State;
+		const auto plan = HtmlRust::tg_export_html_plan_call_media({
+			.outgoing = message.out,
+			.invitation = call->state == State::Invitation,
+			.active = call->state == State::Active,
+			.missed = call->state == State::Missed,
+			.busy = call->state == State::Busy,
+			.hasDuration = call->duration > 0,
+		});
+		result.classes = plan.classes;
+		result.title = peers.peer(plan.titleFromPeer
 			? message.peerId
 			: message.selfId).name();
-		result.status = [&] {
-			using State = ActionPhoneCall::State;
-			const auto state = call->state;
-			if (state == State::Invitation) {
-				return "Invitation";
-			} else if (state == State::Active) {
-				return "Ongoing";
-			} else if (message.out) {
-				return (state == State::Missed) ? "Cancelled" : "Outgoing";
-			} else if (state == State::Missed) {
-				return "Missed";
-			} else if (state == State::Busy) {
-				return "Declined";
-			}
-			return "Incoming";
-		}();
-		if (call->duration > 0) {
-			result.classes += " success";
+		result.status = plan.status;
+		if (plan.showDuration) {
 			result.status += " ("
 				+ NumberToString(call->duration)
 				+ " seconds)";
@@ -5268,43 +5286,10 @@ MediaData HtmlWriter::Wrap::prepareMediaData(
 		}
 		// At least try to pushPhotoMedia.
 	}, [&](const Document &data) {
-		if (message.media.ttl) {
-			result.title = "Self-destructing video";
-			result.status = data.id
-				? "Please view it on your mobile"
-				: "Expired";
-			result.classes = "media_video";
-			return;
-		}
-		const auto hasFile = !data.file.relativePath.isEmpty();
-		result.link = data.file.relativePath;
-		result.description = NoFileDescription(data.file.skipReason);
-		if (data.isSticker) {
-			// At least try to pushStickerMedia.
-		} else if (data.isVideoMessage) {
-			result.title = "Video message";
-			result.status = FormatDuration(data.duration);
-			if (!hasFile) {
-				result.status += ", " + FormatFileSize(data.file.size);
-			}
-			result.thumb = data.thumb.file.relativePath;
-			result.classes = "media_video";
-		} else if (data.isVoiceMessage) {
-			result.title = "Voice message";
-			result.status = FormatDuration(data.duration);
-			if (!hasFile) {
-				result.status += ", " + FormatFileSize(data.file.size);
-			}
-			result.classes = "media_voice_message";
-		} else if (data.isAnimated) {
-			// At least try to pushAnimatedMedia.
-		} else if (data.isVideoFile) {
-			// At least try to pushVideoFileMedia.
-		} else if (data.isAudioFile) {
-			result = PrepareAudioMediaData(data);
-		} else {
-			result = PrepareFileMediaData(data);
-		}
+		result = PrepareFileMediaData(
+			data,
+			HtmlRust::DocumentMediaMode::Message,
+			message.media.ttl != 0);
 	}, [&](const SharedContact &data) {
 		result.title = data.info.firstName + ' ' + data.info.lastName;
 		result.classes = "media_contact";
@@ -6034,31 +6019,49 @@ Result HtmlWriter::writeSessions(const Data::SessionsList &data) {
 	block.append(file->pushDiv("page_body list_page"));
 	block.append(file->pushAbout(_environment.aboutSessions));
 	block.append(file->pushDiv("entry_list"));
+	auto dates = std::vector<std::array<QByteArray, 2>>();
+	auto rows = std::vector<HtmlRust::SessionInput>();
+	dates.reserve(data.list.size());
+	rows.reserve(data.list.size());
 	for (const auto &session : data.list) {
+		const auto &formatted = dates.emplace_back(std::array{
+			Data::FormatDateTime(session.lastActive),
+			Data::FormatDateTime(session.created),
+		});
+		rows.push_back({
+			session.applicationName,
+			session.applicationVersion,
+			session.deviceModel,
+			session.platform,
+			session.systemVersion,
+			session.ip,
+			session.region,
+			session.country,
+			{ formatted[0], formatted[1] },
+		});
+	}
+	auto render = [&](std::size_t index, const HtmlRust::SessionEntry &entry) {
+		const auto bytes = [](HtmlRust::Bytes value) {
+			return QByteArray::fromRawData(value.data, qsizetype(value.size));
+		};
+		const auto &session = data.list[index];
 		block.append(file->pushSessionListEntry(
 			session.applicationId,
-			((session.applicationName.isEmpty()
-				? Data::Utf8String("Unknown")
-				: session.applicationName)
-				+ ' '
-				+ session.applicationVersion),
-			(session.deviceModel
-				+ ", "
-				+ session.platform
-				+ ' '
-				+ session.systemVersion),
+			bytes(entry.name),
+			bytes(entry.subname),
 			{
-				(session.ip
-					+ " \xE2\x80\x93 "
-					+ session.region
-					+ ((session.region.isEmpty() || session.country.isEmpty())
-						? QByteArray()
-						: QByteArray(", "))
-					+ session.country),
-				"Last active: " + Data::FormatDateTime(session.lastActive),
-				"Created: " + Data::FormatDateTime(session.created)
+				bytes(entry.location),
+				bytes(entry.lastActive),
+				bytes(entry.created),
 			}));
-	}
+	};
+	HtmlRust::tg_export_html_session_entries(
+		rows.data(),
+		rows.size(),
+		&render,
+		[](void *context, std::size_t index, const HtmlRust::SessionEntry *entry) {
+			(*static_cast<decltype(&render)>(context))(index, *entry);
+		});
 	if (const auto result = file->writeBlock(block); !result) {
 		return result;
 	} else if (const auto closed = file->close(); !closed) {
@@ -6089,22 +6092,48 @@ Result HtmlWriter::writeWebSessions(const Data::SessionsList &data) {
 	block.append(file->pushDiv("page_body list_page"));
 	block.append(file->pushAbout(_environment.aboutWebSessions));
 	block.append(file->pushDiv("entry_list"));
+	auto dates = std::vector<std::array<QByteArray, 2>>();
+	auto rows = std::vector<HtmlRust::WebSessionInput>();
+	dates.reserve(data.webList.size());
+	rows.reserve(data.webList.size());
 	for (const auto &session : data.webList) {
+		const auto &formatted = dates.emplace_back(std::array{
+			Data::FormatDateTime(session.lastActive),
+			Data::FormatDateTime(session.created),
+		});
+		rows.push_back({
+			session.domain,
+			session.platform,
+			session.browser,
+			session.ip,
+			session.region,
+			session.botUsername,
+			{ formatted[0], formatted[1] },
+		});
+	}
+	auto render = [&](std::size_t index, const HtmlRust::SessionEntry &entry) {
+		const auto bytes = [](HtmlRust::Bytes value) {
+			return QByteArray::fromRawData(value.data, qsizetype(value.size));
+		};
+		const auto &session = data.webList[index];
 		block.append(file->pushSessionListEntry(
 			Data::DomainApplicationId(session.domain),
-			(session.domain.isEmpty()
-				? Data::Utf8String("Unknown")
-				: session.domain),
-			session.platform + ", " + session.browser,
+			bytes(entry.name),
+			bytes(entry.subname),
 			{
-				session.ip + " \xE2\x80\x93 " + session.region,
-				"Last active: " + Data::FormatDateTime(session.lastActive),
-				"Created: " + Data::FormatDateTime(session.created)
+				bytes(entry.location),
+				bytes(entry.lastActive),
+				bytes(entry.created),
 			},
-			(session.botUsername.isEmpty()
-				? QByteArray()
-				: ('@' + session.botUsername))));
-	}
+			bytes(entry.info)));
+	};
+	HtmlRust::tg_export_html_web_session_entries(
+		rows.data(),
+		rows.size(),
+		&render,
+		[](void *context, std::size_t index, const HtmlRust::SessionEntry *entry) {
+			(*static_cast<decltype(&render)>(context))(index, *entry);
+		});
 	if (const auto result = file->writeBlock(block); !result) {
 		return result;
 	} else if (const auto closed = file->close(); !closed) {
