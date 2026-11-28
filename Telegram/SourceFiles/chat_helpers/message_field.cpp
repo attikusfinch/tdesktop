@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "chat_helpers/message_field.h"
 
+#include "chat_helpers/message_field_bridge.h"
+
 #include "base/qt/qt_common_adapters.h"
 #include "base/event_filter.h"
 #include "base/qthelp_regex.h"
@@ -61,7 +63,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "styles/style_settings.h"
 
 #include <QtCore/QMimeData>
-#include <QtCore/QStack>
 #include <QtGui/QGuiApplication>
 #include <QtGui/QTextBlock>
 #include <QtGui/QClipboard>
@@ -70,11 +71,28 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace {
 
 using namespace Ui::Text;
+namespace Bridge = MessageFieldBridge;
+
+std::uint8_t ClassifyQueryCharacter(std::uint16_t code) {
+	const auto ch = QChar(ushort(code));
+	return (ch.isLetter() ? Bridge::Letter : 0)
+		| ((ch.isLetterOrNumber() || ch == '_') ? Bridge::Word : 0)
+		| (ch.isSpace() ? Bridge::Space : 0);
+}
+
+bool TagCanIntersectWithLink(const QString &tag) {
+	return (tag == Ui::InputField::kTagBold)
+		|| (tag == Ui::InputField::kTagItalic)
+		|| (tag == Ui::InputField::kTagUnderline)
+		|| (tag == Ui::InputField::kTagStrikeOut)
+		|| (tag == Ui::InputField::kTagSpoiler)
+		|| (tag == Ui::InputField::kTagBlockquote)
+		|| (tag == Ui::InputField::kTagBlockquoteCollapsed);
+}
 
 using EditLinkAction = Ui::InputField::EditLinkAction;
 using EditLinkSelection = Ui::InputField::EditLinkSelection;
 
-constexpr auto kParseLinksTimeout = crl::time(1000);
 constexpr auto kTypesDuration = 4 * crl::time(1000);
 constexpr auto kCodeLanguageLimit = 32;
 
@@ -763,13 +781,14 @@ void InitSpellchecker(
 
 bool HasSendText(not_null<const Ui::InputField*> field) {
 	const auto &text = field->getTextWithTags().text;
-	for (const auto &ch : text) {
-		const auto code = ch.unicode();
-		if (!IsTrimmed(ch) && !IsReplacedBySpace(code)) {
-			return true;
-		}
-	}
-	return false;
+	return Bridge::td_message_field_has_send_text(
+		text.utf16(),
+		int(text.size()),
+		[](std::uint16_t code) -> std::uint8_t {
+			return (!IsTrimmed(QChar(ushort(code))) && !IsReplacedBySpace(code))
+				? Bridge::Sendable
+				: 0;
+		});
 }
 
 void InitMessageFieldFade(
@@ -860,83 +879,43 @@ void InitMessageFieldFade(
 InlineBotQuery ParseInlineBotQuery(
 		not_null<Main::Session*> session,
 		not_null<const Ui::InputField*> field) {
-	auto result = InlineBotQuery();
-
 	const auto &full = field->getTextWithTags();
 	const auto &text = full.text;
-	const auto textLength = text.size();
+	const auto username = Bridge::td_message_field_inline(
+		text.utf16(),
+		int(text.size()),
+		full.tags.isEmpty() ? int(text.size()) : full.tags.front().offset,
+		ClassifyQueryCharacter);
+	auto result = InlineBotQuery();
+	if (!username.length) {
+		return result;
+	}
 
-	auto inlineUsernameStart = 1;
-	auto inlineUsernameLength = 0;
-	if (textLength > 2 && text[0] == '@' && text[1].isLetter()) {
-		inlineUsernameLength = 1;
-		for (auto i = inlineUsernameStart + 1; i != textLength; ++i) {
-			const auto ch = text[i];
-			if (ch.isLetterOrNumber() || ch.unicode() == '_') {
-				++inlineUsernameLength;
-				continue;
-			} else if (!ch.isSpace()) {
-				inlineUsernameLength = 0;
-			}
-			break;
-		}
-		auto inlineUsernameEnd = inlineUsernameStart + inlineUsernameLength;
-		auto inlineUsernameEqualsText = (inlineUsernameEnd == textLength);
-		auto validInlineUsername = false;
-		if (inlineUsernameEqualsText) {
-			validInlineUsername = text.endsWith(u"bot"_q);
-		} else if (inlineUsernameEnd < textLength && inlineUsernameLength) {
-			validInlineUsername = text[inlineUsernameEnd].isSpace();
-		}
-		if (validInlineUsername) {
-			if (!full.tags.isEmpty()
-				&& (full.tags.front().offset
-					< inlineUsernameStart + inlineUsernameLength)) {
-				return InlineBotQuery();
-			}
-			auto username = base::StringViewMid(text, inlineUsernameStart, inlineUsernameLength);
-			if (username != result.username) {
-				result.username = username.toString();
-				if (const auto peer = session->data().peerByUsername(result.username)) {
-					if (const auto user = peer->asUser()) {
-						result.bot = user;
-					} else {
-						result.bot = nullptr;
-					}
-					result.lookingUpBot = false;
-				} else {
-					result.bot = nullptr;
-					result.lookingUpBot = true;
-				}
-			}
-			if (result.bot
-				&& (!result.bot->isBot()
-					|| result.bot->botInfo->inlinePlaceholder.isEmpty())) {
-				result.bot = nullptr;
-			} else {
-				result.query = inlineUsernameEqualsText
-					? QString()
-					: text.mid(inlineUsernameEnd + 1);
-				return result;
-			}
-		} else {
-			inlineUsernameLength = 0;
-		}
+	result.username = text.mid(username.start, username.length);
+	if (const auto peer = session->data().peerByUsername(result.username)) {
+		result.bot = peer->asUser();
+	} else {
+		result.lookingUpBot = true;
 	}
-	if (inlineUsernameLength < 3) {
+	if (result.bot
+		&& (!result.bot->isBot()
+			|| result.bot->botInfo->inlinePlaceholder.isEmpty())) {
 		result.bot = nullptr;
-		result.username = QString();
+		if (username.length < 3) {
+			result.username = QString();
+		}
+	} else {
+		const auto end = username.start + username.length;
+		result.query = (end == text.size()) ? QString() : text.mid(end + 1);
 	}
-	result.query = QString();
 	return result;
 }
 
 TextWithEntities PreventInlineBotQuery(TextWithEntities text) {
 	const auto &string = text.text;
-	const auto first = ranges::find_if(string, [](QChar ch) {
-		return (ch != QChar::ObjectReplacementCharacter);
-	});
-	if (first != string.cend() && *first == '@') {
+	if (Bridge::td_message_field_prevent_inline(
+			string.utf16(),
+			int(string.size()))) {
 		return tr::marked(u" "_q).append(std::move(text));
 	}
 	return text;
@@ -972,47 +951,19 @@ AutocompleteQuery ParseMentionHashtagBotCommandQuery(
 			continue;
 		}
 
-		bool mentionInCommand = false;
 		const auto text = fragment.text();
-		for (auto i = position - fragmentPosition; i != 0; --i) {
-			if (text[i - 1] == '@') {
-				if (!features.autocompleteMentions) {
-					return {};
-				}
-				if ((position - fragmentPosition - i < 1 || text[i].isLetterOrNumber()) && (i < 2 || !(text[i - 2].isLetterOrNumber() || text[i - 2] == '_'))) {
-					result.fromStart = (i == 1) && (fragmentPosition == 0);
-					result.query = text.mid(i - 1, position - fragmentPosition - i + 1);
-				} else if ((position - fragmentPosition - i < 1 || text[i].isLetterOrNumber()) && i > 2 && (text[i - 2].isLetterOrNumber() || text[i - 2] == '_') && !mentionInCommand) {
-					mentionInCommand = true;
-					--i;
-					continue;
-				}
-				return result;
-			} else if (text[i - 1] == '#') {
-				if (!features.autocompleteHashtags) {
-					return {};
-				}
-				if (i < 2 || !(text[i - 2].isLetterOrNumber() || text[i - 2] == '_')) {
-					result.fromStart = (i == 1) && (fragmentPosition == 0);
-					result.query = text.mid(i - 1, position - fragmentPosition - i + 1);
-				}
-				return result;
-			} else if (text[i - 1] == '/') {
-				if (!features.autocompleteCommands) {
-					return {};
-				}
-				if (i < 2 && !fragmentPosition) {
-					result.fromStart = (i == 1) && (fragmentPosition == 0);
-					result.query = text.mid(i - 1, position - fragmentPosition - i + 1);
-				}
-				return result;
-			}
-			if (position - fragmentPosition - i > 127 || (!mentionInCommand && (position - fragmentPosition - i > 63))) {
-				break;
-			}
-			if (!text[i - 1].isLetterOrNumber() && text[i - 1] != '_') {
-				break;
-			}
+		const auto cursorInFragment = position - fragmentPosition;
+		const auto start = Bridge::td_message_field_autocomplete(
+			text.utf16(),
+			cursorInFragment,
+			fragmentPosition == 0,
+			features.autocompleteMentions,
+			features.autocompleteHashtags,
+			features.autocompleteCommands,
+			ClassifyQueryCharacter);
+		if (start >= 0) {
+			result.fromStart = (start == 0) && (fragmentPosition == 0);
+			result.query = text.mid(start, cursorInFragment - start);
 		}
 		break;
 	}
@@ -1031,9 +982,9 @@ MessageLinksParser::MessageLinksParser(not_null<Ui::InputField*> field)
 			parse();
 			return;
 		}
-		const auto timeout = (std::abs(length - _lastLength) > 2)
-			? 0
-			: kParseLinksTimeout;
+		const auto timeout = crl::time(Bridge::td_message_field_link_delay(
+			int(length),
+			int(_lastLength)));
 		if (!_timer.isActive() || timeout < _timer.remainingTime()) {
 			_timer.callOnce(timeout);
 		}
@@ -1082,141 +1033,73 @@ void MessageLinksParser::parse() {
 		_list = QStringList();
 		return;
 	}
-	const auto tagCanIntersectWithLink = [](const QString &tag) {
-		return (tag == Ui::InputField::kTagBold)
-			|| (tag == Ui::InputField::kTagItalic)
-			|| (tag == Ui::InputField::kTagUnderline)
-			|| (tag == Ui::InputField::kTagStrikeOut)
-			|| (tag == Ui::InputField::kTagSpoiler)
-			|| (tag == Ui::InputField::kTagBlockquote)
-			|| (tag == Ui::InputField::kTagBlockquoteCollapsed);
-	};
-
 	_ranges.clear();
-
-	auto tag = tags.begin();
-	const auto tagsEnd = tags.end();
-	const auto processTag = [&] {
-		Expects(tag != tagsEnd);
-
-		if (Ui::InputField::IsValidMarkdownLink(tag->id)
-			&& !TextUtilities::IsMentionLink(tag->id)) {
-			_ranges.push_back({ tag->offset, tag->length, tag->id });
-		}
-		++tag;
+	struct Context {
+		decltype(textWithTags) value;
+		decltype(markdownTags) markdown;
+		std::vector<MessageLinkRange> &ranges;
 	};
-	const auto processTagsBefore = [&](int offset) {
-		while (tag != tagsEnd
-			&& (tag->offset + tag->length <= offset
-				|| tagCanIntersectWithLink(tag->id))) {
-			processTag();
-		}
-	};
-	const auto hasTagsIntersection = [&](int till) {
-		if (tag == tagsEnd || tag->offset >= till) {
-			return false;
-		}
-		while (tag != tagsEnd && tag->offset < till) {
-			processTag();
-		}
-		return true;
-	};
-
-	auto markdownTag = markdownTags.begin();
-	const auto markdownTagsEnd = markdownTags.end();
-	const auto markdownTagsAllow = [&](int from, int length) {
-		while (markdownTag != markdownTagsEnd
-			&& (markdownTag->adjustedStart
-				+ markdownTag->adjustedLength <= from
-				|| !markdownTag->closed
-				|| tagCanIntersectWithLink(markdownTag->tag))) {
-			++markdownTag;
-		}
-		if (markdownTag == markdownTagsEnd
-			|| markdownTag->adjustedStart >= from + length) {
-			return true;
-		}
-		// Ignore http-links that are completely inside some tags.
-		// This will allow sending http://test.com/__test__/test correctly.
-		return (markdownTag->adjustedStart > from)
-			|| (markdownTag->adjustedStart
-				+ markdownTag->adjustedLength < from + length);
-	};
-
-	const auto len = text.size();
-	const QChar *start = text.unicode(), *end = start + text.size();
-	for (auto offset = 0, matchOffset = offset; offset < len;) {
-		auto m = qthelp::RegExpDomain().match(text, matchOffset);
-		if (!m.hasMatch()) break;
-
-		auto domainOffset = m.capturedStart();
-
-		auto protocol = m.captured(1).toLower();
-		auto topDomain = m.captured(3).toLower();
-		auto isProtocolValid = protocol.isEmpty() || TextUtilities::IsValidProtocol(protocol);
-		auto isTopDomainValid = !protocol.isEmpty() || TextUtilities::IsValidTopDomain(topDomain);
-
-		if (protocol.isEmpty() && domainOffset > offset + 1 && *(start + domainOffset - 1) == QChar('@')) {
-			auto forMailName = text.mid(offset, domainOffset - offset - 1);
-			auto mMailName = TextUtilities::RegExpMailNameAtEnd().match(forMailName);
-			if (mMailName.hasMatch()) {
-				offset = matchOffset = m.capturedEnd();
-				continue;
+	auto context = Context{ textWithTags, markdownTags, _ranges };
+	Bridge::td_message_field_links(
+		text.utf16(),
+		int(text.size()),
+		&context,
+		int(tags.size()),
+		int(markdownTags.size()),
+		Ui::kQFixedMax,
+		[](std::uint16_t code) -> std::uint8_t {
+			const auto ch = QChar(ushort(code));
+			return (IsLinkEnd(ch) ? Bridge::LinkEnd : 0)
+				| (IsAlmostLinkEnd(ch) ? Bridge::AlmostLinkEnd : 0);
+		},
+		[](void *opaque, int offset, int matchOffset) -> Bridge::Domain {
+			const auto &text = static_cast<Context*>(opaque)->value.text;
+			const auto match = qthelp::RegExpDomain().match(text, matchOffset);
+			if (!match.hasMatch()) {
+				return { -1, 0, false, false };
 			}
-		}
-		if (!isProtocolValid || !isTopDomainValid) {
-			offset = matchOffset = m.capturedEnd();
-			continue;
-		}
-
-		QStack<const QChar*> parenth;
-		const QChar *domainEnd = start + m.capturedEnd(), *p = domainEnd;
-		for (; p < end; ++p) {
-			QChar ch(*p);
-			if (IsLinkEnd(ch)) {
-				break; // link finished
-			} else if (IsAlmostLinkEnd(ch)) {
-				const QChar *endTest = p + 1;
-				while (endTest < end && IsAlmostLinkEnd(*endTest)) {
-					++endTest;
-				}
-				if (endTest >= end || IsLinkEnd(*endTest)) {
-					break; // link finished at p
-				}
-				p = endTest;
-				ch = *p;
+			const auto start = int(match.capturedStart());
+			const auto protocol = match.captured(1).toLower();
+			const auto topDomain = match.captured(3).toLower();
+			const auto validProtocol = protocol.isEmpty()
+				|| TextUtilities::IsValidProtocol(protocol);
+			const auto validTopDomain = !protocol.isEmpty()
+				|| TextUtilities::IsValidTopDomain(topDomain);
+			const auto email = protocol.isEmpty()
+				&& start > offset + 1
+				&& text[start - 1] == '@'
+				&& TextUtilities::RegExpMailNameAtEnd().match(
+					text.mid(offset, start - offset - 1)).hasMatch();
+			return {
+				start,
+				int(match.capturedEnd()),
+				validProtocol && validTopDomain,
+				email,
+			};
+		},
+		[](void *opaque, int index) -> Bridge::Tag {
+			const auto &tag = static_cast<Context*>(opaque)->value.tags[index];
+			return { { tag.offset, tag.length }, TagCanIntersectWithLink(tag.id) };
+		},
+		[](void *opaque, int index) -> Bridge::Tag {
+			const auto &tag = static_cast<Context*>(opaque)->markdown[index];
+			return {
+				{ tag.adjustedStart, tag.adjustedLength },
+				!tag.closed || TagCanIntersectWithLink(tag.tag),
+			};
+		},
+		[](void *opaque, Bridge::Span span, int tagIndex) {
+			auto &context = *static_cast<Context*>(opaque);
+			if (tagIndex < 0) {
+				context.ranges.push_back({ span.start, span.length, QString() });
+				return;
 			}
-			if (ch == '(' || ch == '[' || ch == '{' || ch == '<') {
-				parenth.push(p);
-			} else if (ch == ')' || ch == ']' || ch == '}' || ch == '>') {
-				if (parenth.isEmpty()) break;
-				const QChar *q = parenth.pop(), open(*q);
-				if ((ch == ')' && open != '(') || (ch == ']' && open != '[') || (ch == '}' && open != '{') || (ch == '>' && open != '<')) {
-					p = q;
-					break;
-				}
+			const auto &tag = context.value.tags[tagIndex];
+			if (Ui::InputField::IsValidMarkdownLink(tag.id)
+				&& !TextUtilities::IsMentionLink(tag.id)) {
+				context.ranges.push_back({ span.start, span.length, tag.id });
 			}
-		}
-		if (p > domainEnd) { // check, that domain ended
-			if (domainEnd->unicode() != '/' && domainEnd->unicode() != '?') {
-				matchOffset = domainEnd - start;
-				continue;
-			}
-		}
-		const auto range = MessageLinkRange{
-			int(domainOffset),
-			static_cast<int>(p - start - domainOffset),
-			QString()
-		};
-		processTagsBefore(domainOffset);
-		if (!hasTagsIntersection(range.start + range.length)) {
-			if (markdownTagsAllow(range.start, range.length)) {
-				_ranges.push_back(range);
-			}
-		}
-		offset = matchOffset = p - start;
-	}
-	processTagsBefore(Ui::kQFixedMax);
+		});
 
 	applyRanges(text);
 }
@@ -1229,18 +1112,21 @@ void MessageLinksParser::applyRanges(const QString &text) {
 			? base::StringViewMid(text, range.start, range.length)
 			: QStringView(range.custom);
 	};
-	const auto changed = [&] {
-		if (current.size() != count) {
-			return true;
-		}
-		for (auto i = 0; i != count; ++i) {
-			if (computeLink(_ranges[i]) != current[i]) {
-				return true;
-			}
-		}
-		return false;
-	}();
-	if (!changed) {
+	struct Context {
+		const std::vector<MessageLinkRange> &ranges;
+		const QStringList &current;
+		const decltype(computeLink) &compute;
+	};
+	auto context = Context{ _ranges, current, computeLink };
+	if (!Bridge::td_message_field_links_changed(
+			count,
+			int(current.size()),
+			&context,
+			[](void *opaque, int index) {
+				const auto &context = *static_cast<Context*>(opaque);
+				return context.compute(context.ranges[index])
+					== context.current[index];
+			})) {
 		return;
 	}
 	auto parsed = QStringList();
@@ -1514,51 +1400,35 @@ std::unique_ptr<Ui::AbstractButton> FrozenWriteRestriction(
 TextSelection EditFieldSelection(
 		const TextWithTags &text,
 		TextSelection selection) {
-	const auto data = text.text.constData();
-	const auto size = int(text.text.size());
-	const auto isCustomEmoji = [](const QString &id) {
-		for (const auto &tag : TextUtilities::SplitTags(id)) {
-			if (tag.startsWith(Ui::InputField::kCustomEmojiTagStart)) {
-				return true;
-			}
-		}
-		return false;
+	struct Context {
+		const TextWithTags &text;
+		const QChar *data;
+		int size;
 	};
-	const auto fieldOffset = [&](int requested, bool isEnd) {
-		const auto offset = std::min(requested, size);
-		auto result = 0;
-		auto p = 0;
-		while (p < offset) {
-			auto length = 1;
-			auto collapsed = false;
-			for (const auto &tag : text.tags) {
-				if (tag.offset == p && isCustomEmoji(tag.id)) {
-					length = tag.length;
-					collapsed = true;
-					break;
+	auto context = Context{ text, text.text.constData(), int(text.text.size()) };
+	const auto emojiLength = [](void *opaque, int offset) {
+		const auto &context = *static_cast<Context*>(opaque);
+		for (const auto &tag : context.text.tags) {
+			if (tag.offset != offset) {
+				continue;
+			}
+			for (const auto &part : TextUtilities::SplitTags(tag.id)) {
+				if (part.startsWith(Ui::InputField::kCustomEmojiTagStart)) {
+					return tag.length;
 				}
 			}
-			if (!collapsed) {
-				auto emojiLength = 0;
-				if (Ui::Emoji::Find(data + p, data + size, &emojiLength)) {
-					length = emojiLength;
-					collapsed = true;
-				}
-			}
-			if (p + length > offset) {
-				return result
-					+ (collapsed
-						? (isEnd ? 1 : 0)
-						: (offset - p));
-			}
-			result += collapsed ? 1 : length;
-			p += length;
 		}
-		return result + (offset - p);
+		auto length = 0;
+		return Ui::Emoji::Find(
+			context.data + offset,
+			context.data + context.size,
+			&length) ? length : 0;
 	};
 	return TextSelection{
-		uint16(fieldOffset(selection.from, false)),
-		uint16(fieldOffset(selection.to, true)),
+		uint16(Bridge::td_message_field_edit_offset(
+			context.size, selection.from, false, &context, emojiLength)),
+		uint16(Bridge::td_message_field_edit_offset(
+			context.size, selection.to, true, &context, emojiLength)),
 	};
 }
 
