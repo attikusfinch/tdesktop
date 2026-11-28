@@ -7,7 +7,25 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "storage/storage_sparse_ids_list.h"
 
+#include "storage/storage_sparse_ids_rust.h"
+
 namespace Storage {
+namespace {
+
+[[nodiscard]] std::int64_t EncodeCount(std::optional<int> count) {
+	return count ? std::int64_t(*count) : SparseIdsRust::kAbsent;
+}
+
+[[nodiscard]] std::optional<int> DecodeCount(std::int64_t count) {
+	if (count == SparseIdsRust::kAbsent) {
+		return std::nullopt;
+	}
+	Expects(count >= std::numeric_limits<int>::min());
+	Expects(count <= std::numeric_limits<int>::max());
+	return int(count);
+}
+
+} // namespace
 
 SparseIdsList::Slice::Slice(
 	base::flat_set<MsgId> &&messages,
@@ -115,27 +133,20 @@ void SparseIdsList::addRange(
 		update,
 		messages,
 		noSkipRange);
-	if (count) {
-		_count = count;
-	} else if (incrementCount && _count && result.added > 0) {
-		// The server may report INT_MAX even for a partial history.
-		*_count = int(std::min(
-			int64(*_count) + result.added,
-			int64(std::numeric_limits<int>::max())));
+	const auto single = (_slices.size() == 1);
+	const auto total = SparseIdsRust::tdesktop_sparse_ids_add_count(
+		EncodeCount(_count),
+		EncodeCount(count),
+		incrementCount ? result.added : 0,
+		single ? std::int64_t(_slices.front().messages.size()) : -1,
+		single && (_slices.front().range == MsgRange{ 0, ServerMaxMsgId }),
+		update.messages ? int(update.messages->size()) : -1);
+	if (total.complete) {
+		_slices.modify(_slices.begin(), [](Slice &slice) {
+			slice.range = { 0, ServerMaxMsgId };
+		});
 	}
-	if (_slices.size() == 1) {
-		if (_count && _slices.front().messages.size() >= *_count) {
-			_slices.modify(_slices.begin(), [&](Slice &slice) {
-				slice.range = { 0, ServerMaxMsgId };
-			});
-		}
-		if (_slices.front().range == MsgRange{ 0, ServerMaxMsgId }) {
-			_count = _slices.front().messages.size();
-		}
-	}
-	if (_count && update.messages) {
-		accumulate_max(*_count, int(update.messages->size()));
-	}
+	_count = DecodeCount(total.count);
 	update.count = _count;
 	_sliceUpdated.fire(std::move(update));
 }
@@ -177,12 +188,9 @@ void SparseIdsList::removeOne(MsgId messageId, bool onlyMatched) {
 	// _count and a real deletion of it must lower that total. Only a
 	// caller undoing an index entry it wrote itself, not one reporting
 	// the id really leaving the list, may ask for onlyMatched.
-	if (onlyMatched && !removed) {
-		return;
-	}
-	if (_count && *_count > 0) {
-		--*_count;
-	}
+	_count = DecodeCount(SparseIdsRust::tdesktop_sparse_ids_remove_count(
+		EncodeCount(_count),
+		!onlyMatched || removed));
 }
 
 void SparseIdsList::removeAll() {
@@ -199,14 +207,14 @@ std::optional<int> SparseIdsList::countAfter(
 		return std::nullopt;
 	}
 	const auto &bottom = *(_slices.end() - 1);
-	if (bottom.range.till != ServerMaxMsgId) {
-		return std::nullopt;
-	} else if ((bottom.range.from > tillId) && (bottom.range.from != 0)) {
-		return std::nullopt;
-	}
 	const auto from = bottom.messages.upper_bound(tillId);
 	const auto till = bottom.messages.end();
-	if (std::distance(from, till) > limit) {
+	if (!SparseIdsRust::tdesktop_sparse_ids_count_after(
+			bottom.range.from.bare,
+			tillId.bare,
+			std::distance(from, till),
+			limit,
+			bottom.range.till == ServerMaxMsgId)) {
 		return std::nullopt;
 	}
 	auto result = 0;
@@ -280,32 +288,25 @@ rpl::producer<SparseIdsSliceUpdate> SparseIdsList::sliceUpdated() const {
 SparseIdsListResult SparseIdsList::queryFromSlice(
 		const SparseIdsListQuery &query,
 		const Slice &slice) const {
-	auto result = SparseIdsListResult {};
-	auto position = ranges::lower_bound(slice.messages, query.aroundId);
-	auto haveBefore = int(position - slice.messages.begin());
-	auto haveEqualOrAfter = int(slice.messages.end() - position);
-	auto before = std::min(haveBefore, query.limitBefore);
-	auto equalOrAfter = std::min(haveEqualOrAfter, query.limitAfter + 1);
-	auto ids = std::vector<MsgId>(position - before, position + equalOrAfter);
-	result.messageIds.merge(ids.begin(), ids.end());
-	if (slice.range.from == 0) {
-		result.skippedBefore = haveBefore - before;
-	}
-	if (slice.range.till == ServerMaxMsgId) {
-		result.skippedAfter = haveEqualOrAfter - equalOrAfter;
-	}
-	if (_count) {
-		result.count = _count;
-		if (!result.skippedBefore && result.skippedAfter) {
-			result.skippedBefore = *result.count
-				- *result.skippedAfter
-				- int(result.messageIds.size());
-		} else if (!result.skippedAfter && result.skippedBefore) {
-			result.skippedAfter = *result.count
-				- *result.skippedBefore
-				- int(result.messageIds.size());
-		}
-	}
+	const auto position = ranges::lower_bound(slice.messages, query.aroundId);
+	const auto window = SparseIdsRust::tdesktop_sparse_ids_window(
+		int(position - slice.messages.begin()),
+		int(slice.messages.end() - position),
+		query.limitBefore,
+		query.limitAfter,
+		slice.range.from == 0,
+		slice.range.till == ServerMaxMsgId,
+		EncodeCount(_count));
+	Expects(window.first >= 0);
+	const auto begin = slice.messages.begin();
+	auto result = SparseIdsListResult{
+		.count = _count,
+		.skippedBefore = DecodeCount(window.skippedBefore),
+		.skippedAfter = DecodeCount(window.skippedAfter),
+		.messageIds = base::flat_set<MsgId>(
+			begin + window.first,
+			begin + window.end),
+	};
 	return result;
 }
 
