@@ -34,11 +34,55 @@ fn units(text: &Option<Box<[u16]>>) -> &[u16] {
     text.as_deref().unwrap_or_default()
 }
 
-#[repr(C)]
-pub struct StorageEntry {
-    hash: u64,
-    key: Utf16,
-    value: Utf16,
+impl Utf16 {
+    fn borrowed(text: &Option<Box<[u16]>>) -> Self {
+        Self {
+            data: text
+                .as_deref()
+                .map_or(std::ptr::null(), |text| text.as_ptr()),
+            size: units(text).len(),
+        }
+    }
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, size: usize) -> Option<&'a [u8]> {
+        let (prefix, rest) = self.0.split_at_checked(size)?;
+        self.0 = rest;
+        Some(prefix)
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_be_bytes(self.take(4)?.try_into().ok()?))
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_be_bytes(self.take(8)?.try_into().ok()?))
+    }
+
+    fn count(&mut self, max: usize, minimum_record_size: usize) -> Option<usize> {
+        let count = self.u32()? as usize;
+        (count <= max && count <= self.0.len() / minimum_record_size).then_some(count)
+    }
+
+    fn string(&mut self) -> Option<Option<Box<[u16]>>> {
+        let size = self.u32()?;
+        if size == u32::MAX {
+            return Some(None);
+        }
+        if size % 2 != 0 {
+            return None;
+        }
+        let bytes = self.take(size as usize)?;
+        Some(Some(
+            bytes
+                .chunks_exact(2)
+                .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+                .collect(),
+        ))
+    }
 }
 
 struct Entry {
@@ -71,28 +115,39 @@ unsafe fn input_slice<'a, T>(data: *const T, count: usize) -> &'a [T] {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn tdesktop_inline_storage_load(
-    entries: *const StorageEntry,
-    count: usize,
-) -> *mut StorageState {
+type HashKey = unsafe extern "C" fn(Utf16) -> u64;
+
+fn decode_storage(mut reader: Reader<'_>, hash_key: HashKey) -> Option<StorageState> {
     let mut state = StorageState::default();
-    for entry in unsafe { input_slice(entries, count) } {
-        let bucket = state.buckets.entry(entry.hash).or_default();
-        if bucket
-            .iter()
-            .any(|existing| units(&existing.key) == unsafe { entry.key.units() })
-        {
+    for _ in 0..reader.count(MAX_STORAGE_SIZE, 8)? {
+        let key = reader.string()?;
+        let value = reader.string()?;
+        let hash = unsafe { hash_key(Utf16::borrowed(&key)) };
+        let bucket = state.buckets.entry(hash).or_default();
+        if bucket.iter().any(|entry| units(&entry.key) == units(&key)) {
             continue;
         }
-        state.total += entry.key.size + entry.value.size;
+        state.total += units(&key).len() + units(&value).len();
         state.count += 1;
-        bucket.push(Entry {
-            key: unsafe { entry.key.copy_units() },
-            value: unsafe { entry.value.copy_units() },
-        });
+        bucket.push(Entry { key, value });
     }
-    Box::into_raw(Box::new(state))
+    reader.0.is_empty().then_some(state)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tdesktop_inline_storage_deserialize(
+    data: *const u8,
+    size: usize,
+    hash_key: HashKey,
+) -> *mut StorageState {
+    let reader = Reader(unsafe { input_slice(data, size) });
+    decode_storage(reader, hash_key)
+        .map_or(std::ptr::null_mut(), |state| Box::into_raw(Box::new(state)))
+}
+
+#[no_mangle]
+pub extern "C" fn tdesktop_inline_storage_new() -> *mut StorageState {
+    Box::into_raw(Box::new(StorageState::default()))
 }
 
 #[no_mangle]
@@ -166,13 +221,7 @@ pub unsafe extern "C" fn tdesktop_inline_storage_read(
         return false;
     };
     unsafe {
-        *value = Utf16 {
-            data: entry
-                .value
-                .as_deref()
-                .map_or(std::ptr::null(), |text| text.as_ptr()),
-            size: units(&entry.value).len(),
-        }
+        *value = Utf16::borrowed(&entry.value);
     };
     true
 }
@@ -294,4 +343,62 @@ pub unsafe extern "C" fn tdesktop_inline_downloads_serialize(
         bytes[count_offset..count_offset + 4].copy_from_slice(&count.to_be_bytes());
     }
     unsafe { write(context, bytes.as_ptr(), bytes.len()) };
+}
+
+type ReadDownloads = unsafe extern "C" fn(*mut c_void, u64, *const Download, usize) -> bool;
+
+fn decode_downloads(
+    mut reader: Reader<'_>,
+    context: *mut c_void,
+    read: ReadDownloads,
+) -> Option<()> {
+    if reader.u32()? != 1 {
+        return None;
+    }
+    let mut strings = Vec::new();
+    let mut entries = Vec::new();
+    let bot_count = reader.count(4096, 12)?;
+    for index in 0..bot_count {
+        let id = reader.u64()?;
+        let count = reader.u32()? as usize;
+        if count > 16384 {
+            return None;
+        }
+        entries.clear();
+        strings.clear();
+        for _ in 0..count {
+            // Older writers counted unfinished downloads but omitted their records.
+            if index + 1 == bot_count && reader.0.is_empty() {
+                break;
+            }
+            let url = reader.string()?;
+            let path = reader.string()?;
+            let total = reader.u64()?;
+            if total == 0 || total > (i64::MAX as u64) {
+                return None;
+            }
+            entries.push(Download {
+                url: Utf16::borrowed(&url),
+                path: Utf16::borrowed(&path),
+                total,
+                ready: total,
+            });
+            strings.push((url, path));
+        }
+        if !unsafe { read(context, id, entries.as_ptr(), entries.len()) } {
+            return None;
+        }
+    }
+    reader.0.is_empty().then_some(())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tdesktop_inline_downloads_deserialize(
+    data: *const u8,
+    size: usize,
+    context: *mut c_void,
+    read: ReadDownloads,
+) -> bool {
+    let reader = Reader(unsafe { input_slice(data, size) });
+    decode_downloads(reader, context, read).is_some()
 }

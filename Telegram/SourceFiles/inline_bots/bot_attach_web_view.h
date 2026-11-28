@@ -65,10 +65,6 @@ enum class PeerType : uint8 {
 };
 using PeerTypes = base::flags<PeerType>;
 
-[[nodiscard]] bool PeerMatchesTypes(
-	not_null<PeerData*> peer,
-	not_null<UserData*> bot,
-	PeerTypes types);
 [[nodiscard]] PeerTypes ParseChooseTypes(QStringView choose);
 
 struct AttachWebViewBot {

@@ -14,18 +14,15 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include <xxhash.h>
 
-#include <QtCore/QDataStream>
-
-#include <algorithm>
-#include <cstring>
-
 namespace InlineBots {
 namespace {
 
 constexpr auto kMaxStorageSize = (5 << 20);
 
-[[nodiscard]] uint64 KeyHash(const QString &key) {
-	return XXH64(key.data(), key.size(), 0);
+[[nodiscard]] std::uint64_t KeyHash(Rust::Utf16 key) {
+	// The historical hash uses the UTF-16 unit count as a byte count.
+	const auto empty = std::uint16_t();
+	return XXH64(key.size ? key.data : &empty, key.size, 0);
 }
 
 } // namespace
@@ -49,13 +46,14 @@ bool Storage::write(
 		}
 		i = _lists.emplace(
 			botId,
-			State(Rust::tdesktop_inline_storage_load(nullptr, 0))).first;
+			State(Rust::tdesktop_inline_storage_new())).first;
 	}
+	const auto keyUnits = Rust::ToUtf16(key);
 	const auto input = value ? Rust::ToUtf16(*value) : Rust::Utf16();
 	switch (Rust::tdesktop_inline_storage_write(
 			i->second.get(),
-			KeyHash(key),
-			Rust::ToUtf16(key),
+			KeyHash(keyUnits),
+			keyUnits,
 			value ? &input : nullptr)) {
 	case Rust::StorageChange::Unchanged: return true;
 	case Rust::StorageChange::Rejected: return false;
@@ -69,23 +67,17 @@ bool Storage::write(
 std::optional<QString> Storage::read(PeerId botId, const QString &key) {
 	readFromDisk(botId);
 	const auto i = _lists.find(botId);
+	const auto keyUnits = Rust::ToUtf16(key);
 	auto value = Rust::Utf16();
 	if (i == end(_lists)
 		|| !Rust::tdesktop_inline_storage_read(
 			i->second.get(),
-			KeyHash(key),
-			Rust::ToUtf16(key),
+			KeyHash(keyUnits),
+			keyUnits,
 			&value)) {
 		return std::nullopt;
 	}
-	if (!value.data) {
-		return QString();
-	} else if (!value.size) {
-		return u""_q;
-	}
-	auto result = QString(qsizetype(value.size), Qt::Uninitialized);
-	std::memcpy(result.data(), value.data, value.size * sizeof(char16_t));
-	return result;
+	return Rust::FromUtf16(value);
 }
 
 void Storage::clear(PeerId botId) {
@@ -115,36 +107,13 @@ void Storage::readFromDisk(PeerId botId) {
 	if (serialized.isEmpty()) {
 		return;
 	}
-	auto stream = QDataStream(serialized);
-	stream.setVersion(QDataStream::Qt_5_1);
-	auto count = quint32();
-	stream >> count;
-	auto strings = std::vector<std::pair<QString, QString>>();
-	if (count <= kMaxStorageSize) {
-		strings.reserve(std::min(qsizetype(count), serialized.size() / 8));
-		for (auto i = quint32(); i != count; ++i) {
-			auto &entry = strings.emplace_back();
-			stream >> entry.first >> entry.second;
-			if (stream.status() != QDataStream::Ok) {
-				if (i + 1 < count) {
-					strings.emplace_back();
-				}
-				break;
-			}
-		}
+	auto state = State(Rust::tdesktop_inline_storage_deserialize(
+		reinterpret_cast<const std::uint8_t*>(serialized.constData()),
+		std::size_t(serialized.size()),
+		KeyHash));
+	if (state) {
+		_lists[botId] = std::move(state);
 	}
-	auto entries = std::vector<Rust::StorageEntry>();
-	entries.reserve(strings.size());
-	for (const auto &[key, value] : strings) {
-		entries.push_back({
-			.hash = KeyHash(key),
-			.key = Rust::ToUtf16(key),
-			.value = Rust::ToUtf16(value),
-		});
-	}
-	_lists[botId] = State(Rust::tdesktop_inline_storage_load(
-		entries.data(),
-		entries.size()));
 }
 
 } // namespace InlineBots
