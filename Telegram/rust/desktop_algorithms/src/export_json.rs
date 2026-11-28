@@ -9,6 +9,7 @@ mod embeds;
 mod giveaways;
 mod keyboards;
 mod lists;
+mod membership;
 mod message_media;
 mod other_data;
 mod poll_todos;

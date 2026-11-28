@@ -1523,46 +1523,86 @@ QByteArray SerializeMessage(
 		}
 	};
 
+	const auto pushMembership = [&](const details::JsonMembershipAction &input) {
+		details::desktop_export_json_membership_action(
+			&input,
+			appendFields,
+			&values);
+	};
 	v::match(message.action.content, [&](const ActionChatCreate &data) {
 		pushActor();
-		pushAction("create_group");
-		push("title", data.title);
-		pushBare("members", serializeUserNames(data.userIds));
+		const auto members = serializeUserNames(data.userIds);
+		pushMembership({
+			BorrowJsonBytes(data.title),
+			BorrowJsonBytes(members),
+			details::JsonMembershipAction::CreateGroup,
+		});
 	}, [&](const ActionChatEditTitle &data) {
 		pushActor();
-		pushAction("edit_group_title");
-		push("title", data.title);
+		pushMembership({
+			BorrowJsonBytes(data.title),
+			{},
+			details::JsonMembershipAction::EditGroupTitle,
+		});
 	}, [&](const ActionChatEditPhoto &data) {
 		pushActor();
-		pushAction("edit_group_photo");
-		pushPhoto(data.photo.image);
-		pushSpoiler(data.photo);
+		const auto &image = data.photo.image;
+		const auto path = formatPath(image.file);
+		const auto input = details::JsonGroupPhotoAction{
+			BorrowJsonBytes(path),
+			image.file.size,
+			image.width,
+			image.height,
+			std::uint8_t(data.photo.spoilered),
+		};
+		details::desktop_export_json_group_photo_action(
+			&input,
+			appendFields,
+			&values);
 	}, [&](const ActionChatDeletePhoto &data) {
 		pushActor();
 		pushAction("delete_group_photo");
 	}, [&](const ActionChatAddUser &data) {
 		pushActor();
-		pushAction("invite_members");
-		pushBare("members", serializeUserNames(data.userIds));
+		const auto members = serializeUserNames(data.userIds);
+		pushMembership({
+			{},
+			BorrowJsonBytes(members),
+			details::JsonMembershipAction::InviteMembers,
+		});
 	}, [&](const ActionChatDeleteUser &data) {
 		pushActor();
-		pushAction("remove_members");
-		pushBare("members", serializeUserNames({ data.userId }));
+		const auto members = serializeUserNames({ data.userId });
+		pushMembership({
+			{},
+			BorrowJsonBytes(members),
+			details::JsonMembershipAction::RemoveMembers,
+		});
 	}, [&](const ActionChatJoinedByLink &data) {
 		pushActor();
-		pushAction("join_group_by_link");
-		pushBare("inviter", wrapUserName(data.inviterId));
+		const auto inviter = wrapUserName(data.inviterId);
+		pushMembership({
+			{},
+			BorrowJsonBytes(inviter),
+			details::JsonMembershipAction::JoinGroupByLink,
+		});
 	}, [&](const ActionChannelCreate &data) {
 		pushActor();
-		pushAction("create_channel");
-		push("title", data.title);
+		pushMembership({
+			BorrowJsonBytes(data.title),
+			{},
+			details::JsonMembershipAction::CreateChannel,
+		});
 	}, [&](const ActionChatMigrateTo &data) {
 		pushActor();
 		pushAction("migrate_to_supergroup");
 	}, [&](const ActionChannelMigrateFrom &data) {
 		pushActor();
-		pushAction("migrate_from_group");
-		push("title", data.title);
+		pushMembership({
+			BorrowJsonBytes(data.title),
+			{},
+			details::JsonMembershipAction::MigrateFromGroup,
+		});
 	}, [&](const ActionPinMessage &data) {
 		pushActor();
 		pushAction("pin_message");

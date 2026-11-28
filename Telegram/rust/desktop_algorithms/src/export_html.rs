@@ -11,6 +11,7 @@ mod gift_offers;
 mod giveaways;
 mod lists;
 mod media;
+mod membership;
 mod message_media;
 mod paid_posts;
 mod polls;
@@ -19,6 +20,7 @@ mod references;
 mod sessions;
 mod tables;
 mod thumbnails;
+mod timed_actions;
 mod wallet_actions;
 
 use std::{borrow::Cow, ffi::c_void, slice};
