@@ -16,6 +16,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_photo.h"
 #include "inline_bots/inline_bot_layout_internal.h"
 #include "inline_bots/inline_bot_result.h"
+#include "inline_bots/inline_bot_result_rust.h"
 #include "mainwidget.h"
 #include "storage/localstorage.h"
 #include "ui/image/image.h"
@@ -95,77 +96,46 @@ std::unique_ptr<ItemBase> ItemBase::createLayout(
 		std::shared_ptr<Result> result,
 		bool forceThumb,
 		std::optional<bool> gallery) {
-	using Type = Result::Type;
+	using GalleryMode = Rust::GalleryMode;
+	using Kind = Rust::LayoutKind;
+	const auto mode = !gallery
+		? GalleryMode::Automatic
+		: *gallery
+		? GalleryMode::ForceGallery
+		: GalleryMode::ForceList;
+	// The list-wide hint misses widget thumbnails first seen on later pages.
+	const auto withThumb = forceThumb
+		|| (result->_type == Result::Type::Widget && result->hasThumbDisplay());
+	const auto kind = td_inline_bot_layout(
+		std::uint8_t(result->_type),
+		mode,
+		withThumb);
 
-	if (gallery.has_value()) {
-		if (!*gallery) {
-			// Force list mode: render gallery types as Article.
-			switch (result->_type) {
-			case Type::Photo:
-			case Type::Sticker:
-			case Type::Gif:
-				return std::make_unique<internal::Article>(
-					context,
-					std::move(result),
-					forceThumb);
-			default:
-				break;
-			}
-		} else {
-			// Force gallery mode: render list types as Thumbnail.
-			switch (result->_type) {
-			case Type::Article:
-			case Type::Geo:
-			case Type::Venue:
-			case Type::Video:
-			case Type::Audio:
-			case Type::File:
-			case Type::Contact:
-			case Type::Game:
-				return std::make_unique<internal::Thumbnail>(
-					context,
-					std::move(result));
-			default:
-				break;
-			}
-		}
-	}
-
-	switch (result->_type) {
-	case Type::Photo:
+	switch (kind) {
+	case Kind::Photo:
 		return std::make_unique<internal::Photo>(context, std::move(result));
-	case Type::Audio:
-	case Type::File:
+	case Kind::File:
 		return std::make_unique<internal::File>(context, std::move(result));
-	case Type::Video:
+	case Kind::Video:
 		return std::make_unique<internal::Video>(context, std::move(result));
-	case Type::Sticker:
-		return std::make_unique<internal::Sticker>(
-			context,
-			std::move(result));
-	case Type::Gif:
+	case Kind::Sticker:
+		return std::make_unique<internal::Sticker>(context, std::move(result));
+	case Kind::Gif:
 		return std::make_unique<internal::Gif>(context, std::move(result));
-	case Type::Article:
-	case Type::Geo:
-	case Type::Venue:
+	case Kind::Article:
+	case Kind::ArticleWithThumb:
 		return std::make_unique<internal::Article>(
 			context,
 			std::move(result),
-			forceThumb);
-	case Type::Widget: {
-		// The list-wide hint misses thumbnails first seen on later pages.
-		const auto withThumb = forceThumb || result->hasThumbDisplay();
-		return std::make_unique<internal::Article>(
-			context,
-			std::move(result),
-			withThumb);
-	}
-	case Type::Game:
+			kind == Kind::ArticleWithThumb);
+	case Kind::Game:
 		return std::make_unique<internal::Game>(context, std::move(result));
-	case Type::Contact:
-		return std::make_unique<internal::Contact>(
-			context,
-			std::move(result));
+	case Kind::Contact:
+		return std::make_unique<internal::Contact>(context, std::move(result));
+	case Kind::Thumbnail:
+		return std::make_unique<internal::Thumbnail>(context, std::move(result));
+	case Kind::None:
+		return nullptr;
 	}
 	return nullptr;
 }
@@ -253,22 +223,13 @@ ClickHandlerPtr ItemBase::getResultPreviewHandler() const {
 }
 
 QString ItemBase::getResultThumbLetter() const {
-	auto parts = QStringView(_result->_url).split('/');
-	if (!parts.isEmpty()) {
-		auto domain = parts.at(0);
-		if (parts.size() > 2 && domain.endsWith(':') && parts.at(1).isEmpty()) { // http:// and others
-			domain = parts.at(2);
-		}
-
-		parts = domain.split('@').constLast().split('.');
-		if (parts.size() > 1) {
-			return parts.at(parts.size() - 2).at(0).toUpper();
-		}
-	}
-	if (!_result->_title.isEmpty()) {
-		return _result->_title.at(0).toUpper();
-	}
-	return QString();
+	const auto &url = _result->_url;
+	const auto &title = _result->_title;
+	const auto letter = td_inline_bot_thumb_letter(
+		url.utf16(),
+		std::size_t(url.size()),
+		title.isEmpty() ? -1 : int(title.front().unicode()));
+	return (letter < 0) ? QString() : QString(QChar(ushort(letter)).toUpper());
 }
 
 Data::FileOrigin ItemBase::fileOrigin() const {

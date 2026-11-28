@@ -9,6 +9,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "base/flags.h"
 #include "inline_bots/inline_bot_layout_item.h"
+#include "inline_bots/inline_bot_layout_rust.h"
 #include "media/clip/media_clip_reader.h"
 #include "ui/effects/animations.h"
 #include "ui/effects/radial_animation.h"
@@ -334,12 +335,7 @@ private:
 	mutable int64 _statusSize = 0;
 	mutable QString _statusText;
 
-	// duration = -1 - no duration, duration = -2 - "GIF" duration
-	void setStatusSize(
-		int64 newSize,
-		int64 fullSize,
-		TimeId duration,
-		TimeId realDuration) const;
+	void setStatusSize(const InlineBotFileStatus &status) const;
 
 	not_null<DocumentData*> _document;
 	mutable std::shared_ptr<Data::DocumentMedia> _documentMedia;
@@ -429,9 +425,9 @@ private:
 	Ui::Text::String _title, _description;
 	QString _thumbLetter, _urlText;
 	int32 _urlWidth = 0;
+	InlineBotTextRow _textRow = {};
 
 	[[nodiscard]] int textLeft() const;
-	[[nodiscard]] int countHeight(int textWidth) const;
 	void prepareThumbnail(int width, int height) const;
 	void prepareMediaThumbnail(int width, int height) const;
 
@@ -459,7 +455,6 @@ private:
 	void ensureDataMediaCreated(not_null<PhotoData*> photo) const;
 	void ensureDataMediaCreated(not_null<DocumentData*> document) const;
 	void countFrameSize();
-	[[nodiscard]] int countHeight(int textWidth) const;
 
 	void prepareThumbnail(QSize size) const;
 	void validateThumbnail(Image *image, QSize size, bool good) const;
@@ -479,6 +474,7 @@ private:
 	Ui::Text::String _title, _description;
 
 	QSize _frameSize;
+	InlineBotTextRow _textRow = {};
 
 };
 

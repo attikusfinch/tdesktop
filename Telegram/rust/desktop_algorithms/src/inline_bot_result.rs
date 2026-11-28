@@ -21,6 +21,84 @@ const VENUE: u8 = 10;
 const GAME: u8 = 11;
 const WIDGET: u8 = 12;
 
+#[repr(u8)]
+pub enum GalleryMode {
+    Automatic,
+    ForceList,
+    ForceGallery,
+}
+
+#[repr(u8)]
+pub enum LayoutKind {
+    None,
+    Photo,
+    File,
+    Video,
+    Sticker,
+    Gif,
+    Article,
+    ArticleWithThumb,
+    Game,
+    Contact,
+    Thumbnail,
+}
+
+#[no_mangle]
+pub extern "C" fn td_inline_bot_layout(
+    type_id: u8,
+    gallery: GalleryMode,
+    with_thumb: bool,
+) -> LayoutKind {
+    use GalleryMode::*;
+    use LayoutKind::*;
+
+    match (type_id, gallery) {
+        (ARTICLE | GEO | VENUE | VIDEO | AUDIO | FILE | CONTACT | GAME, ForceGallery) => Thumbnail,
+        (PHOTO | STICKER | GIF, ForceList) | (ARTICLE | GEO | VENUE | WIDGET, _) => {
+            if with_thumb {
+                ArticleWithThumb
+            } else {
+                Article
+            }
+        }
+        (PHOTO, _) => Photo,
+        (AUDIO | FILE, _) => File,
+        (VIDEO, _) => Video,
+        (STICKER, _) => Sticker,
+        (GIF, _) => Gif,
+        (GAME, _) => Game,
+        (CONTACT, _) => Contact,
+        _ => None,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn td_inline_bot_thumb_letter(
+    url: *const u16,
+    size: usize,
+    fallback: i32,
+) -> i32 {
+    if size == 0 {
+        return fallback;
+    }
+    let url = unsafe { slice::from_raw_parts(url, size) };
+    let mut path = url.split(|&unit| unit == u16::from(b'/'));
+    let first = path.next().unwrap_or_default();
+    let domain = if first.ends_with(&[u16::from(b':')]) && path.next() == Some(&[][..]) {
+        path.next().unwrap_or(first)
+    } else {
+        first
+    };
+    let host = domain
+        .rsplit(|&unit| unit == u16::from(b'@'))
+        .next()
+        .unwrap_or_default();
+    host.rsplit(|&unit| unit == u16::from(b'.'))
+        .nth(1)
+        .and_then(|label| label.first())
+        .map_or(fallback, |&unit| i32::from(unit))
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn td_inline_bot_result_type(
     data: *const u8,
