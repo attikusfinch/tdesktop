@@ -20,6 +20,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_peer.h"
 #include "data/data_session.h"
 #include "editor/controllers/controllers.h"
+#include "editor/editor_zoom_rust.h"
 #include "editor/scene/scene.h"
 #include "editor/scene/scene_draft.h"
 #include "editor/scene/scene_item_canvas.h"
@@ -114,14 +115,7 @@ constexpr auto kMessagesCascadeRatio = 1. / 20.;
 }
 
 constexpr auto kMinCanvasZoom = 1.;
-constexpr auto kMaxCanvasZoom = 8.;
-constexpr auto kCanvasZoomStep = 1.15;
 constexpr auto kZoomEpsilon = 0.0001;
-constexpr auto kMinItemZoom = 0.1;
-constexpr auto kMaxItemZoom = 10.;
-constexpr auto kCanvasZoomStepFine = 1.015;
-constexpr auto kZoomSmoothTau = 60.;
-constexpr auto kZoomMaxFrameDelta = crl::time(64);
 constexpr auto kTextBakeDelay = crl::time(300);
 
 std::shared_ptr<Scene> EnsureScene(
@@ -422,10 +416,9 @@ bool Paint::zoomSceneItems(float64 wheelDelta, bool fine) {
 	if (!wheelDelta) {
 		return false;
 	}
-	const auto step = wheelDelta
-		/ float64(QWheelEvent::DefaultDeltasPerStep);
-	const auto base = fine ? kCanvasZoomStepFine : kCanvasZoomStep;
-	return zoomSceneItemsByFactor(std::pow(base, step));
+	return zoomSceneItemsByFactor(ZoomRust::tdesktop_editor_zoom_wheel(
+		wheelDelta / float64(QWheelEvent::DefaultDeltasPerStep),
+		fine));
 }
 
 bool Paint::zoomSceneItemsByFactor(float64 factor) {
@@ -433,25 +426,27 @@ bool Paint::zoomSceneItemsByFactor(float64 factor) {
 	auto applied = false;
 	for (const auto &item : _scene->items()) {
 		const auto raw = item.get();
-		const auto oldScale = raw->scale();
-		const auto newScale = std::clamp(
-			oldScale * factor,
-			kMinItemZoom,
-			kMaxItemZoom);
-		if (std::abs(newScale - oldScale) < kZoomEpsilon) {
+		const auto change = ZoomRust::tdesktop_editor_zoom_item(
+			raw->scale(),
+			factor);
+		if (!change.apply) {
 			continue;
 		}
-		const auto ratio = newScale / oldScale;
-		raw->setScale(newScale);
+		raw->setScale(change.scale);
 		const auto pos = raw->pos();
-		raw->setPos(center + (pos - center) * ratio);
+		const auto next = ZoomRust::tdesktop_editor_zoom_item_position(
+			{ center.x(), center.y() },
+			{ pos.x(), pos.y() },
+			change.ratio);
+		raw->setPos(QPointF(next.x, next.y));
 		applied = true;
 	}
-	if (!applied && std::abs(factor - 1.) > kZoomEpsilon) {
-		if (!_zoomAtLimit) {
-			_zoomAtLimit = true;
-			base::Platform::Haptic();
-		}
+	if (ZoomRust::tdesktop_editor_zoom_item_haptic(
+			factor,
+			applied,
+			_zoomAtLimit)) {
+		_zoomAtLimit = true;
+		base::Platform::Haptic();
 	} else if (applied) {
 		_zoomAtLimit = false;
 		_textBakeTimer.callOnce(kTextBakeDelay);
@@ -477,20 +472,19 @@ void Paint::zoomCanvas(float64 factor, QPoint viewportPoint, bool animated) {
 	const auto current = _zoomAnimation.animating()
 		? _zoomTarget
 		: _transform.userZoom;
-	const auto raw = current * factor;
-	const auto newTarget = std::clamp(raw, kMinCanvasZoom, kMaxCanvasZoom);
-	const auto pushingPastLimit
-		= (factor > 1. && raw > kMaxCanvasZoom + kZoomEpsilon)
-		|| (factor < 1. && raw < kMinCanvasZoom - kZoomEpsilon);
-	if (std::abs(newTarget - current) < kZoomEpsilon) {
-		if (pushingPastLimit && !_zoomAtLimit) {
+	const auto change = ZoomRust::tdesktop_editor_zoom_canvas(
+		current,
+		factor,
+		_zoomAtLimit);
+	if (!change.apply) {
+		if (change.haptic) {
 			_zoomAtLimit = true;
 			base::Platform::Haptic();
 		}
 		return;
 	}
 	_zoomAtLimit = false;
-	_zoomTarget = newTarget;
+	_zoomTarget = change.target;
 	_zoomFocus = viewportPoint;
 	_zoomAnchorScene = view->mapToScene(viewportPoint);
 	if (animated) {
@@ -500,7 +494,7 @@ void Paint::zoomCanvas(float64 factor, QPoint viewportPoint, bool animated) {
 		}
 	} else {
 		_zoomAnimation.stop();
-		applyCanvasZoom(newTarget, false);
+		applyCanvasZoom(change.target, false);
 	}
 }
 
@@ -529,21 +523,15 @@ void Paint::applyCanvasZoom(float64 zoom, bool subpixel) {
 }
 
 bool Paint::zoomAnimationStep(crl::time now) {
-	const auto delta = std::clamp(
-		now - _zoomLastFrame,
-		crl::time(0),
-		kZoomMaxFrameDelta);
+	const auto elapsed = now - _zoomLastFrame;
 	_zoomLastFrame = now;
 
-	const auto shown = _transform.userZoom;
-	const auto ratio = 1. - std::exp(-float64(delta) / kZoomSmoothTau);
-	auto next = shown + (_zoomTarget - shown) * ratio;
-	const auto finished = std::abs(next - _zoomTarget) < kZoomEpsilon;
-	if (finished) {
-		next = _zoomTarget;
-	}
-	applyCanvasZoom(next, !finished);
-	return !finished;
+	const auto step = ZoomRust::tdesktop_editor_zoom_step(
+		_transform.userZoom,
+		_zoomTarget,
+		elapsed);
+	applyCanvasZoom(step.zoom, step.animating);
+	return step.animating;
 }
 
 void Paint::panSceneItems(QPointF sceneDelta) {
@@ -610,18 +598,21 @@ void Paint::applyTransform(
 		.rotate(angle)
 		.mapRect(QRect(QPoint(), _imageSize));
 
-	const auto ratioW = size.width() / float64(rotatedImageSize.width())
-		* (flipped ? -1 : 1);
-	const auto ratioH = size.height() / float64(rotatedImageSize.height());
+	const auto fit = ZoomRust::tdesktop_editor_zoom_fit(
+		size.width(),
+		size.height(),
+		rotatedImageSize.width(),
+		rotatedImageSize.height(),
+		flipped);
 
 	_view->setGeometry(rect());
 
 	_transform = {
 		.angle = angle,
 		.flipped = flipped,
-		.fitZoom = ((std::abs(ratioW) + std::abs(ratioH)) / 2.),
-		.ratioW = ratioW,
-		.ratioH = ratioH,
+		.fitZoom = fit.zoom,
+		.ratioW = fit.ratioW,
+		.ratioH = fit.ratioH,
 		.userZoom = _transform.userZoom,
 	};
 	updateViewGeometry();
@@ -1840,10 +1831,11 @@ bool Paint::eventFilter(QObject *obj, QEvent *e) {
 				wheel->modifiers().testFlag(Qt::ShiftModifier));
 			return true;
 		}
-		const auto step = delta / float64(QWheelEvent::DefaultDeltasPerStep);
 		if (wheel->modifiers().testFlag(Qt::ControlModifier)) {
 			zoomCanvas(
-				std::pow(kCanvasZoomStep, step),
+				ZoomRust::tdesktop_editor_zoom_wheel(
+					delta / float64(QWheelEvent::DefaultDeltasPerStep),
+					false),
 				wheel->position().toPoint(),
 				false);
 		}

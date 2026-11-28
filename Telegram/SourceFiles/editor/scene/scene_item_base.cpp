@@ -7,6 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "editor/scene/scene_item_base.h"
 
+#include "editor/editor_snapping_rust.h"
 #include "editor/scene/scene.h"
 #include "lang/lang_keys.h"
 #include "ui/widgets/popup_menu.h"
@@ -59,6 +60,18 @@ auto Normalized(float64 angle) {
 		int line) {
 	return StickyStart(canvas, orientation)
 		+ StickyLength(canvas, orientation) * line / (kStickyLines - 1);
+}
+
+[[nodiscard]] SnappingRust::Geometry StickyGeometry(
+		const QRectF &bounds,
+		const QRectF &canvas,
+		Qt::Orientation orientation) {
+	return {
+		StickyStart(bounds, orientation),
+		StickyLength(bounds, orientation),
+		StickyStart(canvas, orientation),
+		StickyLength(canvas, orientation),
+	};
 }
 
 } // namespace
@@ -334,10 +347,18 @@ void ItemBase::applyStickyState(bool enabled) {
 	if (!_stickyDrag.active) {
 		return;
 	}
+	const auto owner = enabled ? static_cast<Scene*>(scene()) : nullptr;
+	const auto bounds = owner ? stickyBounds() : QRectF();
+	const auto canvas = owner ? owner->canvasRect() : QRectF();
 	for (const auto orientation : { Qt::Horizontal, Qt::Vertical }) {
-		applySticky(
-			orientation,
-			enabled ? computeSticky(orientation) : Sticky());
+		auto sticky = Sticky();
+		if (enabled) {
+			const auto selected = SnappingRust::tdesktop_editor_snapping_select(
+				StickyGeometry(bounds, canvas, orientation),
+				_scaledStickyTrigger);
+			sticky = { selected.line, StickyAnchor(selected.anchor) };
+		}
+		applySticky(orientation, sticky);
 	}
 	applyStickyPosition();
 }
@@ -358,12 +379,15 @@ void ItemBase::finishStickyDrag() {
 
 void ItemBase::applySticky(Qt::Orientation orientation, Sticky sticky) {
 	auto &axis = stickyAxis(orientation);
-	if (axis.current == sticky) {
+	const auto transition = SnappingRust::tdesktop_editor_snapping_transition(
+		{ axis.current.line, int(axis.current.anchor) },
+		{ axis.last.line, int(axis.last.anchor) },
+		{ sticky.line, int(sticky.anchor) });
+	if (transition == SnappingRust::Transition::Unchanged) {
 		return;
 	}
 	const auto to = sticky.valid();
-	const auto continues = !to || (sticky == axis.last);
-	const auto from = continues
+	const auto from = (transition == SnappingRust::Transition::Continue)
 		? axis.animation.value(axis.current.valid() ? 1. : 0.)
 		: 0.;
 	axis.current = sticky;
@@ -384,9 +408,15 @@ void ItemBase::applyStickyPosition() {
 	if (!_stickyDrag.active) {
 		return;
 	}
-	const auto offset = QPointF(
-		stickyOffset(Qt::Horizontal),
-		stickyOffset(Qt::Vertical));
+	auto offset = QPointF();
+	const auto owner = static_cast<Scene*>(scene());
+	if (owner && (_stickyX.last.valid() || _stickyY.last.valid())) {
+		const auto bounds = stickyBounds();
+		const auto canvas = owner->canvasRect();
+		offset = QPointF(
+			stickyOffset(Qt::Horizontal, bounds, canvas),
+			stickyOffset(Qt::Vertical, bounds, canvas));
+	}
 	setPos(_stickyDrag.raw + offset);
 	for (const auto &[item, raw] : _stickyDrag.others) {
 		item->setPos(raw + offset);
@@ -406,79 +436,10 @@ QRectF ItemBase::stickyBounds() const {
 		_stickyDrag.raw - pos());
 }
 
-ItemBase::Sticky ItemBase::computeSticky(Qt::Orientation orientation) const {
-	struct Candidate {
-		Sticky sticky;
-		float64 shift = 0.;
-		int priority = 0;
-	};
-	const auto priority = [](const Sticky &sticky) {
-		const auto anchor = (sticky.anchor == StickyAnchor::Center) ? 0 : 1;
-		const auto line = (sticky.line * 2 == kStickyLines - 1)
-			? 0
-			: (sticky.line == 0 || sticky.line == kStickyLines - 1)
-			? 1
-			: 2;
-		return anchor * 3 + line;
-	};
-	auto candidates = std::vector<Candidate>();
-	candidates.reserve(kStickyLines * 3);
-	for (auto line = 0; line != kStickyLines; ++line) {
-		for (const auto anchor : {
-				StickyAnchor::Start,
-				StickyAnchor::Center,
-				StickyAnchor::End }) {
-			const auto sticky = Sticky{ line, anchor };
-			candidates.push_back({
-				.sticky = sticky,
-				.shift = stickyShift(orientation, sticky),
-				.priority = priority(sticky),
-			});
-		}
-	}
-	ranges::sort(candidates, ranges::less(), &Candidate::priority);
-	auto kept = std::vector<float64>();
-	auto result = Sticky();
-	auto best = _scaledStickyTrigger;
-	for (const auto &candidate : candidates) {
-		if (std::abs(candidate.shift) > _scaledStickyTrigger) {
-			continue;
-		}
-		const auto overlaps = ranges::any_of(kept, [&](float64 shift) {
-			return std::abs(shift - candidate.shift)
-				< _scaledStickyTrigger * 2;
-		});
-		if (overlaps) {
-			continue;
-		}
-		kept.push_back(candidate.shift);
-		if (std::abs(candidate.shift) <= best) {
-			best = std::abs(candidate.shift);
-			result = candidate.sticky;
-		}
-	}
-	return result;
-}
-
-float64 ItemBase::stickyShift(
+float64 ItemBase::stickyOffset(
 		Qt::Orientation orientation,
-		Sticky sticky) const {
-	const auto owner = static_cast<Scene*>(scene());
-	if (!owner || !sticky.valid()) {
-		return 0.;
-	}
-	const auto bounds = stickyBounds();
-	const auto start = StickyStart(bounds, orientation);
-	const auto length = StickyLength(bounds, orientation);
-	const auto anchor = (sticky.anchor == StickyAnchor::Start)
-		? start
-		: (sticky.anchor == StickyAnchor::Center)
-		? (start + length / 2.)
-		: (start + length);
-	return StickyLine(owner->canvasRect(), orientation, sticky.line) - anchor;
-}
-
-float64 ItemBase::stickyOffset(Qt::Orientation orientation) const {
+		const QRectF &bounds,
+		const QRectF &canvas) const {
 	const auto &axis = stickyAxis(orientation);
 	const auto stuck = axis.current.valid();
 	const auto sticky = stuck ? axis.current : axis.last;
@@ -486,7 +447,10 @@ float64 ItemBase::stickyOffset(Qt::Orientation orientation) const {
 		return 0.;
 	}
 	const auto progress = axis.animation.value(stuck ? 1. : 0.);
-	return stickyShift(orientation, sticky) * progress;
+	return SnappingRust::tdesktop_editor_snapping_offset(
+		StickyGeometry(bounds, canvas, orientation),
+		{ sticky.line, int(sticky.anchor) },
+		progress);
 }
 
 std::optional<float64> ItemBase::stickyGuide(
