@@ -7,28 +7,31 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "editor/scene/scene_item_shape.h"
 
+#include "editor/editor_shape_rust.h"
 #include "ui/painter.h"
 #include "ui/rect.h"
 
 #include <QGraphicsSceneHoverEvent>
 #include <QGraphicsSceneMouseEvent>
 #include <QStyleOptionGraphicsItem>
-#include <QtMath>
 
 namespace Editor {
 namespace {
 
-constexpr auto kStarInnerRatio = 0.4316;
-constexpr auto kRoundingRatio = 0.234;
-constexpr auto kBubbleBodyRatio = 2. / 2.25;
-constexpr auto kBubbleTailRatio = 0.75;
-constexpr auto kArrowHeadRatio = 0.16;
-constexpr auto kArrowHeadStrokeFactor = 2.5;
-constexpr auto kArrowHeadAngle = 30. * M_PI / 180.;
-constexpr auto kArrowMaxBendRatio = 0.35;
-constexpr auto kMinShapeSide = 1.;
-constexpr auto kStarBoxWidth = 1.902113;
-constexpr auto kStarBoxHeight = 1.809017;
+QPointF ToPoint(ShapeGeometry::Point point) {
+	return { point.x, point.y };
+}
+
+QPainterPath TrianglePath(const ShapeGeometry::Triangle &triangle) {
+	auto path = QPainterPath();
+	if (triangle.valid) {
+		path.moveTo(ToPoint(triangle.points[0]));
+		path.lineTo(ToPoint(triangle.points[1]));
+		path.lineTo(ToPoint(triangle.points[2]));
+		path.closeSubpath();
+	}
+	return path;
+}
 
 } // namespace
 
@@ -44,7 +47,7 @@ ItemShape::ItemShape(
 , _strokeWidth(strokeWidth)
 , _fill(fill) {
 	if (_shape == ShapeType::Star) {
-		setAspectRatio(kStarBoxHeight / kStarBoxWidth);
+		setAspectRatio(defaultAspectRatio());
 	} else if (_shape == ShapeType::Arrow) {
 		setVerticalMinimumEnabled(false);
 		updateArrowFrame();
@@ -134,7 +137,7 @@ void ItemShape::setBend(float64 bend) {
 
 float64 ItemShape::defaultAspectRatio() const {
 	return (_shape == ShapeType::Star)
-		? (kStarBoxHeight / kStarBoxWidth)
+		? ShapeGeometry::tdesktop_editor_shape_star_aspect()
 		: 1.;
 }
 
@@ -164,10 +167,11 @@ bool ItemShape::applyFrameSize(float64 width, float64 height, bool draft) {
 
 QRectF ItemShape::shapeRect() const {
 	const auto content = contentRect();
-	const auto inset = _strokeWidth;
-	auto result = Rect(QSizeF(
-		std::max(content.width() - inset, kMinShapeSide),
-		std::max(content.height() - inset, kMinShapeSide)));
+	const auto size = ShapeGeometry::tdesktop_editor_shape_size(
+		content.width(),
+		content.height(),
+		_strokeWidth);
+	auto result = Rect(QSizeF(size.x, size.y));
 	result.moveCenter(rect::center(content));
 	return result;
 }
@@ -192,66 +196,37 @@ QPainterPath ItemShape::shapePath() const {
 		path.addEllipse(rect);
 		break;
 	case ShapeType::Rectangle: {
-		const auto rounding = kRoundingRatio
-			* std::min(rect.width(), rect.height())
-			/ 2.;
+		const auto rounding = ShapeGeometry::tdesktop_editor_shape_rounding(
+			rect.width(),
+			rect.height());
 		path.addRoundedRect(rect, rounding, rounding);
 		break;
 	}
 	case ShapeType::Star: {
-		const auto outer = std::min(
-			rect.width() / kStarBoxWidth,
-			rect.height() / kStarBoxHeight);
-		const auto inner = outer * kStarInnerRatio;
-		const auto center = rect::center(rect)
-			- QPointF(0., kStarBoxHeight * outer / 2. - outer);
-		for (auto i = 0; i != 5; ++i) {
-			const auto angle = -M_PI_2 + i * 2. * M_PI / 5.;
-			const auto innerAngle = angle + M_PI / 5.;
-			const auto outerPoint = center + QPointF(
-				outer * std::cos(angle),
-				outer * std::sin(angle));
-			const auto innerPoint = center + QPointF(
-				inner * std::cos(innerAngle),
-				inner * std::sin(innerAngle));
-			if (!i) {
-				path.moveTo(outerPoint);
-			} else {
-				path.lineTo(outerPoint);
-			}
-			path.lineTo(innerPoint);
+		const auto center = rect::center(rect);
+		const auto star = ShapeGeometry::tdesktop_editor_shape_star(
+			{ center.x(), center.y() },
+			rect.width(),
+			rect.height());
+		path.moveTo(ToPoint(star.points[0]));
+		for (auto i = 1; i != 10; ++i) {
+			path.lineTo(ToPoint(star.points[i]));
 		}
 		path.closeSubpath();
 		break;
 	}
 	case ShapeType::Bubble: {
+		const auto bubble = ShapeGeometry::tdesktop_editor_shape_bubble(
+			{ rect.x(), rect.y() },
+			rect.width(),
+			rect.height(),
+			direction());
 		const auto body = QRectF(
 			rect.topLeft(),
-			QSizeF(rect.width(), rect.height() * kBubbleBodyRatio));
-		const auto rounding = kRoundingRatio
-			* std::min(body.width(), body.height())
-			/ 2.;
-		path.addRoundedRect(body, rounding, rounding);
-
-		const auto tip = QPointF(
-			rect::center(rect).x()
-				+ direction() * kBubbleTailRatio * rect.width() / 2.,
-			rect.bottom());
-		const auto center = rect::center(body);
-		const auto tail = tip - center;
-		const auto length = std::hypot(tail.x(), tail.y());
-		if (length > 0) {
-			const auto normal = QPointF(
-				-tail.y() / length,
-				tail.x() / length);
-			const auto halfBase = std::min(body.width(), body.height())
-				/ 4.;
-			auto tailPath = QPainterPath();
-			tailPath.moveTo(center + normal * halfBase);
-			tailPath.lineTo(tip);
-			tailPath.lineTo(center - normal * halfBase);
-			tailPath.closeSubpath();
-			path = path.united(tailPath);
+			QSizeF(rect.width(), bubble.bodyHeight));
+		path.addRoundedRect(body, bubble.rounding, bubble.rounding);
+		if (bubble.tail.valid) {
+			path = path.united(TrianglePath(bubble.tail));
 		}
 		break;
 	}
@@ -261,36 +236,15 @@ QPainterPath ItemShape::shapePath() const {
 	return path;
 }
 
-float64 ItemShape::arrowHeadSide(float64 width) const {
-	if (width <= 0) {
-		return 0.;
-	}
-	return std::clamp(
-		std::max(
-			kArrowHeadRatio * width,
-			kArrowHeadStrokeFactor * _strokeWidth),
-		0.,
-		width / 3.);
-}
-
-ItemShape::ArrowPoints ItemShape::arrowPoints() const {
+ShapeGeometry::Arrow ItemShape::arrowPoints() const {
 	const auto rect = shapeRect();
-	const auto side = arrowHeadSide(rect.width());
 	const auto center = rect::center(rect);
-	const auto dir = direction();
-	const auto middle = _bend * kArrowMaxBendRatio * rect.width();
-	return {
-		.start = QPointF(
-			center.x() - dir * rect.width() / 2.,
-			center.y() - middle),
-		.control = QPointF(
-			center.x(),
-			center.y() + 3. * middle),
-		.end = QPointF(
-			center.x() + dir * (rect.width() / 2. - side / 2.),
-			center.y() - middle),
-		.headSide = side,
-	};
+	return ShapeGeometry::tdesktop_editor_shape_arrow(
+		{ center.x(), center.y() },
+		rect.width(),
+		_strokeWidth,
+		_bend,
+		direction());
 }
 
 void ItemShape::updateArrowFrame() {
@@ -301,47 +255,30 @@ void ItemShape::updateArrowFrame() {
 	if (width <= 0) {
 		return;
 	}
-	const auto side = arrowHeadSide(width);
-	const auto middle = std::abs(_bend) * kArrowMaxBendRatio * width;
-	const auto padding = side * 0.75 + _strokeWidth;
-	setAspectRatio(2. * (middle + padding) / width);
+	setAspectRatio(ShapeGeometry::tdesktop_editor_shape_arrow_aspect(
+		width,
+		_strokeWidth,
+		_bend));
 }
 
 QPainterPath ItemShape::arrowShaftPath() const {
 	const auto points = arrowPoints();
 	auto path = QPainterPath();
-	path.moveTo(points.start);
-	path.quadTo(points.control, points.end);
+	path.moveTo(ToPoint(points.start));
+	path.quadTo(ToPoint(points.control), ToPoint(points.end));
 	return path;
 }
 
 QPainterPath ItemShape::arrowHeadPath() const {
-	const auto points = arrowPoints();
-	const auto delta = points.end - points.control;
-	const auto length = std::hypot(delta.x(), delta.y());
-	if (length <= 0) {
-		return QPainterPath();
-	}
-	const auto forward = delta / length;
-	const auto rotated = [&](float64 angle) {
-		return QPointF(
-			forward.x() * std::cos(angle) - forward.y() * std::sin(angle),
-			forward.x() * std::sin(angle) + forward.y() * std::cos(angle));
-	};
-	const auto apex = points.end + forward * (points.headSide / 2.);
-	auto path = QPainterPath();
-	path.moveTo(apex);
-	path.lineTo(apex - rotated(kArrowHeadAngle) * points.headSide);
-	path.lineTo(apex - rotated(-kArrowHeadAngle) * points.headSide);
-	path.closeSubpath();
-	return path;
+	return TrianglePath(
+		ShapeGeometry::tdesktop_editor_shape_arrow_head(arrowPoints()));
 }
 
 QRectF ItemShape::bendHandleRect() const {
-	const auto points = arrowPoints();
+	const auto center = ShapeGeometry::tdesktop_editor_shape_arrow_handle(
+		arrowPoints());
 	auto result = Rect(Size(scaledHandleSize()));
-	result.moveCenter((points.start + points.end) * 0.25
-		+ points.control * 0.5);
+	result.moveCenter(ToPoint(center));
 	return result;
 }
 
@@ -353,11 +290,10 @@ bool ItemShape::overBendHandle(const QPointF &pos) const {
 
 void ItemShape::updateBend(const QPointF &pos) {
 	const auto rect = shapeRect();
-	const auto limit = kArrowMaxBendRatio * rect.width();
-	if (limit <= 0) {
-		return;
-	}
-	setBend((pos.y() - rect::center(rect).y()) / limit);
+	setBend(ShapeGeometry::tdesktop_editor_shape_arrow_bend(
+		rect.width(),
+		rect::center(rect).y(),
+		pos.y()));
 }
 
 void ItemShape::performFlip() {

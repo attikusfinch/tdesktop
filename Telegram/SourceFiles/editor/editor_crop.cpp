@@ -27,10 +27,17 @@ constexpr auto kEAll = Qt::TopEdge
 	| Qt::LeftEdge
 	| Qt::BottomEdge
 	| Qt::RightEdge;
-constexpr auto kMaxCanvasRatio = 2.;
+static_assert(Qt::TopEdge == 1);
+static_assert(Qt::LeftEdge == 2);
+static_assert(Qt::BottomEdge == 4);
+static_assert(Qt::RightEdge == 8);
 
-std::tuple<int, int, int, int> RectEdges(const QRectF &r) {
-	return { r.left(), r.top(), r.left() + r.width(), r.top() + r.height() };
+CropRust::Rect ToRust(const QRectF &rect) {
+	return { rect.x(), rect.y(), rect.width(), rect.height() };
+}
+
+QRectF FromRust(CropRust::Rect rect) {
+	return QRectF(rect.x, rect.y, rect.width, rect.height);
 }
 
 QPoint PointOfEdge(Qt::Edges e, const QRectF &r) {
@@ -52,34 +59,11 @@ QSizeF FlipSizeByRotation(const QSizeF &size, int angle) {
 }
 
 [[nodiscard]] QRectF OriginalCrop(QSize outer, QSize inner) {
-	const auto size = inner.scaled(outer, Qt::KeepAspectRatio);
-	return QRectF(
-		(outer.width() - size.width()) / 2,
-		(outer.height() - size.height()) / 2,
-		size.width(),
-		size.height());
-}
-
-bool AdjustCropToInner(QRectF &crop, const QRectF &inner) {
-	if (inner.isEmpty()) {
-		return false;
-	}
-	const auto was = crop;
-	crop.setWidth(std::min(crop.width(), inner.width()));
-	crop.setHeight(std::min(crop.height(), inner.height()));
-	if (crop.left() < inner.left()) {
-		crop.moveLeft(inner.left());
-	}
-	if (crop.top() < inner.top()) {
-		crop.moveTop(inner.top());
-	}
-	if (crop.right() > inner.right()) {
-		crop.moveRight(inner.right());
-	}
-	if (crop.bottom() > inner.bottom()) {
-		crop.moveBottom(inner.bottom());
-	}
-	return (crop != was);
+	return FromRust(CropRust::tdesktop_editor_crop_original(
+		outer.width(),
+		outer.height(),
+		inner.width(),
+		inner.height()));
 }
 
 } // namespace
@@ -163,13 +147,10 @@ void Crop::applyTransform(
 	const auto min = float64(st::photoEditorCropMinSize);
 	if ((cropPaint.width() < min) || (cropPaint.height() < min)) {
 		const auto bounds = _innerRect.united(cropPaint);
-		cropPaint.setWidth(std::max(
-			std::min(min, bounds.width()),
-			cropPaint.width()));
-		cropPaint.setHeight(std::max(
-			std::min(min, bounds.height()),
-			cropPaint.height()));
-		AdjustCropToInner(cropPaint, bounds);
+		cropPaint = FromRust(CropRust::tdesktop_editor_crop_enlarge(
+			ToRust(cropPaint),
+			ToRust(bounds),
+			min));
 	}
 	setCropPaint(std::move(cropPaint));
 }
@@ -416,37 +397,20 @@ void Crop::computeDownState(
 	const auto bounds = (expanding && (edge != kEAll))
 		? expansionBounds()
 		: _innerRect.united(crop);
-	const auto &[iLeft, iTop, iRight, iBottom] = RectEdges(bounds);
-	const auto &[cLeft, cTop, cRight, cBottom] = RectEdges(crop);
+	const auto ratio = _cropOriginal.width() / _cropOriginal.height();
 	_down = InfoAtDown{
 		.rect = crop,
 		.edge = edge,
 		.point = (p - PointOfEdge(edge, crop)),
-		.cropRatio = (_cropOriginal.width() / _cropOriginal.height()),
+		.cropRatio = ratio,
 		.bounds = bounds,
-		.borders = InfoAtDown::Borders{
-			.left = iLeft - cLeft,
-			.right = iRight - cRight,
-			.top = iTop - cTop,
-			.bottom = iBottom - cBottom,
-		}
+		.borders = CropRust::tdesktop_editor_crop_drag_borders(
+			ToRust(crop),
+			ToRust(bounds),
+			edge.toInt(),
+			_keepAspectRatio && (edge != kEAll),
+			ratio),
 	};
-	if (_keepAspectRatio && (edge != kEAll)) {
-		const auto hasLeft = (edge & Qt::LeftEdge);
-		const auto hasTop = (edge & Qt::TopEdge);
-
-		const auto xSign = hasLeft ? -1 : 1;
-		const auto ySign = hasTop ? -1 : 1;
-
-		auto &xSide = (hasLeft ? _down.borders.left : _down.borders.right);
-		auto &ySide = (hasTop ? _down.borders.top : _down.borders.bottom);
-
-		const auto xRoom = std::min(
-			float64(xSign * xSide),
-			ySign * ySide * _down.cropRatio);
-		xSide = int(xSign * xRoom);
-		ySide = int(ySign * xRoom / _down.cropRatio);
-	}
 }
 
 void Crop::clearDownState() {
@@ -455,15 +419,10 @@ void Crop::clearDownState() {
 
 QRectF Crop::expansionBounds() const {
 	const auto united = _innerRect.united(_cropPaint);
-	const auto maxWidth = _innerRect.width() * kMaxCanvasRatio;
-	const auto maxHeight = _innerRect.height() * kMaxCanvasRatio;
-	const auto limit = QRectF(
-		QPointF(
-			std::min(united.right() - maxWidth, united.left()),
-			std::min(united.bottom() - maxHeight, united.top())),
-		QPointF(
-			std::max(united.left() + maxWidth, united.right()),
-			std::max(united.top() + maxHeight, united.bottom())));
+	const auto limit = FromRust(CropRust::tdesktop_editor_crop_expansion_limit(
+		ToRust(united),
+		_innerRect.width(),
+		_innerRect.height()));
 	return (QRectF(rect()) - QMarginsF(_innerMargins)).intersected(limit);
 }
 
@@ -487,78 +446,29 @@ void Crop::setGridVisible(bool visible, bool animated) {
 
 void Crop::performCrop(const QPoint &pos) {
 	const auto &crop = _down.rect;
-	const auto &pressedEdge = _down.edge;
-	const auto hasLeft = (pressedEdge & Qt::LeftEdge);
-	const auto hasTop = (pressedEdge & Qt::TopEdge);
-	const auto hasRight = (pressedEdge & Qt::RightEdge);
-	const auto hasBottom = (pressedEdge & Qt::BottomEdge);
-	const auto diff = [&] {
-		auto diff = pos - PointOfEdge(pressedEdge, crop) - _down.point;
-		const auto xFactor = hasLeft ? 1 : -1;
-		const auto yFactor = hasTop ? 1 : -1;
-		const auto &borders = _down.borders;
-		const auto &cropRatio = _down.cropRatio;
-		if (_keepAspectRatio) {
-			const auto diffSign = xFactor * yFactor;
-			diff = (cropRatio != 1.)
-				? QPoint(diff.x(), (1. / cropRatio) * diff.x() * diffSign)
-				// For square/circle.
-				: ((diff.x() * xFactor) < (diff.y() * yFactor))
-				? QPoint(diff.x(), diff.x() * diffSign)
-				: QPoint(diff.y() * diffSign, diff.y());
-		}
-
-		const auto &minSize = st::photoEditorCropMinSize;
-		const auto minW = (_keepAspectRatio && cropRatio > 1.)
-			? (minSize * cropRatio)
-			: float64(minSize);
-		const auto minH = (_keepAspectRatio && cropRatio < 1.)
-			? (minSize / cropRatio)
-			: float64(minSize);
-		const auto xInward = std::min(
-			crop.width() - minW,
-			hasLeft
-				? (_innerRect.right() - minW - crop.left())
-				: (crop.right() - minW - _innerRect.left()));
-		const auto yInward = std::min(
-			crop.height() - minH,
-			hasTop
-				? (_innerRect.bottom() - minH - crop.top())
-				: (crop.bottom() - minH - _innerRect.top()));
-		const auto xMin = xFactor * int(std::max(xInward, 0.));
-		const auto yMin = yFactor * int(std::max(yInward, 0.));
-
-		const auto x = std::clamp(
-			diff.x(),
-			hasLeft ? borders.left : xMin,
-			hasLeft ? xMin : borders.right);
-		const auto y = std::clamp(
-			diff.y(),
-			hasTop ? borders.top : yMin,
-			hasTop ? yMin : borders.bottom);
-		return QPoint(x, y);
-	}();
-	auto result = crop - QMargins(
-		hasLeft ? diff.x() : 0,
-		hasTop ? diff.y() : 0,
-		hasRight ? -diff.x() : 0,
-		hasBottom ? -diff.y() : 0);
-	const auto &bounds = _down.bounds;
-	result.setLeft(std::max(result.left(), bounds.left()));
-	result.setTop(std::max(result.top(), bounds.top()));
-	result.setRight(std::min(result.right(), bounds.right()));
-	result.setBottom(std::min(result.bottom(), bounds.bottom()));
-	setCropPaint(std::move(result));
+	const auto edge = _down.edge;
+	const auto diff = pos - PointOfEdge(edge, crop) - _down.point;
+	setCropPaint(FromRust(CropRust::tdesktop_editor_crop_resize(
+		ToRust(crop),
+		ToRust(_innerRect),
+		ToRust(_down.bounds),
+		_down.borders,
+		edge.toInt(),
+		diff.x(),
+		diff.y(),
+		_keepAspectRatio,
+		_down.cropRatio,
+		st::photoEditorCropMinSize)));
 }
 
 void Crop::performMove(const QPoint &pos) {
-	const auto &inner = _down.rect;
-	const auto &b = _down.borders;
-	const auto diffX = std::clamp(pos.x() - _down.point.x(), b.left, b.right);
-	const auto diffY = std::clamp(pos.y() - _down.point.y(), b.top, b.bottom);
-	auto result = inner.translated(diffX, diffY);
-	AdjustCropToInner(result, _down.bounds);
-	setCropPaint(std::move(result));
+	const auto diff = pos - _down.point;
+	setCropPaint(FromRust(CropRust::tdesktop_editor_crop_move(
+		ToRust(_down.rect),
+		ToRust(_down.bounds),
+		_down.borders,
+		diff.x(),
+		diff.y())));
 }
 
 void Crop::mouseMoveEvent(QMouseEvent *e) {
@@ -604,24 +514,10 @@ void Crop::setAspectRatio(float64 ratio) {
 
 	if (!free) {
 		const auto bounds = _innerRect.united(_cropPaint);
-		const auto maxW = bounds.width();
-		const auto maxH = bounds.height();
-		auto newW = maxW;
-		auto newH = maxW / ratio;
-		if (newH > maxH) {
-			newH = maxH;
-			newW = maxH * ratio;
-		}
-
-		const auto center = _cropPaint.center();
-		auto adjusted = QRectF(
-			center.x() - newW / 2.,
-			center.y() - newH / 2.,
-			newW,
-			newH);
-
-		AdjustCropToInner(adjusted, bounds);
-		setCropPaint(std::move(adjusted));
+		setCropPaint(FromRust(CropRust::tdesktop_editor_crop_fit_aspect(
+			ToRust(_cropPaint),
+			ToRust(bounds),
+			ratio)));
 		const auto was = saveCropRect();
 		convertCropPaintToOriginal();
 		if (saveCropRect() != was) {

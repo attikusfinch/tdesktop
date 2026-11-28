@@ -10,6 +10,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "editor/scene/scene_item_base.h"
 
 namespace Editor {
+namespace ShapeGeometry {
+struct Arrow;
+} // namespace ShapeGeometry
 
 class ItemShape final : public ItemBase {
 public:
@@ -55,21 +58,13 @@ protected:
 	void hoverMoveEvent(QGraphicsSceneHoverEvent *event) override;
 	[[nodiscard]] QRectF visibleRect() const override;
 private:
-	struct ArrowPoints {
-		QPointF start;
-		QPointF control;
-		QPointF end;
-		float64 headSide = 0.;
-	};
-
 	bool applyFrameSize(float64 width, float64 height, bool draft);
 	[[nodiscard]] QRectF shapeRect() const;
 	[[nodiscard]] float64 direction() const;
 	[[nodiscard]] QPainterPath shapePath() const;
 	[[nodiscard]] QPainterPath arrowShaftPath() const;
 	[[nodiscard]] QPainterPath arrowHeadPath() const;
-	[[nodiscard]] float64 arrowHeadSide(float64 width) const;
-	[[nodiscard]] ArrowPoints arrowPoints() const;
+	[[nodiscard]] ShapeGeometry::Arrow arrowPoints() const;
 	[[nodiscard]] QRectF bendHandleRect() const;
 	[[nodiscard]] bool overBendHandle(const QPointF &pos) const;
 	void updateBend(const QPointF &pos);

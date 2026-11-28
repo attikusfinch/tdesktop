@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "editor/scene/scene_item_line.h"
 
+#include "editor/editor_shape_rust.h"
+
 #include <QGraphicsScene>
 #include <QtGui/QPainter>
 
@@ -42,16 +44,21 @@ bool ItemLine::applyEraser(const QPixmap &mask, const QPointF &maskPos) {
 		return false;
 	}
 	const auto maskSize = mask.size() / float64(mask.devicePixelRatio());
-	const auto localTopLeft = maskPos - pos();
-	const auto localRect = QRectF(localTopLeft, maskSize);
-	if (!localRect.intersects(_rect)) {
+	const auto itemPos = pos();
+	auto local = ShapeGeometry::Point();
+	if (!ShapeGeometry::tdesktop_editor_line_eraser_overlap(
+			{ maskPos.x(), maskPos.y() },
+			{ itemPos.x(), itemPos.y() },
+			{ float64(maskSize.width()), float64(maskSize.height()) },
+			{ _rect.width(), _rect.height() },
+			&local)) {
 		return false;
 	}
 	auto image = _pixmap.toImage().convertToFormat(
 		QImage::Format_ARGB32_Premultiplied);
 	auto p = QPainter(&image);
 	p.setCompositionMode(QPainter::CompositionMode_DestinationOut);
-	p.drawPixmap(localTopLeft, mask);
+	p.drawPixmap(QPointF(local.x, local.y), mask);
 	p.end();
 	_pixmap = QPixmap::fromImage(std::move(image));
 	update();
