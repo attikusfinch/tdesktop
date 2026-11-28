@@ -483,6 +483,18 @@ struct JsonGroupPhotoAction {
 	std::uint8_t spoilered;
 };
 
+struct JsonMessageOrigins {
+	JsonBytes from;
+	JsonBytes fromId;
+	JsonBytes author;
+	JsonBytes forwardedFrom;
+	JsonBytes forwardedFromId;
+	JsonBytes savedFrom;
+	JsonBytes replyToMessageId;
+	JsonBytes replyToPeerId;
+	JsonBytes viaBot;
+};
+
 struct JsonRichNode {
 	JsonBytes text;
 	JsonBytes additional;
@@ -794,6 +806,10 @@ void desktop_export_json_membership_action(
 
 void desktop_export_json_group_photo_action(
 	const JsonGroupPhotoAction *input,
+	JsonWriteFields write,
+	void *context);
+void desktop_export_json_message_origins(
+	const JsonMessageOrigins *input,
 	JsonWriteFields write,
 	void *context);
 void desktop_export_json_item_start(

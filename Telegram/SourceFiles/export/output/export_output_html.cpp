@@ -4427,14 +4427,19 @@ auto HtmlWriter::Wrap::pushMessage(
 	}
 	if (!message.inlineButtonRows.empty()) {
 		using Type = HistoryMessageMarkupButton::Type;
+		struct Button {
+			QByteArray text;
+			QByteArray content;
+			QByteArray link;
+			bool url;
+		};
 		const auto endline = u" | "_q;
-		block.append(pushTag("table", { { "class", "bot_buttons_table" } }));
-		block.append(pushTag("tbody"));
+		auto buttons = std::vector<Button>();
+		auto rowSizes = std::vector<std::size_t>();
+		rowSizes.reserve(message.inlineButtonRows.size());
 		for (const auto &row : message.inlineButtonRows) {
-			block.append(pushTag("tr"));
-			block.append(pushTag("td", { { "class", "bot_button_row" } }));
+			rowSizes.push_back(row.size());
 			for (const auto &button : row) {
-				using Attribute = std::pair<QByteArray, QByteArray>;
 				const auto content = (!button.data.isEmpty()
 						? (u"Data: "_q + button.data + endline)
 						: QString())
@@ -4447,13 +4452,38 @@ auto HtmlWriter::Wrap::pushMessage(
 				const auto link = (button.type == Type::Url)
 					? SafeMessageHref(button.data).value_or(QByteArray())
 					: QByteArray();
-				const auto onclick = (button.type != Type::Url)
-					? ("return ShowTextCopied('"
-							+ QString(content)
-								.replace('\\', u"\\\\"_q)
-								.replace('\'', u"\\'"_q)
-							+ "');").toUtf8()
+				buttons.push_back({
+					button.text.toUtf8(),
+					content.toUtf8(),
+					link,
+					button.type == Type::Url,
+				});
+			}
+		}
+		auto inputs = std::vector<HtmlRust::KeyboardButtonInput>();
+		inputs.reserve(buttons.size());
+		for (const auto &button : buttons) {
+			inputs.push_back({
+				button.text,
+				button.content,
+				button.link,
+				button.url,
+			});
+		}
+		auto emitRow = [&](const HtmlRust::KeyboardButtonPlan *row,
+				std::size_t size) {
+			using Attribute = std::pair<QByteArray, QByteArray>;
+			const auto read = [](HtmlRust::Bytes bytes) {
+				return bytes.size
+					? QByteArray(bytes.data, bytes.size)
 					: QByteArray();
+			};
+			block.append(pushTag("tr"));
+			block.append(pushTag("td", { { "class", "bot_button_row" } }));
+			for (auto i = std::size_t(0); i != size; ++i) {
+				const auto &button = row[i];
+				const auto link = read(button.href);
+				const auto onclick = read(button.onclick);
 				block.append(pushTag("div", { { "class", "bot_button" } }));
 				block.append(pushTag("a", {
 					link.isEmpty() ? Attribute() : Attribute{ "href", link },
@@ -4462,12 +4492,12 @@ auto HtmlWriter::Wrap::pushMessage(
 						: Attribute{ "onclick", onclick },
 				}));
 				block.append(pushTag("div"));
-				block.append(SerializeString(button.text.toUtf8()));
+				block.append(read(button.escapedText));
 				block.append(popTag());
 				block.append(popTag());
 				block.append(popTag());
 
-				if (&button != &row.back()) {
+				if (button.separator) {
 					block.append(pushTag("div", {
 						{ "class", "bot_button_column_separator" }
 					}));
@@ -4476,7 +4506,20 @@ auto HtmlWriter::Wrap::pushMessage(
 			}
 			block.append(popTag());
 			block.append(popTag());
-		}
+		};
+		block.append(pushTag("table", { { "class", "bot_buttons_table" } }));
+		block.append(pushTag("tbody"));
+		HtmlRust::tg_export_html_plan_keyboard(
+			inputs.data(),
+			inputs.size(),
+			rowSizes.data(),
+			rowSizes.size(),
+			&emitRow,
+			[](void *context,
+					const HtmlRust::KeyboardButtonPlan *row,
+					std::size_t size) {
+				(*static_cast<decltype(emitRow)*>(context))(row, size);
+			});
 		block.append(popTag());
 		block.append(popTag());
 	}
@@ -4492,21 +4535,30 @@ auto HtmlWriter::Wrap::pushMessage(
 		block.append(pushTag("span", {
 			{ "class", "reactions" },
 		}));
+		auto rows = std::vector<HtmlRust::ReactionRow>();
+		rows.reserve(message.reactions.size());
 		for (const auto &reaction : message.reactions) {
-			auto reactionClass = QByteArray("reaction");
+			auto active = false;
 			for (const auto &recent : reaction.recent) {
-				const auto peer = peers.peer(recent.peerId);
+				const auto &peer = peers.peer(recent.peerId);
 				if (peer.user() && peer.user()->isSelf) {
-					reactionClass += " active";
+					active = true;
 					break;
 				}
 			}
-			if (reaction.type == Reaction::Type::Paid) {
-				reactionClass += " paid";
-			}
-
+			rows.push_back({
+				.recentCount = reaction.recent.size(),
+				.count = reaction.count,
+				.paid = (reaction.type == Reaction::Type::Paid),
+				.active = active,
+			});
+		}
+		HtmlRust::tg_export_html_reactions(rows.data(), rows.size());
+		for (auto i = std::size_t(); i != rows.size(); ++i) {
+			const auto &reaction = message.reactions[i];
+			const auto &row = rows[i];
 			block.append(pushTag("span", {
-				{ "class", reactionClass },
+				{ "class", row.classes },
 			}));
 			block.append(pushTag("span", {
 				{ "class", "emoji" },
@@ -4547,8 +4599,7 @@ auto HtmlWriter::Wrap::pushMessage(
 				}
 				block.append(popTag());
 			}
-			if (reaction.recent.empty()
-				|| (reaction.count > reaction.recent.size())) {
+			if (row.showCount) {
 				block.append(pushTag("span", {
 					{ "class", "count" },
 				}));

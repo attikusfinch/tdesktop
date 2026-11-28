@@ -1429,14 +1429,7 @@ QByteArray SerializeMessage(
 	const auto wrapUserName = [&](UserId userId) {
 		return StringAllowNull(user(userId).name());
 	};
-	const auto pushFrom = [&](const QByteArray &label = "from") {
-		if (message.fromId) {
-			pushBare(label, wrapPeerName(message.fromId));
-			push(label + "_id", message.fromId);
-		}
-	};
-	const auto pushReplyToMsgId = [&](
-			const QByteArray &label = "reply_to_message_id") {
+	const auto pushReplyToMsgId = [&](const QByteArray &label) {
 		if (message.replyToMsgId) {
 			push(label, message.replyToMsgId);
 			if (message.replyToPeerId) {
@@ -1453,7 +1446,10 @@ QByteArray SerializeMessage(
 		return SerializeArray(context, names);
 	};
 	const auto pushActor = [&] {
-		pushFrom("actor");
+		if (message.fromId) {
+			pushBare("actor", wrapPeerName(message.fromId));
+			push("actor_id", message.fromId);
+		}
 	};
 	const auto pushAction = [&](const QByteArray &action) {
 		push("action", action);
@@ -1984,29 +1980,47 @@ QByteArray SerializeMessage(
 	}, [](v::null_t) {});
 
 	if (v::is_null(message.action.content)) {
-		pushFrom();
-		push("author", message.signature);
-		if (message.forwardedFromId) {
-			pushBare(
-				"forwarded_from",
-				wrapPeerName(message.forwardedFromId));
-			push("forwarded_from_id", message.forwardedFromId);
-		} else if (!message.forwardedFromName.isEmpty()) {
-			pushBare(
-				"forwarded_from",
-				StringAllowNull(message.forwardedFromName));
-		}
-		if (message.savedFromChatId) {
-			pushBare("saved_from", wrapPeerName(message.savedFromChatId));
-		}
-		pushReplyToMsgId();
-		if (message.viaBotId) {
-			const auto username = FormatUsername(
-				user(message.viaBotId).username);
-			if (!username.isEmpty()) {
-				push("via_bot", username);
-			}
-		}
+		const auto from = message.fromId
+			? wrapPeerName(message.fromId)
+			: QByteArray();
+		const auto fromId = message.fromId
+			? wrapPeerId(message.fromId)
+			: QByteArray();
+		const auto forwardedFrom = message.forwardedFromId
+			? wrapPeerName(message.forwardedFromId)
+			: !message.forwardedFromName.isEmpty()
+			? StringAllowNull(message.forwardedFromName)
+			: QByteArray();
+		const auto forwardedFromId = message.forwardedFromId
+			? wrapPeerId(message.forwardedFromId)
+			: QByteArray();
+		const auto savedFrom = message.savedFromChatId
+			? wrapPeerName(message.savedFromChatId)
+			: QByteArray();
+		const auto replyToMessageId = message.replyToMsgId
+			? NumberToString(message.replyToMsgId)
+			: QByteArray();
+		const auto replyToPeerId = (message.replyToMsgId && message.replyToPeerId)
+			? wrapPeerId(message.replyToPeerId)
+			: QByteArray();
+		const auto viaBot = message.viaBotId
+			? FormatUsername(user(message.viaBotId).username)
+			: QByteArray();
+		const auto origins = details::JsonMessageOrigins{
+			BorrowJsonBytes(from),
+			BorrowJsonBytes(fromId),
+			BorrowJsonBytes(message.signature),
+			BorrowJsonBytes(forwardedFrom),
+			BorrowJsonBytes(forwardedFromId),
+			BorrowJsonBytes(savedFrom),
+			BorrowJsonBytes(replyToMessageId),
+			BorrowJsonBytes(replyToPeerId),
+			BorrowJsonBytes(viaBot),
+		};
+		details::desktop_export_json_message_origins(
+			&origins,
+			appendFields,
+			&values);
 	}
 
 	v::match(message.media.content, [&](const Photo &photo) {

@@ -639,6 +639,29 @@ struct GroupCallScheduledInput {
 	bool is_channel;
 };
 
+struct KeyboardButtonInput {
+	Bytes text;
+	Bytes copyContent;
+	Bytes href;
+	bool url;
+};
+
+struct KeyboardButtonPlan {
+	Bytes escapedText;
+	Bytes href;
+	Bytes onclick;
+	bool separator;
+};
+
+struct ReactionRow {
+	std::size_t recentCount;
+	std::uint32_t count;
+	bool paid;
+	bool active;
+	bool showCount = false;
+	const char *classes = nullptr;
+};
+
 using Write = void (*)(void *, const char *, std::size_t);
 
 // All buffers are borrowed for the duration of the call. The sink consumes
@@ -897,6 +920,16 @@ void tg_export_html_group_call_scheduled(
 	const GroupCallScheduledInput &input,
 	void *context,
 	Write write);
+
+void tg_export_html_plan_keyboard(
+	const KeyboardButtonInput *buttons,
+	std::size_t buttonCount,
+	const std::size_t *rowSizes,
+	std::size_t rowCount,
+	void *context,
+	void (*write)(void *, const KeyboardButtonPlan *, std::size_t));
+
+void tg_export_html_reactions(ReactionRow *rows, std::size_t count);
 
 void tg_export_html_escape(
 	Bytes value, bool linkify, void *context, Write write);

@@ -11,6 +11,7 @@ mod keyboards;
 mod lists;
 mod membership;
 mod message_media;
+mod origins;
 mod other_data;
 mod poll_todos;
 mod reactions;
