@@ -9,7 +9,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "base/timer.h"
 
-#include <crl/crl_time.h>
+#include "media/player/media_player_listen_rust.h"
 
 class DocumentData;
 
@@ -25,14 +25,13 @@ public:
 	void finalize();
 
 private:
+	void apply(ListenEvent event);
 	void report();
 	void pauseTimedOut();
 
 	DocumentData *_document = nullptr;
 	FullMsgId _contextId;
-	crl::time _listenedMs = 0;
-	crl::time _playStartedAt = 0;
-	bool _playing = false;
+	ListenAccounting _accounting;
 	base::Timer _pauseTimer;
 
 };

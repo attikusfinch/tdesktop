@@ -290,7 +290,6 @@ private:
 		not_null<const Data*> data) const;
 	void validateShuffleData(not_null<Data*> data);
 	void setupShuffleData(not_null<Data*> data);
-	void ensureShuffleMove(not_null<Data*> data, int delta);
 
 	void handleStreamingUpdate(
 		not_null<Data*> data,
