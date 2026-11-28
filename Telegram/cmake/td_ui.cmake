@@ -151,6 +151,7 @@ PRIVATE
 
     countries/countries_instance.cpp
     countries/countries_instance.h
+    countries/countries_phones_bridge.h
 
     data/raw/raw_countries_bounds.cpp
     data/raw/raw_countries_bounds.h

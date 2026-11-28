@@ -157,7 +157,7 @@ def progress():
         batches.append({"name": name, "scope": scope, "status": status,
                         "integrated": state.startswith("подключено в исходниках"),
                         "active": state.startswith(("в работе", "в процессе"))})
-    target = re.search(r"^Ориентир[^.\n]*\b12 часов[^.\n]*", current, re.MULTILINE)
+    target = re.search(r"^Целевой срок проекта[^.\n]*", current, re.MULTILINE)
     pilot = sections.get("Проверенный пилот", report)
     fields = {r[1].strip(): r[2].strip() for line in pilot.splitlines()
               if len(r := line.split("|")) == 4}
