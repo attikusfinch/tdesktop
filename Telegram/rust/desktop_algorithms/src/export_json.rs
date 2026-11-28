@@ -8,6 +8,7 @@ mod poll_todos;
 mod reactions;
 mod references;
 mod sessions;
+mod story_slices;
 mod tables;
 
 use std::ffi::c_void;

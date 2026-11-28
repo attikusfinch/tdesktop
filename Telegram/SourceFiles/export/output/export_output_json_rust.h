@@ -235,6 +235,23 @@ struct JsonRichMapPoint {
 	std::uint8_t hasAccuracyRadius;
 };
 
+struct JsonUserpicSliceItem {
+	JsonBytes date;
+	JsonBytes date_unixtime;
+	JsonBytes path;
+	std::uint8_t skip_reason;
+};
+
+struct JsonStorySliceItem {
+	JsonBytes date;
+	JsonBytes date_unixtime;
+	JsonBytes expires;
+	JsonBytes expires_unixtime;
+	JsonBytes path;
+	std::uint8_t skip_reason;
+	std::uint8_t pinned;
+};
+
 struct JsonRichNode {
 	JsonBytes text;
 	JsonBytes additional;
@@ -406,6 +423,21 @@ void desktop_export_json_rich_map_point(
 	std::size_t depth,
 	JsonWrite write,
 	void *context) noexcept;
+void desktop_export_json_userpics_slice(
+	const JsonUserpicSliceItem *items,
+	std::size_t count,
+	std::size_t depth,
+	std::uint8_t had_item,
+	JsonWrite write,
+	void *context);
+
+void desktop_export_json_stories_slice(
+	const JsonStorySliceItem *items,
+	std::size_t count,
+	std::size_t depth,
+	std::uint8_t had_item,
+	JsonWrite write,
+	void *context);
 void desktop_export_json_item_start(
 	const JsonBytes *key,
 	std::size_t depth,

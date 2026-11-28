@@ -124,6 +124,49 @@ struct SlideshowPlan {
 	bool controls;
 };
 
+struct PollRow {
+	Bytes text;
+	std::int32_t votes;
+	bool chosen;
+};
+
+struct PollRowTags {
+	Bytes answerOpen;
+	Bytes answerClose;
+	Bytes totalOpen;
+	Bytes totalClose;
+};
+
+struct GiveawayTags {
+	Bytes title;
+	Bytes titleClose;
+	Bytes body;
+	Bytes bodyClose;
+};
+
+struct GiveawayStartInput {
+	std::uint64_t credits;
+	std::int32_t quantity;
+	std::int32_t months;
+	bool all;
+	bool anyChannel;
+	bool anyGroup;
+	std::size_t channelCount;
+	Bytes additionalPrize;
+	Bytes date;
+	const Bytes *countries;
+	std::size_t countryCount;
+};
+
+struct GiveawayResultsInput {
+	std::uint64_t credits;
+	std::int32_t winnersCount;
+	std::int32_t unclaimedCount;
+	Bytes link;
+	const Bytes *winners;
+	std::size_t winnerCount;
+};
+
 using Write = void (*)(void *, const char *, std::size_t);
 
 // All buffers are borrowed for the duration of the call. The sink consumes
@@ -161,6 +204,26 @@ bool tg_export_html_plan_slideshow(
 	const GallerySize *sizes,
 	std::size_t count,
 	SlideshowPlan *plan);
+
+void tg_export_html_poll_rows(
+	const PollRow *rows,
+	std::size_t count,
+	const PollRowTags &tags,
+	std::int32_t totalVotes,
+	void *context,
+	Write write);
+
+void tg_export_html_giveaway_start(
+	const GiveawayTags &tags,
+	const GiveawayStartInput &input,
+	void *context,
+	Write write);
+
+void tg_export_html_giveaway_results(
+	const GiveawayTags &tags,
+	const GiveawayResultsInput &input,
+	void *context,
+	Write write);
 
 void tg_export_html_escape(
 	Bytes value, bool linkify, void *context, Write write);
