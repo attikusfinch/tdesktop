@@ -24,6 +24,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "main/main_account.h"
 #include "main/main_session.h"
 #include "media/audio/media_audio.h"
+#include "media/player/media_player_controls_rust.h"
 #include "media/streaming/media_streaming_instance.h"
 #include "media/streaming/media_streaming_player.h"
 #include "media/system_media_controls_video.h"
@@ -31,8 +32,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 namespace Media {
 namespace {
-
-constexpr auto kSkipMs = crl::time(15 * 1000);
 
 [[nodiscard]] auto RepeatModeToLoopStatus(Media::RepeatMode mode) {
 	using Mode = Media::RepeatMode;
@@ -258,6 +257,7 @@ SystemMediaControlsManager::SystemMediaControlsManager()
 	using PlaybackStatus
 		= base::Platform::SystemMediaControls::PlaybackStatus;
 	using Command = base::Platform::SystemMediaControls::Command;
+	using namespace PlayerControlsRust;
 
 	_controls->setApplicationName(AppName.utf16());
 	const auto inited = _controls->init();
@@ -428,15 +428,14 @@ SystemMediaControlsManager::SystemMediaControlsManager()
 			case Command::Quit: _videoDelegate->smtcStop(); break;
 			case Command::SkipForward:
 			case Command::SkipBackward: {
-				if (_videoState.seekable && _videoState.duration > 0) {
-					const auto delta = (command == Command::SkipForward)
-						? kSkipMs
-						: -kSkipMs;
-					const auto position = std::clamp(
-						crl::time(_videoState.position + delta),
-						crl::time(0),
-						_videoState.duration);
-					_videoDelegate->smtcSeek(position);
+				if (_videoState.seekable) {
+					const auto position = tdesktop_player_controls_skip(
+						_videoState.position,
+						_videoState.duration,
+						command == Command::SkipForward);
+					if (position >= 0) {
+						_videoDelegate->smtcSeek(position);
+					}
 				}
 				break;
 			}
@@ -483,14 +482,11 @@ SystemMediaControlsManager::SystemMediaControlsManager()
 		case Command::SkipForward:
 		case Command::SkipBackward: {
 			const auto state = mediaPlayer->getState(type);
-			if (state.length > 0) {
-				const auto delta = (command == Command::SkipForward)
-					? kSkipMs
-					: -kSkipMs;
-				const auto position = std::clamp(
-					crl::time(state.position + delta),
-					crl::time(0),
-					crl::time(state.length));
+			const auto position = tdesktop_player_controls_skip(
+				state.position,
+				state.length,
+				command == Command::SkipForward);
+			if (position >= 0) {
 				mediaPlayer->finishSeeking(
 					type,
 					position / float64(state.length));
@@ -553,15 +549,23 @@ SystemMediaControlsManager::SystemMediaControlsManager()
 					? _videoState.speed
 					: lookupPlaybackRate();
 			};
-			if (rate == actual()) {
-				return;
-			} else if (!std::isfinite(rate) || rate <= 0.) {
-			} else if (!_videoDelegate) {
-				applyAudioPlaybackSpeed(
-					std::clamp(rate, kSpeedMin, kSpeedMax));
-			} else if (_videoState.speedControllable) {
-				_videoDelegate->smtcSetSpeed(
-					std::clamp(rate, kSpeedMin, kSpeedMax));
+			const auto current = actual();
+			const auto request = tdesktop_player_controls_rate_request(
+				rate,
+				current,
+				kSpeedMin,
+				kSpeedMax,
+				_videoDelegate != nullptr,
+				_videoDelegate && _videoState.speedControllable);
+			switch (request.action) {
+			case RateAction::Unchanged: return;
+			case RateAction::Restore: break;
+			case RateAction::Audio:
+				applyAudioPlaybackSpeed(request.rate);
+				break;
+			case RateAction::Video:
+				_videoDelegate->smtcSetSpeed(request.rate);
+				break;
 			}
 			// the value written by a client stays otherwise
 			_controls->setPlaybackRate(actual());
@@ -601,19 +605,28 @@ SystemMediaControlsManager::SystemMediaControlsManager()
 					? Core::App().settings().videoVolume()
 					: Core::App().settings().songVolume();
 			};
-			const auto clamped = std::isnan(volume)
-				? current()
-				: std::clamp(volume, 0., 1.);
-			if (clamped == current()) {
-			} else if (_videoDelegate) {
-				_videoDelegate->smtcSetVolume(clamped);
-			} else {
-				Player::mixer()->setSongVolume(clamped);
-				if (clamped > 0) {
-					Core::App().settings().setRememberedSongVolume(clamped);
+			const auto fallback = std::isnan(volume) ? current() : 0.;
+			const auto actual = current();
+			const auto request = tdesktop_player_controls_volume_request(
+				volume,
+				fallback,
+				actual,
+				_videoDelegate != nullptr);
+			switch (request.action) {
+			case VolumeAction::Unchanged: break;
+			case VolumeAction::Video:
+				_videoDelegate->smtcSetVolume(request.volume);
+				break;
+			case VolumeAction::Audio:
+			case VolumeAction::RememberAudio:
+				Player::mixer()->setSongVolume(request.volume);
+				if (request.action == VolumeAction::RememberAudio) {
+					Core::App().settings().setRememberedSongVolume(
+						request.volume);
 				}
-				Core::App().settings().setSongVolume(clamped);
+				Core::App().settings().setSongVolume(request.volume);
 				Core::App().saveSettingsDelayed();
+				break;
 			}
 			// volume changes are silent if the value is the same
 			_controls->setVolume(current());
