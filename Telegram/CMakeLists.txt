@@ -144,6 +144,7 @@ PRIVATE
     api/api_authorizations.h
     api/api_blocked_peers.cpp
     api/api_blocked_peers.h
+    api/api_blocked_peers_bridge.h
     api/api_bot.cpp
     api/api_bot.h
     api/api_bot_info.cpp
