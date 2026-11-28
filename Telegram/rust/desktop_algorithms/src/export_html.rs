@@ -1,3 +1,4 @@
+mod admin_actions;
 mod articles;
 mod attribution;
 mod bot_permissions;

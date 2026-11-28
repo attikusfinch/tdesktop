@@ -91,12 +91,7 @@ QByteArray FloatAllowNull(float64 value) {
 
 QByteArray SerializeObject(
 		Context &context,
-		const std::vector<std::pair<QByteArray, QByteArray>> &values) {
-	auto fields = std::vector<details::JsonField>();
-	fields.reserve(values.size());
-	for (const auto &[key, value] : values) {
-		fields.push_back({ BorrowJsonBytes(key), BorrowJsonBytes(value) });
-	}
+		const std::vector<details::JsonField> &fields) {
 	auto result = QByteArray();
 	details::desktop_export_json_object(
 		fields.data(),
@@ -1294,18 +1289,38 @@ QByteArray SerializeMessage(
 		const QString &internalLinksDomain) {
 	using namespace Data;
 
-	auto values = std::vector<std::pair<QByteArray, QByteArray>>();
-	using Fields = decltype(values);
+	struct Fields {
+		std::vector<QByteArray> storage;
+		std::vector<details::JsonField> fields;
+	};
+	auto values = Fields();
 	const auto appendFields = [](
 			void *context,
 			const details::JsonField *fields,
 			std::size_t count) noexcept {
 		auto &result = *static_cast<Fields*>(context);
+		auto batch = QByteArray();
 		for (auto i = std::size_t(); i != count; ++i) {
 			const auto &[key, value] = fields[i];
-			result.emplace_back(
-				QByteArray(key.data, qsizetype(key.size)),
-				QByteArray(value.data, qsizetype(value.size)));
+			if (value.size) {
+				batch.append(key.data, qsizetype(key.size));
+				batch.append(value.data, qsizetype(value.size));
+			}
+		}
+		if (batch.isEmpty()) {
+			return;
+		}
+		auto position = result.storage.emplace_back(std::move(batch)).constData();
+		for (auto i = std::size_t(); i != count; ++i) {
+			const auto &[key, value] = fields[i];
+			if (value.size) {
+				result.fields.push_back({
+					{ position, key.size },
+					{ position + key.size, value.size },
+				});
+				position += key.size;
+				position += value.size;
+			}
 		}
 	};
 
@@ -1337,19 +1352,21 @@ QByteArray SerializeMessage(
 	};
 	details::desktop_export_json_message_header(&header, appendFields, &values);
 	if (unsupported) {
-		return SerializeObject(context, values);
+		return SerializeObject(context, values.fields);
 	}
 
 	const auto serialized = [&] {
 		context.nesting.pop_back();
-		return SerializeObject(context, values);
+		return SerializeObject(context, values.fields);
 	};
 
 	const auto pushBare = [&](
 			const QByteArray &key,
 			const QByteArray &value) {
 		if (!value.isEmpty()) {
-			values.emplace_back(key, value);
+			const auto storedKey = BorrowJsonBytes(values.storage.emplace_back(key));
+			const auto storedValue = BorrowJsonBytes(values.storage.emplace_back(value));
+			values.fields.push_back({ storedKey, storedValue });
 		}
 	};
 
