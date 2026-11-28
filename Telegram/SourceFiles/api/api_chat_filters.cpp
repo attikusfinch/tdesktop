@@ -7,6 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "api/api_chat_filters.h"
 
+#include "api/api_shared_chat_folders_bridge.h"
 #include "api/api_text_entities.h"
 #include "apiwrap.h"
 #include "base/event_filter.h"
@@ -47,6 +48,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 namespace Api {
 namespace {
+
+using namespace SharedChatFoldersBridge;
 
 enum class ToggleAction {
 	Adding,
@@ -196,6 +199,8 @@ private:
 	base::flat_set<not_null<PeerData*>> _checkable;
 	std::vector<not_null<PeerData*>> _chats;
 	std::vector<not_null<PeerData*>> _additional;
+	// Subtitle counts and bulk selection use peer identity, while rows use PeerId.
+	std::vector<std::uint64_t> _peerKeys;
 	rpl::variable<base::flat_set<not_null<PeerData*>>> _selected;
 
 	int _minTopHeight = 0;
@@ -341,9 +346,10 @@ void ImportInvite(
 
 	const auto peer = peers.front();
 	const auto api = &peer->session().api();
+	const auto updates = td_shared_folder_join_updates(!slug.isEmpty());
 	const auto callback = [=](const MTPUpdates &result) {
 		api->applyUpdates(result);
-		if (slug.isEmpty()) {
+		if (updates) {
 			peer->owner().chatsFilters().moreChatsHide(filterId, true);
 		}
 		done();
@@ -354,7 +360,7 @@ void ImportInvite(
 	auto inputs = peers | ranges::views::transform([](auto peer) {
 		return MTPInputPeer(peer->input());
 	}) | ranges::to<QVector<MTPInputPeer>>();
-	if (!slug.isEmpty()) {
+	if (!updates) {
 		api->request(MTPchatlists_JoinChatlistInvite(
 			MTP_string(slug),
 			MTP_vector<MTPInputPeer>(std::move(inputs))
@@ -390,61 +396,66 @@ void ToggleChatsController::prepare() {
 				|| peer->asChannel()->isCommunity())
 			: false;
 	};
-	const auto add = [&](not_null<PeerData*> peer, bool additional = false) {
-		const auto disable = disabled(peer);
-		const auto channel = peer->asChannel();
-		const auto willDisable = disable
-			|| (additional && _action == ToggleAction::Adding);
-		const auto previewable = channel
-			&& channel->hasUsername()
-			&& !willDisable;
+	auto candidates = std::vector<Candidate>();
+	const auto primary = _chats.size();
+	const auto total = primary + _additional.size();
+	candidates.reserve(total);
+	_peerKeys.clear();
+	_peerKeys.reserve(total);
+	for (const auto *list : { &_chats, &_additional }) {
+		for (const auto peer : *list) {
+			const auto channel = peer->asChannel();
+			candidates.push_back({
+				peer->id.value,
+				disabled(peer),
+				channel && channel->hasUsername(),
+			});
+			_peerKeys.push_back(reinterpret_cast<std::uintptr_t>(peer.get()));
+		}
+	}
+	auto rows = std::vector<Row>(total);
+	rows.resize(td_shared_folder_rows(
+		candidates.data(),
+		primary,
+		total,
+		_action == ToggleAction::Removing,
+		rows.data()));
+	for (const auto &entry : rows) {
+		const auto peer = (entry.index < primary)
+			? _chats[entry.index]
+			: _additional[entry.index - primary];
 		auto row = [&]() -> std::unique_ptr<PeerListRow> {
-			if (!additional && disable) {
+			if (entry.inaccessible) {
 				return MakeFilterChatRow(
 					peer,
 					tr::lng_filters_link_inaccessible(tr::now),
 					true);
-			} else if (previewable) {
+			} else if (entry.previewable) {
 				return std::make_unique<PreviewableRow>(peer);
 			}
 			return std::make_unique<PeerListRow>(peer);
 		}();
 		if (delegate()->peerListFindRow(peer->id.value)) {
-			return;
+			continue;
 		}
 		const auto raw = row.get();
 		delegate()->peerListAppendRow(std::move(row));
-		if (!disable
-			&& (!additional || _action == ToggleAction::Removing)) {
+		if (entry.checkable) {
 			_checkable.emplace(peer);
 			if (const auto status = FilterChatStatusText(peer)
 				; !status.isEmpty()) {
 				raw->setCustomStatus(status);
 			}
 		}
-		if (disable) {
-		} else if (!additional) {
+		if (entry.selected) {
 			delegate()->peerListSetRowChecked(raw, true);
 			raw->finishCheckedAnimation();
 			selected.emplace(peer);
-		} else if (_action == ToggleAction::Adding) {
+		} else if (entry.alreadyJoined) {
 			raw->setDisabledState(PeerListRow::State::DisabledChecked);
 			raw->setCustomStatus(peer->isBroadcast()
 				? tr::lng_filters_link_already_channel(tr::now)
 				: tr::lng_filters_link_already_group(tr::now));
-		}
-	};
-	for (const auto &peer : _chats) {
-		if (!disabled(peer)) {
-			add(peer);
-		}
-	}
-	for (const auto &peer : _additional) {
-		add(peer, true);
-	}
-	for (const auto &peer : _chats) {
-		if (disabled(peer)) {
-			add(peer);
 		}
 	}
 	setupAboveWidget();
@@ -456,13 +467,15 @@ void ToggleChatsController::prepare() {
 
 void ToggleChatsController::rowClicked(not_null<PeerListRow*> row) {
 	const auto peer = row->peer();
-	if (!_checkable.contains(peer)) {
+	const auto click = td_shared_folder_click(
+		_checkable.contains(peer), row->checked());
+	if (click == Click::Ignore) {
 		return;
 	}
-	const auto checked = row->checked();
+	const auto check = (click == Click::Check);
 	auto selected = _selected.current();
-	delegate()->peerListSetRowChecked(row, !checked);
-	if (checked) {
+	delegate()->peerListSetRowChecked(row, check);
+	if (!check) {
 		selected.remove(peer);
 	} else {
 		selected.emplace(peer);
@@ -505,25 +518,11 @@ void ToggleChatsController::setupAboveWidget() {
 	const auto realAbove = container->add(
 		object_ptr<Ui::VerticalLayout>(container));
 	Ui::AddDivider(realAbove);
-	const auto totalCount = [&] {
-		if (_chats.empty()) {
-			return _additional.size();
-		} else if (_additional.empty()) {
-			return _chats.size();
-		}
-		auto result = _chats.size();
-		for (const auto &peer : _additional) {
-			if (!ranges::contains(_chats, peer)) {
-				++result;
-			}
-		}
-		return result;
-	};
-	const auto count = (_action == ToggleAction::Removing)
-		? totalCount()
-		: _chats.empty()
-		? _additional.size()
-		: _chats.size();
+	const auto count = td_shared_folder_count(
+		_peerKeys.data(),
+		_chats.size(),
+		_peerKeys.size(),
+		_action == ToggleAction::Removing);
 	const auto selectableCount = int(_checkable.size());
 	auto selectedCount = _selected.value(
 	) | rpl::map([](const base::flat_set<not_null<PeerData*>> &selected) {
@@ -559,12 +558,18 @@ void ToggleChatsController::toggleAllSelected(bool select) {
 		}
 		selected = {};
 	} else {
+		const auto additional = _additional.empty()
+			? nullptr
+			: _peerKeys.data() + _chats.size();
 		const auto count = delegate()->peerListFullRowsCount();
 		for (auto i = 0; i != count; ++i) {
 			const auto row = delegate()->peerListRowAt(i);
 			const auto peer = row->peer();
-			if (_action != ToggleAction::Adding ||
-				!ranges::contains(_additional, peer)) {
+			if (td_shared_folder_select_all(
+					reinterpret_cast<std::uintptr_t>(peer.get()),
+					additional,
+					_additional.size(),
+					_action == ToggleAction::Removing)) {
 				delegate()->peerListSetRowChecked(row, true);
 				selected.emplace(peer);
 			}
@@ -670,18 +675,25 @@ void ShowImportError(
 	const auto i = ranges::find(list, id, &Data::ChatFilter::id);
 	const auto count = added
 		+ ((i != end(list)) ? int(i->always().size()) : 0);
-	if (error == u"CHANNELS_TOO_MUCH"_q) {
+	switch (td_shared_folder_import_error(error.utf16(), error.size())) {
+	case ImportError::ChannelsLimit:
 		window->show(Box(ChannelsLimitBox, session));
-	} else if (error == u"FILTER_INCLUDE_TOO_MUCH"_q) {
+		break;
+	case ImportError::IncludeLimit:
 		window->show(Box(FilterChatsLimitBox, session, count, true));
-	} else if (error == u"CHATLISTS_TOO_MUCH"_q) {
+		break;
+	case ImportError::ShareableLimit:
 		window->show(Box(ShareableFiltersLimitBox, session));
-	} else {
-		window->showToast((error == u"INVITE_SLUG_EXPIRED"_q)
-			? tr::lng_group_invite_bad_link(tr::now)
-			: error.startsWith(u"FLOOD_WAIT_"_q)
-			? tr::lng_flood_error(tr::now)
-			: error);
+		break;
+	case ImportError::Expired:
+		window->showToast(tr::lng_group_invite_bad_link(tr::now));
+		break;
+	case ImportError::Flood:
+		window->showToast(tr::lng_flood_error(tr::now));
+		break;
+	case ImportError::Other:
+		window->showToast(error);
+		break;
 	}
 }
 
@@ -750,11 +762,13 @@ void ProcessFilterInvite(
 		return;
 	}
 	Core::App().hideMediaView();
-	if (peers.empty() && !filterId) {
+	const auto view = td_shared_folder_invite_view(
+		filterId != 0,
+		!peers.empty());
+	if (view == InviteView::Invalid) {
 		strong->showToast(tr::lng_group_invite_bad_link(tr::now));
 		return;
 	}
-	const auto fullyAdded = (peers.empty() && filterId);
 	auto controller = std::make_unique<ToggleChatsController>(
 		strong,
 		ToggleAction::Adding,
@@ -768,9 +782,9 @@ void ProcessFilterInvite(
 		box->setStyle(st::filterInviteBox);
 
 		using Type = Ui::FilterLinkHeaderType;
-		const auto type = fullyAdded
+		const auto type = (view == InviteView::AllAdded)
 			? Type::AllAdded
-			: !filterId
+			: (view == InviteView::AddingFilter)
 			? Type::AddingFilter
 			: Type::AddingChats;
 		auto badge = raw->selectedValue(
@@ -817,9 +831,12 @@ void ProcessFilterInvite(
 		) | rpl::on_next([=](
 				base::flat_set<not_null<PeerData*>> &&peers) {
 			button->setClickedCallback([=] {
-				if (peers.empty()) {
+				const auto action = td_shared_folder_import_click(
+					!peers.empty(),
+					state->importing);
+				if (action == ImportClick::Close) {
 					box->closeBox();
-				} else if (!state->importing) {
+				} else if (action == ImportClick::Send) {
 					state->importing = true;
 					const auto added = int(peers.size());
 					ImportInvite(slug, filterId, peers, crl::guard(box, [=] {
@@ -921,12 +938,15 @@ void CheckFilterInvite(
 			already = parseList(data.valready_peers());
 		});
 
-		const auto notLoaded = filterId
-			&& !ranges::contains(
+		const auto loaded = filterId
+			&& ranges::contains(
 				owner.chatsFilters().list(),
 				filterId,
 				&Data::ChatFilter::id);
-		if (notLoaded) {
+		const auto lookup = td_shared_folder_invite_lookup(
+			filterId != 0,
+			loaded);
+		if (lookup == InviteLookup::Reload) {
 			const auto lifetime = std::make_shared<rpl::lifetime>();
 			owner.chatsFilters().changed(
 			) | rpl::on_next([=] {
@@ -939,7 +959,7 @@ void CheckFilterInvite(
 					std::move(already));
 			}, *lifetime);
 			owner.chatsFilters().reload();
-		} else if (filterId) {
+		} else if (lookup == InviteLookup::Loaded) {
 			ProcessFilterInvite(
 				weak,
 				slug,
@@ -957,7 +977,7 @@ void CheckFilterInvite(
 				std::move(already));
 		}
 	}, [=](const MTP::Error &error) {
-		if (error.code() != 400) {
+		if (!td_shared_folder_bad_link(error.code())) {
 			return;
 		}
 		ProcessFilterInvite(weak, slug, {}, {}, {}, {}, {});
@@ -968,7 +988,8 @@ void ProcessFilterUpdate(
 		base::weak_ptr<Window::SessionController> weak,
 		FilterId filterId,
 		std::vector<not_null<PeerData*>> missing) {
-	if (const auto strong = missing.empty() ? weak.get() : nullptr) {
+	const auto hide = td_shared_folder_hide_update(!missing.empty());
+	if (const auto strong = hide ? weak.get() : nullptr) {
 		strong->session().data().chatsFilters().moreChatsHide(filterId);
 		return;
 	}
@@ -987,7 +1008,9 @@ void ProcessFilterRemove(
 		return;
 	}
 	Core::App().hideMediaView();
-	if (all.empty() && suggest.empty()) {
+	if (td_shared_folder_skip_removal_picker(
+			!all.empty(),
+			!suggest.empty())) {
 		done({});
 		return;
 	}

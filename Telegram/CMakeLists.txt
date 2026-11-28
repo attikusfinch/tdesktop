@@ -157,6 +157,7 @@ PRIVATE
     api/api_chat_filters.h
     api/api_chat_filters_remove_manager.cpp
     api/api_chat_filters_remove_manager.h
+    api/api_shared_chat_folders_bridge.h
     api/api_chat_invite.cpp
     api/api_chat_invite.h
     api/api_chat_invite_bridge.h

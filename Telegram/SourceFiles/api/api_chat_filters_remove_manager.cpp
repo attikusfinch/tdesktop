@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "api/api_chat_filters_remove_manager.h"
 
 #include "api/api_chat_filters.h"
+#include "api/api_shared_chat_folders_bridge.h"
 #include "apiwrap.h"
 #include "data/data_chat_filters.h"
 #include "data/data_peer.h"
@@ -24,6 +25,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace Api {
 namespace {
 
+using namespace SharedChatFoldersBridge;
+
 void RemoveChatFilter(
 		not_null<Main::Session*> session,
 		FilterId filterId,
@@ -33,7 +36,7 @@ void RemoveChatFilter(
 		MTP_flags(MTPDupdateDialogFilter::Flag(0)),
 		MTP_int(filterId),
 		MTPDialogFilter()));
-	if (leave.empty()) {
+	if (!td_shared_folder_leave_chats(!leave.empty())) {
 		api->request(MTPmessages_UpdateDialogFilter(
 			MTP_flags(MTPmessages_UpdateDialogFilter::Flag(0)),
 			MTP_int(filterId),
@@ -86,14 +89,20 @@ void RemoveComplexChatFilter::request(
 		confirm([=] { RemoveChatFilter(session, id, {}); });
 	};
 	const auto suggestRemoving = Api::ExtractSuggestRemoving(filter);
-	if (suggestRemoving.empty()) {
+	switch (td_shared_folder_remove_request(
+			!suggestRemoving.empty(),
+			_removingRequestId != 0,
+			_removingId == id)) {
+	case RemoveRequest::Confirm:
 		simple();
 		return;
-	} else if (_removingRequestId) {
-		if (_removingId == id) {
-			return;
-		}
+	case RemoveRequest::Wait:
+		return;
+	case RemoveRequest::Replace:
 		session->api().request(_removingRequestId).cancel();
+		break;
+	case RemoveRequest::Send:
+		break;
 	}
 	_removingId = id;
 	_removingRequestId = session->api().request(
