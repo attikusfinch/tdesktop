@@ -1242,6 +1242,7 @@ PRIVATE
     history/view/history_view_about_view.h
     history/view/history_view_bottom_info.cpp
     history/view/history_view_bottom_info.h
+    history/view/bottom_info_bridge.h
     history/view/history_view_chat_preview.cpp
     history/view/history_view_chat_preview.h
     history/view/history_view_chat_section.cpp

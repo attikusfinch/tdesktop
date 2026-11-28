@@ -26,6 +26,11 @@ namespace HistoryView {
 
 using PaintContext = Ui::ChatPaintContext;
 
+namespace BottomInfoBridge {
+struct Geometry;
+struct TextPlan;
+} // namespace BottomInfoBridge
+
 class Message;
 struct TextState;
 
@@ -97,28 +102,23 @@ private:
 	struct Effect;
 
 	void layout();
-	void layoutDateText();
-	void layoutViewsText();
-	void layoutRepliesText();
+	void layoutDateText(const BottomInfoBridge::TextPlan &plan);
+	void layoutViewsText(bool show, int count);
+	void layoutRepliesText(bool show, int count);
 	void layoutEffectText();
 
-	[[nodiscard]] int countEffectMaxWidth() const;
-	[[nodiscard]] int countEffectHeight(int newWidth) const;
+	[[nodiscard]] auto geometry(bool unread = false) const
+		-> BottomInfoBridge::Geometry;
 	void paintEffect(
 		Painter &p,
 		QPoint origin,
-		int left,
-		int top,
-		int availableWidth,
+		QRect image,
 		const PaintContext &context) const;
 
 	QSize countOptimalSize() override;
 	QSize countCurrentSize(int newWidth) override;
 
 	[[nodiscard]] Effect prepareEffectWithId(EffectId id);
-	[[nodiscard]] ClickHandlerPtr replayEffectLink(
-		not_null<const Message*> view,
-		QPoint position) const;
 	[[nodiscard]] ClickHandlerPtr replayEffectLink(
 		not_null<const Message*> view) const;
 

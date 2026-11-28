@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/view/history_view_bottom_info.h"
 
+#include "history/view/bottom_info_bridge.h"
+
 #include "base/unixtime.h"
 #include "chat_helpers/emoji_interactions.h"
 #include "core/click_handler_types.h"
@@ -40,34 +42,20 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace HistoryView {
 namespace {
 
-[[nodiscard]] QString SchedulePeriodText(TimeId period) {
-	struct Entry {
-		TimeId period = 0;
-		QString text;
-	};
-	const auto map = std::vector<Entry>{
-		{ 60, u"minutely"_q },
-		{ 300, u"5-minutely"_q },
-		{ 24 * 60 * 60, tr::lng_repeated_daily(tr::now) },
-		{ 7 * 24 * 60 * 60, tr::lng_repeated_weekly(tr::now) },
-		{ 14 * 24 * 60 * 60, tr::lng_repeated_biweekly(tr::now) },
-		{ 30 * 24 * 60 * 60, tr::lng_repeated_monthly(tr::now) },
-		{
-			91 * 24 * 60 * 60,
-			tr::lng_repeated_every_month(tr::now, lt_count, 3)
-		},
-		{
-			182 * 24 * 60 * 60,
-			tr::lng_repeated_every_month(tr::now, lt_count, 6)
-		},
-		{ 365 * 24 * 60 * 60, tr::lng_repeated_yearly(tr::now) },
-	};
-	for (const auto &entry : map) {
-		if (entry.period >= period) {
-			return entry.text;
-		}
+using namespace BottomInfoBridge;
+
+[[nodiscard]] QString SchedulePeriodText(int period) {
+	switch (period) {
+	case 0: return u"minutely"_q;
+	case 1: return u"5-minutely"_q;
+	case 2: return tr::lng_repeated_daily(tr::now);
+	case 3: return tr::lng_repeated_weekly(tr::now);
+	case 4: return tr::lng_repeated_biweekly(tr::now);
+	case 5: return tr::lng_repeated_monthly(tr::now);
+	case 6: return tr::lng_repeated_every_month(tr::now, lt_count, 3);
+	case 7: return tr::lng_repeated_every_month(tr::now, lt_count, 6);
+	default: return tr::lng_repeated_yearly(tr::now);
 	}
-	return map.back().text;
 }
 
 [[nodiscard]] QString FormatEditedDate(QDateTime sent, QDateTime edited) {
@@ -110,38 +98,36 @@ void BottomInfo::update(Data &&data, int availableWidth) {
 	}
 }
 
-int BottomInfo::countEffectMaxWidth() const {
-	auto result = 0;
-	if (_effect) {
-		result += st::reactionInfoSize;
-		result += st::reactionInfoBetween;
-	}
-	if (result) {
-		result += (st::reactionInfoSkip - st::reactionInfoBetween);
-	}
-	return result;
-}
-
-int BottomInfo::countEffectHeight(int newWidth) const {
-	const auto left = 0;
-	auto x = 0;
-	auto y = 0;
-	auto widthLeft = newWidth;
-	if (_effect) {
-		const auto add = st::reactionInfoBetween;
-		const auto width = st::reactionInfoSize;
-		if (x > left && widthLeft < width) {
-			x = left;
-			y += st::msgDateFont->height;
-			widthLeft = newWidth;
-		}
-		x += width + add;
-		widthLeft -= width + add;
-	}
-	if (x > left) {
-		y += st::msgDateFont->height;
-	}
-	return y;
+auto BottomInfo::geometry(bool unread) const -> BottomInfoBridge::Geometry {
+	const auto views = !_views.isEmpty();
+	const auto replies = !_replies.isEmpty();
+	const auto metrics = Metrics{
+		_authorEditedDate.maxWidth(),
+		views ? _views.maxWidth() : 0,
+		replies ? _replies.maxWidth() : 0,
+		st::msgDateFont->height,
+		st::historySendStateSpace,
+		st::historyPinWidth,
+		st::historySilentWidth,
+		st::historyEphemeralStateWidth,
+		st::historyViewsSpace,
+		st::historyViewsWidth,
+		st::reactionInfoSize,
+		st::reactionInfoBetween,
+		st::reactionInfoSkip,
+		st::effectInfoImage,
+		st::historyShortcutStateSpace,
+	};
+	return tdesktop_bottom_info_geometry(
+		_data.flags.value(),
+		&metrics,
+		views,
+		replies,
+		_effect != nullptr,
+		width(),
+		_effectMaxWidth,
+		height() != minHeight(),
+		unread);
 }
 
 int BottomInfo::firstLineWidth() const {
@@ -166,27 +152,23 @@ TextState BottomInfo::textState(
 		QPoint position) const {
 	const auto item = view->data();
 	auto result = TextState(item);
-	if (const auto link = replayEffectLink(view, position)) {
-		result.link = link;
+	const auto g = geometry();
+	if (_effect && QRect(
+			g.effectX,
+			g.effectY,
+			st::reactionInfoSize,
+			st::msgDateFont->height).contains(position)) {
+		if (!_replayLink) {
+			_replayLink = replayEffectLink(view);
+		}
+		result.link = _replayLink;
 		return result;
 	}
-	const auto textWidth = _authorEditedDate.maxWidth();
-	auto withTicksWidth = textWidth;
-	if (_data.flags & (Data::Flag::OutLayout | Data::Flag::Sending)) {
-		withTicksWidth += st::historySendStateSpace;
-	}
 	if (!_views.isEmpty()) {
-		const auto viewsWidth = _views.maxWidth();
-		const auto right = width()
-			- withTicksWidth
-			- ((_data.flags & Data::Flag::Pinned) ? st::historyPinWidth : 0)
-			- st::historyViewsSpace
-			- st::historyViewsWidth
-			- viewsWidth;
 		const auto inViews = QRect(
-			right,
+			g.viewsHitX,
 			0,
-			withTicksWidth + st::historyViewsWidth,
+			g.viewsHitWidth,
 			st::msgDateFont->height
 		).contains(position);
 		if (inViews) {
@@ -205,45 +187,15 @@ TextState BottomInfo::textState(
 		}
 	}
 	const auto inTime = QRect(
-		width() - withTicksWidth,
+		g.timeX,
 		0,
-		withTicksWidth,
+		g.timeWidth,
 		st::msgDateFont->height
 	).contains(position);
 	if (inTime) {
 		result.cursor = CursorState::Date;
 	}
 	return result;
-}
-
-ClickHandlerPtr BottomInfo::replayEffectLink(
-		not_null<const Message*> view,
-		QPoint position) const {
-	if (!_effect) {
-		return nullptr;
-	}
-	auto left = 0;
-	auto top = 0;
-	auto available = width();
-	if (height() != minHeight()) {
-		available = std::min(available, _effectMaxWidth);
-		left += width() - available;
-		top += st::msgDateFont->height;
-	}
-	if (_effect) {
-		const auto image = QRect(
-			left,
-			top,
-			st::reactionInfoSize,
-			st::msgDateFont->height);
-		if (image.contains(position)) {
-			if (!_replayLink) {
-				_replayLink = replayEffectLink(view);
-			}
-			return _replayLink;
-		}
-	}
-	return nullptr;
 }
 
 ClickHandlerPtr BottomInfo::replayEffectLink(
@@ -278,14 +230,16 @@ void BottomInfo::paint(
 		return leftToRight ? (2 * left + icon.width()) : outerWidth;
 	};
 
-	auto right = position.x() + width();
+	const auto g = geometry(unread);
+	const auto x = position.x();
+	const auto right = x + width();
 	const auto firstLineBottom = position.y() + st::msgDateFont->height;
-	if (_data.flags & Data::Flag::OutLayout) {
-		const auto &icon = (_data.flags & Data::Flag::Sending)
+	if (g.status >= 1 && g.status <= 3) {
+		const auto &icon = (g.status == 1)
 			? (inverted
 				? st->historySendingInvertedIcon()
 				: st->historySendingIcon())
-			: unread
+			: (g.status == 2)
 			? (inverted
 				? st->historySentInvertedIcon()
 				: stm->historySentIcon)
@@ -296,14 +250,12 @@ void BottomInfo::paint(
 			p,
 			QPoint(right, firstLineBottom) + st::historySendStatePosition,
 			outer(right + st::historySendStatePosition.x(), icon));
-		right -= st::historySendStateSpace;
 	}
 
 	const auto authorEditedWidth = _authorEditedDate.maxWidth();
-	right -= authorEditedWidth;
 	_authorEditedDate.drawLeft(
 		p,
-		right,
+		x + g.date,
 		position.y(),
 		authorEditedWidth,
 		outerWidth);
@@ -312,7 +264,7 @@ void BottomInfo::paint(
 		const auto &icon = inverted
 			? st->historySilentInvertedIcon()
 			: stm->historySilentIcon;
-		right -= st::historySilentWidth;
+		const auto right = x + g.silent;
 		icon.paint(
 			p,
 			right,
@@ -323,7 +275,7 @@ void BottomInfo::paint(
 		const auto &icon = inverted
 			? st->historyEphemeralInvertedIcon()
 			: stm->historyEphemeralIcon;
-		right -= st::historyEphemeralStateWidth;
+		const auto right = x + g.ephemeral;
 		icon.paint(
 			p,
 			right,
@@ -335,7 +287,7 @@ void BottomInfo::paint(
 		const auto &icon = inverted
 			? st->historyPinInvertedIcon()
 			: stm->historyPinIcon;
-		right -= st::historyPinWidth;
+		const auto right = x + g.pin;
 		icon.paint(
 			p,
 			right,
@@ -344,13 +296,12 @@ void BottomInfo::paint(
 	}
 	if (!_views.isEmpty()) {
 		const auto viewsWidth = _views.maxWidth();
-		right -= st::historyViewsSpace + viewsWidth;
-		_views.drawLeft(p, right, position.y(), viewsWidth, outerWidth);
+		_views.drawLeft(p, x + g.viewsText, position.y(), viewsWidth, outerWidth);
 
 		const auto &icon = inverted
 			? st->historyViewsInvertedIcon()
 			: stm->historyViewsIcon;
-		right -= st::historyViewsWidth;
+		const auto right = x + g.viewsIcon;
 		icon.paint(
 			p,
 			right,
@@ -359,22 +310,20 @@ void BottomInfo::paint(
 	}
 	if (!_replies.isEmpty()) {
 		const auto repliesWidth = _replies.maxWidth();
-		right -= st::historyViewsSpace + repliesWidth;
-		_replies.drawLeft(p, right, position.y(), repliesWidth, outerWidth);
+		_replies.drawLeft(p, x + g.repliesText, position.y(), repliesWidth, outerWidth);
 
 		const auto &icon = inverted
 			? st->historyRepliesInvertedIcon()
 			: stm->historyRepliesIcon;
-		right -= st::historyViewsWidth;
+		const auto right = x + g.repliesIcon;
 		icon.paint(
 			p,
 			right,
 			firstLineBottom + st::historyViewsTop,
 			outer(right, icon));
 	}
-	if ((_data.flags & Data::Flag::Sending)
-		&& !(_data.flags & Data::Flag::OutLayout)) {
-		right -= st::historySendStateSpace;
+	if (g.status == 4) {
+		const auto right = x + g.incoming;
 		const auto &icon = inverted
 			? st->historyViewsSendingInvertedIcon()
 			: st->historyViewsSendingIcon();
@@ -385,24 +334,20 @@ void BottomInfo::paint(
 			outer(right, icon));
 	}
 	if (_effect) {
-		auto left = position.x();
-		auto top = position.y();
-		auto available = width();
-		if (height() != minHeight()) {
-			available = std::min(available, _effectMaxWidth);
-			left += width() - available;
-			top += st::msgDateFont->height;
-		}
-		paintEffect(p, position, left, top, available, context);
+		paintEffect(
+			p,
+			position,
+			QRect(
+				position + QPoint(g.imageX, g.imageY),
+				QSize(st::effectInfoImage, st::effectInfoImage)),
+			context);
 	}
 }
 
 void BottomInfo::paintEffect(
 		Painter &p,
 		QPoint origin,
-		int left,
-		int top,
-		int availableWidth,
+		QRect image,
 		const PaintContext &context) const {
 	struct SingleAnimation {
 		not_null<Ui::ReactionFlyAnimation*> animation;
@@ -410,27 +355,12 @@ void BottomInfo::paintEffect(
 	};
 	std::vector<SingleAnimation> animations;
 
-	auto x = left;
-	auto y = top;
-	auto widthLeft = availableWidth;
 	if (_effect) {
 		const auto animating = (_effect->animation != nullptr);
-		const auto add = st::reactionInfoBetween;
-		const auto width = st::reactionInfoSize;
-		if (x > left && widthLeft < width) {
-			x = left;
-			y += st::msgDateFont->height;
-			widthLeft = availableWidth;
-		}
 		if (_effect->image.isNull()) {
 			_effect->image = _reactionsOwner->resolveEffectImageFor(
 				_effect->id);
 		}
-		const auto image = QRect(
-			x + (st::reactionInfoSize - st::effectInfoImage) / 2,
-			y + (st::msgDateFont->height - st::effectInfoImage) / 2,
-			st::effectInfoImage,
-			st::effectInfoImage);
 		if (!_effect->image.isNull()) {
 			p.drawImage(image.topLeft(), _effect->image);
 		}
@@ -440,8 +370,6 @@ void BottomInfo::paintEffect(
 				.target = image,
 			});
 		}
-		x += width + add;
-		widthLeft -= width + add;
 	}
 	if (!animations.empty() && context.reactionInfo) {
 		const auto now = context.now;
@@ -467,63 +395,62 @@ void BottomInfo::paintEffect(
 }
 
 QSize BottomInfo::countCurrentSize(int newWidth) {
-	if (newWidth >= maxWidth() || (_data.flags & Data::Flag::Shortcut)) {
-		return optimalSize();
-	}
-	const auto dateHeight = (_data.flags & Data::Flag::Sponsored)
-		? 0
-		: st::msgDateFont->height;
-	const auto noReactionsWidth = maxWidth() - _effectMaxWidth;
-	accumulate_min(newWidth, std::max(noReactionsWidth, _effectMaxWidth));
-	return QSize(
+	const auto size = tdesktop_bottom_info_resize(
+		_data.flags.value(),
 		newWidth,
-		dateHeight + countEffectHeight(newWidth));
+		maxWidth(),
+		minHeight(),
+		_effectMaxWidth,
+		_effect != nullptr,
+		st::reactionInfoSize + st::reactionInfoBetween,
+		st::msgDateFont->height);
+	return QSize(size.width, size.height);
 }
 
 void BottomInfo::layout() {
-	layoutDateText();
-	layoutViewsText();
-	layoutRepliesText();
+	const auto plan = tdesktop_bottom_info_text(
+		_data.flags.value(),
+		_data.scheduleRepeatPeriod,
+		_data.views.value_or(0),
+		_data.replies.value_or(0),
+		_data.views.has_value(),
+		_data.replies.has_value());
+	layoutDateText(plan);
+	layoutViewsText(plan.showViews, plan.views);
+	layoutRepliesText(plan.showReplies, plan.replies);
 	layoutEffectText();
 	initDimensions();
 }
 
-void BottomInfo::layoutDateText() {
-	const auto updated = (_data.flags & Data::Flag::Updated);
-	const auto editedPrimary = !updated
-		&& (_data.flags & Data::Flag::EditedPrimary)
-		&& !(_data.flags & Data::Flag::ForwardedDate);
-	const auto edited = editedPrimary
-		? QString()
-		: updated
-		? (tr::lng_ephemeral_updated(tr::now) + ' ')
-		: (_data.flags & Data::Flag::Edited)
-		? (tr::lng_edited(tr::now) + ' ')
-		: (_data.flags & Data::Flag::EstimateDate)
-		? (tr::lng_approximate(tr::now) + ' ')
-		: _data.scheduleRepeatPeriod
-		? (SchedulePeriodText(_data.scheduleRepeatPeriod) + ' ')
-		: QString();
-	const auto author = _data.author;
+void BottomInfo::layoutDateText(const BottomInfoBridge::TextPlan &plan) {
+	const auto edited = [&] {
+		switch (plan.prefix) {
+		case 1: return tr::lng_ephemeral_updated(tr::now) + ' ';
+		case 2: return tr::lng_edited(tr::now) + ' ';
+		case 3: return tr::lng_approximate(tr::now) + ' ';
+		case 4: return SchedulePeriodText(plan.period) + ' ';
+		default: return QString();
+		}
+	}();
+	const auto &author = _data.author;
 	const auto prefix = !author.isEmpty() ? u", "_q : QString();
-	const auto date = editedPrimary
+	const auto date = (plan.date == 2)
 		? FormatEditedDate(_data.date, _data.editedDate)
-		: edited + ((_data.flags
-			& (Data::Flag::ForwardedDate | Data::Flag::FullDate))
-		? Ui::FormatDateTimeSavedFrom(_data.date)
-		: QLocale().toString(_data.date.time(), QLocale::ShortFormat));
+		: edited + ((plan.date == 1)
+			? Ui::FormatDateTimeSavedFrom(_data.date)
+			: QLocale().toString(_data.date.time(), QLocale::ShortFormat));
 	const auto afterAuthor = prefix + date;
 	const auto afterAuthorWidth = st::msgDateFont->width(afterAuthor);
 	const auto authorWidth = st::msgDateFont->width(author);
 	const auto maxWidth = st::maxSignatureSize;
-	_authorElided = !author.isEmpty()
-		&& (authorWidth + afterAuthorWidth > maxWidth);
+	_authorElided = tdesktop_bottom_info_elide(
+		!author.isEmpty(), authorWidth, afterAuthorWidth, maxWidth);
 	const auto name = _authorElided
 		? st::msgDateFont->elided(author, maxWidth - afterAuthorWidth)
 		: author;
-	const auto full = (_data.flags & Data::Flag::Sponsored)
+	const auto full = (plan.suffix == 2)
 		? QString()
-		: (_data.flags & Data::Flag::Imported)
+		: (plan.suffix == 1)
 		? (date + ' ' + tr::lng_imported(tr::now))
 		: name.isEmpty()
 		? date
@@ -557,29 +484,25 @@ void BottomInfo::layoutDateText() {
 		helper.context());
 }
 
-void BottomInfo::layoutViewsText() {
-	if (!_data.views || (_data.flags & Data::Flag::Sending)) {
+void BottomInfo::layoutViewsText(bool show, int count) {
+	if (!show) {
 		_views.clear();
 		return;
 	}
 	_views.setText(
 		st::msgDateTextStyle,
-		Lang::FormatCountToShort(std::max(*_data.views, 1)).string,
+		Lang::FormatCountToShort(count).string,
 		Ui::NameTextOptions());
 }
 
-void BottomInfo::layoutRepliesText() {
-	if (!_data.replies
-		|| !*_data.replies
-		|| (_data.flags & Data::Flag::RepliesContext)
-		|| (_data.flags & Data::Flag::Sending)
-		|| (_data.flags & Data::Flag::Shortcut)) {
+void BottomInfo::layoutRepliesText(bool show, int count) {
+	if (!show) {
 		_replies.clear();
 		return;
 	}
 	_replies.setText(
 		st::msgDateTextStyle,
-		Lang::FormatCountToShort(*_data.replies).string,
+		Lang::FormatCountToShort(count).string,
 		Ui::NameTextOptions());
 }
 
@@ -592,39 +515,11 @@ void BottomInfo::layoutEffectText() {
 }
 
 QSize BottomInfo::countOptimalSize() {
-	if (_data.flags & Data::Flag::Shortcut) {
-		return { st::historyShortcutStateSpace, st::msgDateFont->height };
+	const auto g = geometry();
+	if (!(_data.flags & Data::Flag::Shortcut)) {
+		_effectMaxWidth = g.effectWidth;
 	}
-	auto width = 0;
-	if (_data.flags & (Data::Flag::OutLayout | Data::Flag::Sending)) {
-		width += st::historySendStateSpace;
-	}
-	width += _authorEditedDate.maxWidth();
-	if (!_views.isEmpty()) {
-		width += st::historyViewsSpace
-			+ _views.maxWidth()
-			+ st::historyViewsWidth;
-	}
-	if (!_replies.isEmpty()) {
-		width += st::historyViewsSpace
-			+ _replies.maxWidth()
-			+ st::historyViewsWidth;
-	}
-	if (_data.flags & Data::Flag::Pinned) {
-		width += st::historyPinWidth;
-	}
-	if (_data.flags & Data::Flag::Silent) {
-		width += st::historySilentWidth;
-	}
-	if (_data.flags & Data::Flag::Ephemeral) {
-		width += st::historyEphemeralStateWidth;
-	}
-	_effectMaxWidth = countEffectMaxWidth();
-	width += _effectMaxWidth;
-	const auto dateHeight = (_data.flags & Data::Flag::Sponsored)
-		? 0
-		: st::msgDateFont->height;
-	return QSize(width, dateHeight);
+	return QSize(g.optimalWidth, g.optimalHeight);
 }
 
 BottomInfo::Effect BottomInfo::prepareEffectWithId(EffectId id) {
@@ -649,19 +544,8 @@ QRect BottomInfo::effectIconGeometry() const {
 	if (!_effect) {
 		return {};
 	}
-	auto left = 0;
-	auto top = 0;
-	auto available = width();
-	if (height() != minHeight()) {
-		available = std::min(available, _effectMaxWidth);
-		left += width() - available;
-		top += st::msgDateFont->height;
-	}
-	return QRect(
-		left + (st::reactionInfoSize - st::effectInfoImage) / 2,
-		top + (st::msgDateFont->height - st::effectInfoImage) / 2,
-		st::effectInfoImage,
-		st::effectInfoImage);
+	const auto g = geometry();
+	return QRect(g.imageX, g.imageY, st::effectInfoImage, st::effectInfoImage);
 }
 
 BottomInfo::Data BottomInfoDataFromMessage(not_null<Message*> message) {
