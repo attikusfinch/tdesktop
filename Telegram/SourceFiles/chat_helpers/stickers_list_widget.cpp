@@ -18,6 +18,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "boxes/sticker_set_box.h"
 #include "boxes/stickers_box.h"
 #include "boxes/stickers_box.h"
+#include "chat_helpers/emoji_grid_bridge.h"
+#include "chat_helpers/emoji_grid_bridge.h"
+#include "chat_helpers/sticker_grid_bridge.h"
 #include "chat_helpers/stickers_list_footer.h"
 #include "chat_helpers/stickers_lottie.h"
 #include "core/application.h"
@@ -500,11 +503,12 @@ void StickersListWidget::checkVisibleFeatured(
 	}
 
 	const auto rowHeight = featuredRowHeight();
-	const auto [destroyAbove, destroyBelow] = Ui::RowsInRange(
+	const auto [destroyAbove, destroyBelow] = td_picker_grid_range(
 		visibleTop - visibleHeight,
 		visibleBottom + visibleHeight,
 		rowHeight,
-		_officialSets.size());
+		_officialSets.size(),
+		false);
 	for (auto i = 0; i != destroyAbove; ++i) {
 		clearHeavyIn(_officialSets[i]);
 	}
@@ -551,11 +555,12 @@ void StickersListWidget::readVisibleFeatured(
 		int visibleTop,
 		int visibleBottom) {
 	const auto rowHeight = featuredRowHeight();
-	const auto [rowFrom, rowTo] = Ui::RowsInRange(
+	const auto [rowFrom, rowTo] = td_picker_grid_range(
 		visibleTop,
 		visibleBottom,
 		rowHeight,
-		_featuredSetsCount);
+		_featuredSetsCount,
+		false);
 	for (auto i = rowFrom; i < rowTo; ++i) {
 		const auto &set = _officialSets[i];
 		if (!(set.flags & SetFlag::Unread)) {
@@ -607,22 +612,25 @@ bool StickersListWidget::enumerateSections(Callback callback) const {
 			: firstAfterShortcuts
 			? st::stickerPanFirstAfterShortcutsSkip
 			: st::stickerPanPadding;
-		info.rowsTop = info.top + titleSkip;
-		if (set.externalLayout) {
-			info.rowsCount = 1;
-			info.rowsBottom = info.top + featuredRowHeight();
-		} else if (set.id == Data::Stickers::MegagroupSetId && !info.count) {
-			info.rowsCount = 0;
-			info.rowsBottom = info.rowsTop
-				+ _megagroupSetButtonRect.y()
+		const auto emptyGroupHeight = !set.externalLayout
+			&& set.id == Data::Stickers::MegagroupSetId
+			&& !info.count
+			? (_megagroupSetButtonRect.y()
 				+ _megagroupSetButtonRect.height()
-				+ st::stickerGroupCategoryAddMargin.bottom();
-		} else {
-			info.rowsCount = (info.count / _columnCount)
-				+ ((info.count % _columnCount) ? 1 : 0);
-			info.rowsBottom = info.rowsTop
-				+ info.rowsCount * _singleSize.height();
-		}
+				+ st::stickerGroupCategoryAddMargin.bottom())
+			: 0;
+		const auto geometry = td_sticker_grid_section(
+			info.top,
+			titleSkip,
+			info.count,
+			_columnCount,
+			_singleSize.height(),
+			set.externalLayout,
+			st::stickersTrendingSkip,
+			emptyGroupHeight);
+		info.rowsTop = geometry.rowsTop;
+		info.rowsBottom = geometry.rowsBottom;
+		info.rowsCount = geometry.rowsCount;
 		if (!callback(info)) {
 			return false;
 		}
@@ -651,8 +659,10 @@ StickersListWidget::SectionInfo StickersListWidget::sectionInfoByOffset(
 		int yOffset) const {
 	auto result = SectionInfo();
 	enumerateSections([this, &result, yOffset](const SectionInfo &info) {
-		if (yOffset < info.rowsBottom
-			|| info.section == shownSets().size() - 1) {
+		if (td_emoji_grid_section_at_offset(
+				yOffset,
+				info.rowsBottom,
+				info.section == shownSets().size() - 1)) {
 			result = info;
 			return false;
 		}
@@ -2019,16 +2029,12 @@ void StickersListWidget::paintSearchShortcutIcon(
 }
 
 void StickersListWidget::paintStickers(Painter &p, QRect clip) {
-	auto [fromColumn, toColumn] = Ui::RowsInRange(
+	const auto [fromColumn, toColumn] = td_picker_grid_range(
 		clip.x() - stickersLeft(),
 		clip.x() + clip.width() - stickersLeft(),
 		_singleSize.width(),
-		_columnCount);
-	if (rtl()) {
-		std::swap(fromColumn, toColumn);
-		fromColumn = _columnCount - fromColumn;
-		toColumn = _columnCount - toColumn;
-	}
+		_columnCount,
+		rtl());
 
 	_paintAsPremium = session().premium();
 	_pathGradient->startFrame(0, width(), width() / 2);
@@ -2060,9 +2066,15 @@ void StickersListWidget::paintStickers(Painter &p, QRect clip) {
 	const auto &badgeFont = st::stickersHeaderBadgeFont;
 	const auto badgeWidth = badgeFont->width(badgeText);
 	enumerateSections([&](const SectionInfo &info) {
-		if (clip.top() >= info.rowsBottom) {
+		const auto paint = td_emoji_grid_paint_section(
+			clip.top(),
+			clip.top() + clip.height(),
+			info.top,
+			info.rowsTop,
+			info.rowsBottom);
+		if (paint == EmojiGridPaintSection::Skip) {
 			return true;
-		} else if (clip.top() + clip.height() <= info.top) {
+		} else if (paint == EmojiGridPaintSection::Stop) {
 			return false;
 		}
 		auto &set = sets[info.section];
@@ -2163,7 +2175,7 @@ void StickersListWidget::paintStickers(Painter &p, QRect clip) {
 				width(),
 				statusText);
 
-			if (info.rowsTop >= clip.y() + clip.height()) {
+			if (paint == EmojiGridPaintSection::Header) {
 				return true;
 			}
 
@@ -2282,7 +2294,7 @@ void StickersListWidget::paintStickers(Painter &p, QRect clip) {
 					style::al_center);
 			}
 		}
-		if (clip.top() + clip.height() <= info.rowsTop) {
+		if (paint == EmojiGridPaintSection::Header) {
 			return true;
 		} else if (set.id == Data::Stickers::MegagroupSetId
 				&& set.stickers.empty()) {
@@ -2291,11 +2303,12 @@ void StickersListWidget::paintStickers(Painter &p, QRect clip) {
 			paintMegagroupEmptySet(p, info.rowsTop, buttonSelected);
 			return true;
 		}
-		const auto [fromRow, toRow] = Ui::RowsInRange(
+		const auto [fromRow, toRow] = td_picker_grid_range(
 			clip.y() - info.rowsTop,
 			clip.y() + clip.height() - info.rowsTop,
 			_singleSize.height(),
-			info.rowsCount);
+			info.rowsCount,
+			false);
 		for (auto i = fromRow; i < toRow; ++i) {
 			for (auto j = fromColumn; j < toColumn; ++j) {
 				const auto index = int(i * _columnCount + j);
@@ -4095,11 +4108,12 @@ void StickersListWidget::updateSelected() {
 		return;
 	}
 	const auto &sets = shownSets();
-	auto sx = (rtl() ? width() - p.x() : p.x()) - stickersLeft();
+	const auto sx = td_sticker_grid_relative_x(
+		p.x(), width(), rtl(), stickersLeft());
 	if (!shownSets().empty()) {
 		auto info = sectionInfoByOffset(p.y());
 		auto section = info.section;
-		if (p.y() >= info.top && p.y() < info.rowsTop) {
+		if (td_emoji_grid_contains_y(p.y(), info.top, info.rowsTop)) {
 			if (hasRemoveButton(section)
 					&& myrtlrect(removeButtonRect(info)).contains(p)) {
 				newSelected = OverButton{ section };
@@ -4117,38 +4131,35 @@ void StickersListWidget::updateSelected() {
 					|| !sets[section].stickers.empty())) {
 				newSelected = OverSet{ section };
 			}
-		} else if (p.y() >= info.rowsTop
-				&& p.y() < info.rowsBottom
-				&& sx >= 0) {
-			const auto yOffset = p.y() - info.rowsTop;
+		} else {
 			const auto &set = sets[section];
 			if (set.id == Data::Stickers::MegagroupSetId
 					&& set.stickers.empty()) {
-				if (_megagroupSetButtonRect.contains(
+				if (sx >= 0
+					&& td_emoji_grid_contains_y(
+						p.y(), info.rowsTop, info.rowsBottom)
+					&& _megagroupSetButtonRect.contains(
 						stickersLeft() + sx,
-						yOffset)) {
+						p.y() - info.rowsTop)) {
 					newSelected = OverGroupAdd{};
 				}
 			} else {
-				const auto rowIndex
-					= int(std::floor(yOffset / _singleSize.height()));
-				const auto columnIndex
-					= int(std::floor(sx / _singleSize.width()));
-				const auto index = rowIndex * _columnCount + columnIndex;
-				if (index >= 0 && index < set.stickers.size()) {
-					auto overDelete = false;
-					if (stickerHasDeleteButton(set, index)) {
-						const auto inx = sx
-							- (columnIndex * _singleSize.width());
-						const auto iny = yOffset
-							- (rowIndex * _singleSize.height());
-						const auto &icon = st::stickerPanDeleteIconBg;
-						if (inx >= _singleSize.width() - icon.width()
-							&& iny < icon.height()) {
-							overDelete = true;
-						}
-					}
-					newSelected = OverSticker { section, index, overDelete };
+				const auto &icon = st::stickerPanDeleteIconBg;
+				const auto hit = td_sticker_grid_hit(
+					sx,
+					p.y(),
+					info.rowsTop,
+					info.rowsBottom,
+					_columnCount,
+					_singleSize.width(),
+					_singleSize.height(),
+					info.count,
+					icon.width(),
+					icon.height());
+				if (hit.index >= 0) {
+					const auto overDelete = stickerHasDeleteButton(set, hit.index)
+						&& hit.overDelete;
+					newSelected = OverSticker { section, hit.index, overDelete };
 				}
 			}
 		}

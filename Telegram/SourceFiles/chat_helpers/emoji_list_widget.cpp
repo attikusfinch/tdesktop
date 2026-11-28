@@ -2407,16 +2407,12 @@ void EmojiListWidget::paint(
 
 	_paintAsPremium = session().premium();
 
-	auto [fromColumn, toColumn] = Ui::RowsInRange(
+	const auto [fromColumn, toColumn] = td_picker_grid_range(
 		clip.x() - _rowsLeft,
 		clip.x() + clip.width() - _rowsLeft,
 		_singleSize.width(),
-		_columnCount);
-	if (rtl()) {
-		std::swap(fromColumn, toColumn);
-		fromColumn = _columnCount - fromColumn;
-		toColumn = _columnCount - toColumn;
-	}
+		_columnCount,
+		rtl());
 	const auto expandProgress = context.progress;
 	auto selectedButton = std::get_if<OverButton>(!v::is_null(_pressed)
 		? &_pressed
@@ -2541,11 +2537,12 @@ void EmojiListWidget::paint(
 		}
 		if (paint == EmojiGridPaintSection::Rows) {
 			ensureLoaded(info.section);
-			const auto [fromRow, toRow] = Ui::RowsInRange(
+			const auto [fromRow, toRow] = td_picker_grid_range(
 				clip.y() - info.rowsTop,
 				clip.y() + clip.height() - info.rowsTop,
 				_singleSize.height(),
-				info.rowsCount);
+				info.rowsCount,
+				false);
 			for (auto i = fromRow; i < toRow; ++i) {
 				for (auto j = fromColumn; j < toColumn; ++j) {
 					const auto index = i * _columnCount + j;

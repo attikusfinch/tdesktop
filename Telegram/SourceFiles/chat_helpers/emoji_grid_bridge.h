@@ -21,7 +21,14 @@ enum class EmojiGridPaintSection : int {
 	Rows,
 };
 
+struct PickerGridRange {
+	int from;
+	int till;
+};
+
 extern "C" {
+PickerGridRange td_picker_grid_range(
+	int top, int bottom, int size, int count, bool reverse);
 EmojiGridSection td_emoji_grid_section(
 	int count, int top, int header, int columns, int rowHeight,
 	int collapsedRows, bool expanded, bool canRemove, bool premiumRequired);

@@ -108,6 +108,7 @@ mod statistics_footer;
 mod statistics_projection;
 mod statistics_segment_tree;
 mod statistics_stack_chart;
+mod sticker_grid;
 mod sticker_lists;
 mod stickers_list_footer;
 mod storage_document_codec;
