@@ -9,6 +9,7 @@ mod business_hours;
 mod chat_filters;
 mod chat_invite;
 mod chat_participants;
+mod chat_theme_background;
 mod chat_theme_picker;
 mod cloud_themes;
 mod country_phones;
