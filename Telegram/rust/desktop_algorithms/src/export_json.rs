@@ -1,3 +1,7 @@
+mod buttons;
+mod lists;
+mod tables;
+
 use std::ffi::c_void;
 use std::slice;
 
