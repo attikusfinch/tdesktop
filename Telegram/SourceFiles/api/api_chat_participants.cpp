@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "api/api_chat_participants.h"
 
+#include "api/api_chat_participants_bridge.h"
+
 #include "apiwrap.h"
 #include "boxes/peers/add_participants_box.h" // ChatInviteForbidden
 #include "boxes/add_contact_box.h" // ShowAddParticipantsError
@@ -25,6 +27,37 @@ namespace Api {
 namespace {
 
 using Members = ChatParticipants::Members;
+using Type = ChatParticipant::Type;
+namespace Bridge = ChatParticipantsBridge;
+
+constexpr std::uint8_t Role(Type type) {
+	return static_cast<std::uint8_t>(type);
+}
+
+static_assert(Role(Type::Creator) == 0);
+static_assert(Role(Type::Admin) == 1);
+static_assert(Role(Type::Member) == 2);
+static_assert(Role(Type::Restricted) == 3);
+static_assert(Role(Type::Left) == 4);
+static_assert(Role(Type::Banned) == 5);
+
+std::vector<Bridge::Row> ParticipantRows(const Members &list) {
+	auto rows = std::vector<Bridge::Row>();
+	rows.reserve(list.size());
+	for (const auto &p : list) {
+		const auto isUser = p.isUser();
+		rows.push_back({
+			p.id().value,
+			isUser ? p.userId().bare : std::uint64_t(0),
+			Role(p.type()),
+			isUser,
+			!p.rank().isEmpty(),
+			bool(p.rights().flags),
+			bool(p.restrictions().flags),
+		});
+	}
+	return rows;
+}
 
 constexpr auto kSmallDelayMs = crl::time(5);
 
@@ -51,48 +84,42 @@ std::vector<ChatParticipant> ParseList(
 void ApplyMegagroupAdmins(not_null<ChannelData*> channel, Members list) {
 	Expects(channel->isMegagroup());
 
-	const auto creatorIt = ranges::find_if(
-		list,
-		&Api::ChatParticipant::isCreator);
-
-	auto adding = base::flat_set<UserId>();
-	auto addingRanks = base::flat_map<UserId, QString>();
-	for (const auto &p : list) {
-		if (p.isUser()) {
-			adding.emplace(p.userId());
-			if (!p.rank().isEmpty()) {
-				addingRanks.emplace(p.userId(), p.rank());
-			}
-		}
+	const auto rows = ParticipantRows(list);
+	const auto &admins = channel->mgInfo->admins;
+	auto old = std::vector<std::uint64_t>();
+	old.reserve(admins.size());
+	for (const auto id : admins) {
+		old.push_back(id.bare);
 	}
-	if (creatorIt != list.end() && creatorIt->isUser()) {
-		adding.emplace(creatorIt->userId());
-		if (!creatorIt->rank().isEmpty()) {
-			addingRanks.emplace(creatorIt->userId(), creatorIt->rank());
-		}
-	}
-	auto removing = channel->mgInfo->admins;
-	if (removing.empty() && adding.empty()) {
+	auto adding = std::vector<Bridge::Admin>(std::max(rows.size(), std::size_t(1)));
+	auto removing = std::vector<std::uint8_t>(old.size());
+	const auto plan = Bridge::tdesktop_chat_participants_admins(
+		rows.data(),
+		rows.size(),
+		old.data(),
+		old.size(),
+		adding.data(),
+		removing.data());
+	if (plan.empty) {
 		LOG(("API Error: Got empty admins list from server."));
-		adding.emplace(UserId(0));
 	}
 
 	Data::ChannelAdminChanges changes(channel);
-	if (creatorIt != list.end()) {
-		creatorIt->tryApplyCreatorTo(channel);
+	if (plan.creatorSource) {
+		list[plan.creatorSource - 1].tryApplyCreatorTo(channel);
 	} else {
 		channel->mgInfo->creator = nullptr;
 	}
-	for (const auto &addingId : adding) {
-		const auto r = addingRanks.find(addingId);
-		const auto rank = (r != end(addingRanks))
-			? r->second
-			: QString();
-		removing.remove(addingId);
-		changes.add(addingId, rank);
+	for (auto i = std::size_t(0); i != plan.count; ++i) {
+		const auto &step = adding[i];
+		changes.add(
+			UserId(step.userId),
+			step.rankSource ? list[step.rankSource - 1].rank() : QString());
 	}
-	for (const auto &removingId : removing) {
-		changes.remove(removingId);
+	for (auto i = std::size_t(0); i != old.size(); ++i) {
+		if (removing[i]) {
+			changes.remove(UserId(old[i]));
+		}
 	}
 }
 
@@ -101,13 +128,14 @@ void RefreshChannelAdmins(
 		Members participants) {
 	Data::ChannelAdminChanges changes(channel);
 	for (const auto &p : participants) {
-		if (p.isUser()) {
-			if (p.isCreatorOrAdmin()) {
-				p.tryApplyCreatorTo(channel);
-				changes.add(p.userId(), p.rank());
-			} else {
-				changes.remove(p.userId());
-			}
+		const auto action = Bridge::tdesktop_chat_participants_refresh(
+			Role(p.type()),
+			p.isUser());
+		if (action == Bridge::Add) {
+			p.tryApplyCreatorTo(channel);
+			changes.add(p.userId(), p.rank());
+		} else if (action == Bridge::Remove) {
+			changes.remove(p.userId());
 		}
 	}
 }
@@ -124,38 +152,47 @@ void ApplyLastList(
 		= MegagroupInfo::LastParticipantsUpToDate
 			| MegagroupInfo::LastParticipantsOnceReceived;
 
-	auto botStatus = channel->mgInfo->botStatus;
-	for (const auto &p : list) {
+	const auto botStatus = channel->mgInfo->botStatus;
+	const auto rows = ParticipantRows(list);
+	auto plan = std::vector<Bridge::Recent>(rows.size());
+	Bridge::tdesktop_chat_participants_recent(
+		rows.data(),
+		rows.size(),
+		plan.data());
+	for (auto i = std::size_t(0); i != list.size(); ++i) {
+		const auto &p = list[i];
+		const auto &step = plan[i];
 		const auto participant = channel->owner().peer(p.id());
 		const auto user = participant->asUser();
-		const auto adminRights = p.rights();
-		const auto restrictedRights = p.restrictions();
-		if (p.isCreator()) {
+		if (step.creator) {
 			Assert(user != nullptr);
 			p.tryApplyCreatorTo(channel);
 			if (!channel->mgInfo->admins.empty()) {
 				Data::ChannelAdminChanges(channel).add(p.userId(), p.rank());
 			}
 		}
-		if (user
-			&& !base::contains(channel->mgInfo->lastParticipants, user)) {
+		if (step.append) {
+			Assert(user != nullptr);
 			channel->mgInfo->lastParticipants.push_back(user);
-			if (adminRights.flags) {
+			if (step.cacheAdmin) {
 				channel->mgInfo->lastAdmins.emplace(
 					user,
-					MegagroupInfo::Admin{ adminRights, p.canBeEdited() });
-			} else if (restrictedRights.flags) {
+					MegagroupInfo::Admin{ p.rights(), p.canBeEdited() });
+			} else if (step.cacheRestricted) {
 				channel->mgInfo->lastRestricted.emplace(
 					user,
-					MegagroupInfo::Restricted{ restrictedRights });
+					MegagroupInfo::Restricted{ p.restrictions() });
 			}
-			if (user->isBot()) {
+			const auto bot = Bridge::tdesktop_chat_participants_recent_bot(
+				user->isBot(),
+				channel->mgInfo->botStatus == Data::BotStatus::NoBots);
+			if (bot & Bridge::InsertBot) {
 				channel->mgInfo->bots.insert(user);
-				if (channel->mgInfo->botStatus == Data::BotStatus::NoBots) {
-					channel->mgInfo->botStatus = Data::BotStatus::HasBots;
-				}
 			}
-			if (!p.rank().isEmpty()) {
+			if (bot & Bridge::MarkHasBots) {
+				channel->mgInfo->botStatus = Data::BotStatus::HasBots;
+			}
+			if (step.storeRank) {
 				channel->mgInfo->memberRanks[p.userId()] = p.rank();
 			}
 		}
@@ -190,32 +227,32 @@ void ApplyBotsList(
 	channel->mgInfo->bots.clear();
 	channel->mgInfo->botStatus = Data::BotStatus::NoBots;
 
-	auto needBotsInfos = false;
-	auto botStatus = channel->mgInfo->botStatus;
-	auto keyboardBotFound = !history || !history->lastKeyboardFrom;
+	auto state = std::uint8_t(
+		(!history || !history->lastKeyboardFrom) ? Bridge::KeyboardFound : 0);
 	for (const auto &p : list) {
 		const auto participant = channel->owner().peer(p.id());
 		const auto user = participant->asUser();
-		if (user && user->isBot()) {
+		const auto isBot = user && user->isBot();
+		state = Bridge::tdesktop_chat_participants_bot(
+			state,
+			isBot,
+			isBot && !user->botInfo->inited,
+			!(state & Bridge::KeyboardFound)
+				&& participant->id == history->lastKeyboardFrom);
+		if (state & Bridge::InsertCurrentBot) {
 			channel->mgInfo->bots.insert(user);
-			botStatus = Data::BotStatus::HasBots;
-			if (!user->botInfo->inited) {
-				needBotsInfos = true;
-			}
-		}
-		if (!keyboardBotFound
-			&& participant->id == history->lastKeyboardFrom) {
-			keyboardBotFound = true;
 		}
 	}
-	if (needBotsInfos) {
+	if (state & Bridge::NeedBotInfo) {
 		channel->session().api().requestFullPeer(channel);
 	}
-	if (!keyboardBotFound) {
+	if (!(state & Bridge::KeyboardFound)) {
 		history->clearLastKeyboard();
 	}
 
-	channel->mgInfo->botStatus = botStatus;
+	channel->mgInfo->botStatus = (state & Bridge::BotFound)
+		? Data::BotStatus::HasBots
+		: Data::BotStatus::NoBots;
 	channel->session().changes().peerUpdated(
 		channel,
 		Data::PeerUpdate::Flag::FullInfo);
@@ -281,45 +318,49 @@ ChatParticipant::ChatParticipant(
 		return peerFromUser(data.vuser_id());
 	});
 
-	p.match([&](const MTPDchannelParticipantCreator &data) {
-		_canBeEdited = (peer->session().userPeerId() == _peer);
-		_type = Type::Creator;
+	auto editable = false;
+	const auto kind = p.match([&](const MTPDchannelParticipantCreator &data) {
+		editable = (peer->session().userPeerId() == _peer);
 		_rights = ChatAdminRightsInfo(data.vadmin_rights());
 		_rank = qs(data.vrank().value_or_empty());
+		return Type::Creator;
 	}, [&](const MTPDchannelParticipantAdmin &data) {
-		_canBeEdited = data.is_can_edit();
-		_type = Type::Admin;
+		editable = data.is_can_edit();
 		_rank = qs(data.vrank().value_or_empty());
 		_rights = ChatAdminRightsInfo(data.vadmin_rights());
 		_by = peerToUser(peerFromUser(data.vpromoted_by()));
 		_date = data.vdate().v;
+		return Type::Admin;
 	}, [&](const MTPDchannelParticipantSelf &data) {
-		_type = Type::Member;
 		_date = data.vdate().v;
 		_by = peerToUser(peerFromUser(data.vinviter_id()));
 		_rank = qs(data.vrank().value_or_empty());
 		if (data.vsubscription_until_date()) {
 			_subscriptionDate = data.vsubscription_until_date()->v;
 		}
+		return Type::Member;
 	}, [&](const MTPDchannelParticipant &data) {
-		_type = Type::Member;
 		_date = data.vdate().v;
 		_rank = qs(data.vrank().value_or_empty());
 		if (data.vsubscription_until_date()) {
 			_subscriptionDate = data.vsubscription_until_date()->v;
 		}
+		return Type::Member;
 	}, [&](const MTPDchannelParticipantBanned &data) {
 		_restrictions = ChatRestrictionsInfo(data.vbanned_rights());
 		_by = peerToUser(peerFromUser(data.vkicked_by()));
 		_date = data.vdate().v;
 		_rank = qs(data.vrank().value_or_empty());
-
-		_type = (_restrictions.flags & ChatRestriction::ViewMessages)
-			? Type::Banned
-			: Type::Restricted;
-	}, [&](const MTPDchannelParticipantLeft &data) {
-		_type = Type::Left;
+		return Type::Banned;
+	}, [&](const MTPDchannelParticipantLeft &) {
+		return Type::Left;
 	});
+	const auto role = Bridge::tdesktop_chat_participants_role(
+		Role(kind),
+		editable,
+		bool(_restrictions.flags & ChatRestriction::ViewMessages));
+	_type = static_cast<Type>(role.kind);
+	_canBeEdited = (role.editable != 0);
 }
 
 ChatParticipant::ChatParticipant(
@@ -341,10 +382,14 @@ ChatParticipant::ChatParticipant(
 
 void ChatParticipant::tryApplyCreatorTo(
 		not_null<ChannelData*> channel) const {
-	if (isCreator() && isUser()) {
+	const auto action = Bridge::tdesktop_chat_participants_creator(
+		Role(_type),
+		isUser(),
+		!_rank.isEmpty());
+	if (action != Bridge::Skip) {
 		if (const auto info = channel->mgInfo.get()) {
 			info->creator = channel->owner().userLoaded(userId());
-			if (!rank().isEmpty()) {
+			if (action == Bridge::Add) {
 				info->memberRanks[userId()] = rank();
 			} else {
 				info->memberRanks.remove(userId());
@@ -398,17 +443,18 @@ TimeId ChatParticipant::subscriptionDate() const {
 }
 
 TimeId ChatParticipant::promotedSince() const {
-	return (_type == Type::Admin) ? _date : TimeId(0);
+	return Bridge::tdesktop_chat_participants_date(
+		Role(_type), Role(Type::Admin), _date);
 }
 
 TimeId ChatParticipant::restrictedSince() const {
-	return (_type == Type::Restricted || _type == Type::Banned)
-		? _date
-		: TimeId(0);
+	return Bridge::tdesktop_chat_participants_date(
+		Role(_type), Role(Type::Restricted), _date);
 }
 
 TimeId ChatParticipant::memberSince() const {
-	return (_type == Type::Member) ? _date : TimeId(0);
+	return Bridge::tdesktop_chat_participants_date(
+		Role(_type), Role(Type::Member), _date);
 }
 
 ChatParticipant::Type ChatParticipant::type() const {
@@ -655,7 +701,9 @@ ChatParticipants::Parsed ChatParticipants::ParseRecent(
 	const auto result = Parse(channel, data);
 	const auto applyLast = channel->isMegagroup()
 		&& channel->canViewMembers()
-		&& (channel->mgInfo->lastParticipants.size() <= result.list.size());
+		&& Bridge::tdesktop_chat_participants_apply_recent(
+			channel->mgInfo->lastParticipants.size(),
+			result.list.size());
 	if (applyLast) {
 		ApplyLastList(channel, result.availableCount, result.list);
 	}
