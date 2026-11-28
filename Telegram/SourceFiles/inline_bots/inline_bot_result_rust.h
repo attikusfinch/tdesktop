@@ -12,6 +12,26 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 namespace InlineBots::Rust {
 
+enum class GalleryMode : std::uint8_t {
+	Automatic,
+	ForceList,
+	ForceGallery,
+};
+
+enum class LayoutKind : std::uint8_t {
+	None,
+	Photo,
+	File,
+	Video,
+	Sticker,
+	Gif,
+	Article,
+	ArticleWithThumb,
+	Game,
+	Contact,
+	Thumbnail,
+};
+
 enum class MediaAuto : std::uint8_t {
 	Photo,
 	Game,
@@ -43,6 +63,14 @@ enum class Choose : std::uint8_t {
 
 extern "C" {
 
+InlineBots::Rust::LayoutKind td_inline_bot_layout(
+	std::uint8_t type,
+	InlineBots::Rust::GalleryMode gallery,
+	bool withThumb);
+std::int32_t td_inline_bot_thumb_letter(
+	const std::uint16_t *url,
+	std::size_t size,
+	std::int32_t fallback);
 std::uint8_t td_inline_bot_result_type(
 	const char *data,
 	std::size_t size,

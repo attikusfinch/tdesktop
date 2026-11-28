@@ -110,29 +110,31 @@ pub extern "C" fn tdesktop_inline_media_frame(
 pub extern "C" fn tdesktop_inline_game_frame(
     size: InlineBotLayoutSize,
     mut previous: InlineBotLayoutSize,
-    thumb: i32,
+    bounds: InlineBotLayoutSize,
 ) -> InlineBotLayoutSize {
-    let resize_by_height = if size.width > size.height {
-        size.height >= thumb
+    let resize_by_height = if wider_than(&size, &bounds) {
+        size.height >= bounds.height
     } else {
-        size.width < thumb
+        size.width < bounds.width
     };
     if resize_by_height {
-        if size.height > thumb {
-            previous.width = scale(size.width, thumb, size.height);
-            previous.height = thumb;
+        if size.height > bounds.height {
+            previous.width = scale(size.width, bounds.height, size.height);
+            previous.height = bounds.height;
         }
-    } else if size.width > thumb {
-        previous.width = thumb;
-        previous.height = scale(size.height, thumb, size.width);
-    }
-    if previous.width == 0 {
-        previous.width = 1;
-    }
-    if previous.height == 0 {
-        previous.height = 1;
+    } else if size.width > bounds.width {
+        previous.width = bounds.width;
+        previous.height = scale(size.height, bounds.width, size.width);
     }
     previous
+}
+
+#[repr(C)]
+pub struct InlineBotTextRow {
+    height: i32,
+    description_top: i32,
+    description_lines: i32,
+    url_top: i32,
 }
 
 #[no_mangle]
@@ -144,9 +146,114 @@ pub extern "C" fn tdesktop_inline_text_row_height(
     has_url: i32,
     thumb: i32,
     padding: i32,
-) -> i32 {
+) -> InlineBotTextRow {
     let description_lines = if thumb > 0 || has_url != 0 { 2 } else { 3 };
     let title = title_height.min(2 * title_line_height);
     let description = description_height.min(description_lines * body_line_height);
-    (title + description + has_url * body_line_height).max(thumb) + padding
+    InlineBotTextRow {
+        height: (title + description + has_url * body_line_height).max(thumb) + padding,
+        description_top: title,
+        description_lines,
+        url_top: title + description,
+    }
+}
+
+const FILE_READY: i64 = 0xfffffff0;
+const FILE_LOADED: i64 = 0xfffffff1;
+const FILE_FAILED: i64 = 0xfffffff2;
+
+#[repr(i32)]
+enum InlineBotFileFormat {
+    Unchanged,
+    Size,
+    DurationAndSize,
+    GifAndSize,
+    Duration,
+    Gif,
+    Failed,
+    Progress,
+    Played,
+}
+
+#[repr(C)]
+pub struct InlineBotFileStatusInput {
+    previous_size: i64,
+    offset: i64,
+    position: i64,
+    length: i64,
+    duration_ms: i64,
+    frequency: i32,
+    failed: u8,
+    uploading: u8,
+    loading: u8,
+    loaded: u8,
+    playing: u8,
+    show_pause: u8,
+    seeking: u8,
+}
+
+#[repr(C)]
+pub struct InlineBotFileStatus {
+    size: i64,
+    elapsed: i64,
+    duration: i32,
+    format: InlineBotFileFormat,
+    show_pause: u8,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tdesktop_inline_file_status(
+    input: *const InlineBotFileStatusInput,
+) -> InlineBotFileStatus {
+    use InlineBotFileFormat::*;
+
+    let input = unsafe { &*input };
+    let mut size = if input.failed != 0 {
+        FILE_FAILED
+    } else if input.uploading != 0 || input.loading != 0 {
+        input.offset
+    } else if input.loaded != 0 {
+        FILE_LOADED
+    } else {
+        FILE_READY
+    };
+    let mut real_duration = 0;
+    if input.playing != 0 && input.frequency != 0 {
+        let frequency = i64::from(input.frequency);
+        size = (-1i64).wrapping_sub(input.position.wrapping_div(frequency));
+        real_duration = input.length.wrapping_div(frequency) as i32;
+    }
+
+    let mut result = InlineBotFileStatus {
+        size,
+        elapsed: 0,
+        duration: 0,
+        format: Unchanged,
+        show_pause: u8::from(input.show_pause != 0 || input.seeking != 0),
+    };
+    if size == input.previous_size {
+        return result;
+    }
+
+    let milliseconds = input.duration_ms;
+    result.duration = if milliseconds >= 0 {
+        (milliseconds / 1000) as i32
+    } else {
+        -1
+    };
+    result.format = match size {
+        FILE_READY if result.duration >= 0 => DurationAndSize,
+        FILE_READY if result.duration < -1 => GifAndSize,
+        FILE_LOADED if result.duration >= 0 => Duration,
+        FILE_LOADED if result.duration < -1 => Gif,
+        FILE_READY | FILE_LOADED => Size,
+        FILE_FAILED => Failed,
+        0.. => Progress,
+        _ => {
+            result.elapsed = !size;
+            result.duration = real_duration;
+            Played
+        }
+    };
+    result
 }
