@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "ui/chat/group_call_bar.h"
 
+#include "ui/chat/group_call_bar_bridge.h"
+
 #include "base/unixtime.h"
 #include "lang/lang_keys.h"
 #include "styles/palette.h"
@@ -25,6 +27,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <QtCore/QLocale>
 
 namespace Ui {
+namespace {
+
+namespace Bridge = GroupCallBarBridge;
+
+} // namespace
 
 GroupCallScheduledLeft::GroupCallScheduledLeft(TimeId date)
 : _date(date)
@@ -38,7 +45,11 @@ GroupCallScheduledLeft::GroupCallScheduledLeft(TimeId date)
 }
 
 crl::time GroupCallScheduledLeft::computePreciseDate() const {
-	return crl::now() + (_date - base::unixtime::now()) * crl::time(1000);
+	const auto now = crl::now();
+	return Bridge::tdesktop_group_call_precise_date(
+		now,
+		_date,
+		base::unixtime::now());
 }
 
 void GroupCallScheduledLeft::setDate(TimeId date) {
@@ -68,20 +79,15 @@ rpl::producer<bool> GroupCallScheduledLeft::late() const {
 void GroupCallScheduledLeft::update() {
 	const auto now = crl::now();
 	const auto duration = (_datePrecise - now);
-	const auto left = crl::time(base::SafeRound(std::abs(duration) / 1000.));
-	const auto late = (duration < 0) && (left > 0);
+	const auto countdown = Bridge::tdesktop_group_call_countdown(duration);
+	const auto [days, hours, minutes, seconds, late] = countdown;
 	_late = late;
-	constexpr auto kDay = 24 * 60 * 60;
-	if (left >= kDay) {
-		const auto days = (left / kDay);
+	if (days) {
 		_textNonNegative = tr::lng_days(tr::now, lt_count, days);
 		_text = late
 			? tr::lng_days(tr::now, lt_count, -days)
 			: _textNonNegative.current();
 	} else {
-		const auto hours = left / (60 * 60);
-		const auto minutes = (left % (60 * 60)) / 60;
-		const auto seconds = (left % 60);
 		_textNonNegative = (hours > 0)
 			? (u"%1:%2:%3"_q
 				.arg(hours, 2, 10, QChar('0'))
@@ -93,16 +99,11 @@ void GroupCallScheduledLeft::update() {
 		_text = (late ? QString(QChar(0x2212)) : QString())
 			+ _textNonNegative.current();
 	}
-	if (left >= kDay) {
-		_timer.callOnce((left % kDay) * crl::time(1000));
-	} else {
-		const auto fraction = (std::abs(duration) + 500) % 1000;
-		if (fraction < 400 || fraction > 600) {
-			const auto next = std::abs(duration) % 1000;
-			_timer.callOnce((duration < 0) ? (1000 - next) : next);
-		} else if (!_timer.isActive()) {
-			_timer.callEach(1000);
-		}
+	const auto delay = Bridge::tdesktop_group_call_next_tick(duration, days != 0);
+	if (delay >= 0) {
+		_timer.callOnce(delay);
+	} else if (!_timer.isActive()) {
+		_timer.callEach(1000);
 	}
 }
 
@@ -181,12 +182,13 @@ void GroupCallBar::refreshOpenBrush() {
 
 void GroupCallBar::refreshScheduledProcess() {
 	const auto date = _content.scheduleDate;
-	if (!date) {
-		if (_scheduledProcess) {
-			_scheduledProcess = nullptr;
-			_open = nullptr;
-			_openBrushForWidth = 0;
-		}
+	switch (Bridge::tdesktop_group_call_schedule(date, !!_scheduledProcess)) {
+	case Bridge::Schedule::ClearSchedule:
+		_scheduledProcess = nullptr;
+		_open = nullptr;
+		_openBrushForWidth = 0;
+		[[fallthrough]];
+	case Bridge::Schedule::Join:
 		if (!_join) {
 			_join = std::make_unique<RoundButton>(
 				_inner.get(),
@@ -194,7 +196,8 @@ void GroupCallBar::refreshScheduledProcess() {
 				st::groupCallTopBarJoin);
 			setupRightButton(_join.get());
 		}
-	} else if (!_scheduledProcess) {
+		break;
+	case Bridge::Schedule::CreateSchedule:
 		_scheduledProcess = std::make_unique<GroupCallScheduledLeft>(date);
 		_join = nullptr;
 		_open = std::make_unique<RoundButton>(
@@ -207,8 +210,10 @@ void GroupCallBar::refreshScheduledProcess() {
 		) | rpl::on_next([=] {
 			refreshOpenBrush();
 		}, _open->lifetime());
-	} else {
+		break;
+	case Bridge::Schedule::UpdateSchedule:
 		_scheduledProcess->setDate(date);
+		break;
 	}
 }
 
@@ -252,17 +257,17 @@ void GroupCallBar::setupRightButton(not_null<RoundButton*> button) {
 		button->widthValue()
 	) | rpl::on_next([=](int outerWidth, int buttonWidth) {
 		// Skip shadow of the bar above.
-		const auto top = (st::historyReplyHeight
-			- st::lineWidth
-			- button->height()) / 2 + st::lineWidth;
-		const auto narrow = (outerWidth < st::columnMinimalWidthLeft / 2);
-		if (narrow) {
-			button->moveToLeft(
-				(outerWidth - buttonWidth) / 2,
-				top,
-				outerWidth);
+		const auto position = Bridge::tdesktop_group_call_button(
+			outerWidth,
+			buttonWidth,
+			st::columnMinimalWidthLeft,
+			st::historyReplyHeight,
+			st::lineWidth,
+			button->height());
+		if (position.centered) {
+			button->moveToLeft(position.inset, position.top, outerWidth);
 		} else {
-			button->moveToRight(top, top, outerWidth);
+			button->moveToRight(position.inset, position.top, outerWidth);
 		}
 	}, button->lifetime());
 
@@ -276,7 +281,9 @@ void GroupCallBar::setupRightButton(not_null<RoundButton*> button) {
 void GroupCallBar::paint(Painter &p) {
 	p.fillRect(_inner->rect(), st::historyComposeAreaBg);
 
-	const auto narrow = (_inner->width() < st::columnMinimalWidthLeft / 2);
+	const auto narrow = Bridge::tdesktop_group_call_narrow(
+		_inner->width(),
+		st::columnMinimalWidthLeft);
 	if (!narrow) {
 		paintTitleAndStatus(p);
 		paintUserpics(p);
@@ -286,14 +293,20 @@ void GroupCallBar::paint(Painter &p) {
 void GroupCallBar::paintTitleAndStatus(Painter &p) {
 	const auto left = st::topBarArrowPadding.right();
 	const auto titleTop = st::msgReplyPadding.top();
-	const auto textTop = titleTop + st::msgServiceNameFont->height;
+	const auto fontHeight = st::msgServiceNameFont->height;
 	const auto width = _inner->width();
 	const auto &font = st::defaultMessageBar.title.font;
 	p.setPen(st::defaultMessageBar.textFg);
 	p.setFont(font);
 
-	const auto available = (_join ? _join->x() : _open->x()) - left;
+	const auto buttonX = _join ? _join->x() : _open->x();
 	const auto titleWidth = font->width(_content.title);
+	const auto geometry = Bridge::tdesktop_group_call_text(
+		left,
+		titleTop,
+		fontHeight,
+		buttonX,
+		titleWidth);
 	p.drawTextLeft(
 		left,
 		titleTop,
@@ -306,8 +319,8 @@ void GroupCallBar::paintTitleAndStatus(Painter &p) {
 			? (_content.livestream
 				? tr::lng_group_call_scheduled_title_channel
 				: tr::lng_group_call_scheduled_title)(tr::now)
-			: (titleWidth > available)
-			? font->elided(_content.title, available)
+			: geometry.elide
+			? font->elided(_content.title, geometry.available)
 			: _content.title));
 	p.setPen(st::historyStatusFg);
 	p.setFont(st::defaultMessageBar.text.font);
@@ -339,7 +352,7 @@ void GroupCallBar::paintTitleAndStatus(Painter &p) {
 	}();
 	p.drawTextLeft(
 		left,
-		textTop,
+		geometry.statusTop,
 		width,
 		(_content.scheduleDate
 			? (_content.title.isEmpty()
@@ -358,8 +371,10 @@ void GroupCallBar::paintTitleAndStatus(Painter &p) {
 void GroupCallBar::paintUserpics(Painter &p) {
 	const auto size = st::historyGroupCallUserpics.size;
 	// Skip shadow of the bar above.
-	const auto top = (st::historyReplyHeight - st::lineWidth - size) / 2
-		+ st::lineWidth;
+	const auto top = Bridge::tdesktop_group_call_content_top(
+		st::historyReplyHeight,
+		st::lineWidth,
+		size);
 	_userpics->paint(p, _inner->width() / 2, top, size);
 }
 
