@@ -8,8 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #pragma once
 
 #include "history/history_message_selection.h"
-
-class HistoryItem;
+#include "history/view/keyboard_selection_bridge.h"
 
 namespace HistoryView {
 
@@ -26,12 +25,7 @@ public:
 		Qt::KeyboardModifiers modifiers);
 
 private:
-	HistoryItem *_item = nullptr;
-	TextSelection _produced;
-	bool _has = false;
-	MessageSelectionFlatEndpoint _anchor;
-	MessageSelectionFlatEndpoint _focus;
-
+	KeyboardSelectionBridge::State _state;
 };
 
 } // namespace HistoryView

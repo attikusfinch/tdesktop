@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
+#include "chat_helpers/stickers_list_footer_bridge.h"
+
 #include "chat_helpers/compose/compose_features.h"
 #include "chat_helpers/tabbed_selector.h"
 #include "media/clip/media_clip_reader.h"
@@ -183,13 +185,7 @@ private:
 		}
 	};
 	using OverState = std::variant<SpecialOver, IconId>;
-	struct IconInfo {
-		int index = 0;
-		int left = 0;
-		int adjustedLeft = 0;
-		int width = 0;
-		bool visible = false;
-	};
+	using IconInfo = StickersListFooterBridge::Icon;
 	struct ScrollState {
 		template <typename UpdateCallback>
 		explicit ScrollState(UpdateCallback &&callback);
@@ -212,6 +208,11 @@ private:
 		int radius = 0;
 		bool expanding = false;
 	};
+
+	[[nodiscard]] StickersListFooterBridge::Strip iconsStrip() const;
+	[[nodiscard]] StickersListFooterBridge::Strip subiconsStrip() const;
+	static double ReadIconWidth(const void *context, int index);
+	static bool VisitIcon(const void *context, StickersListFooterBridge::Icon icon);
 
 	void enumerateVisibleIcons(Fn<void(const IconInfo &)> callback) const;
 	void enumerateIcons(Fn<bool(const IconInfo &)> callback) const;
