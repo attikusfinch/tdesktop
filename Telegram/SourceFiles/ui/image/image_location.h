@@ -11,6 +11,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 class FileLoader;
 
+namespace ImageLocationBridge {
+struct StorageFields;
+} // namespace ImageLocationBridge
+
 namespace Storage {
 namespace Cache {
 struct Key;
@@ -107,6 +111,8 @@ public:
 		const StorageFileLocation &b);
 
 private:
+	[[nodiscard]] ImageLocationBridge::StorageFields storageFields() const;
+
 	uint16 _dcId = 0;
 	Type _type = Type::Legacy;
 	uint8 _sizeLetter = 0;

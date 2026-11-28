@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "ui/image/image_location.h"
 
+#include "ui/image/image_location_bridge.h"
+
 #include "base/overload.h"
 #include "data/data_file_origin.h"
 #include "data/data_location.h"
@@ -18,17 +20,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include <QtCore/QBuffer>
 
+#include <cstring>
+
 namespace {
 
-constexpr auto kDocumentBaseCacheTag = 0x0000000000010000ULL;
-constexpr auto kDocumentBaseCacheMask = 0x000000000000FF00ULL;
-constexpr auto kPhotoBaseCacheTag = 0x0000000000020000ULL;
-constexpr auto kPhotoBaseCacheMask = 0x000000000000FF00ULL;
-
 constexpr auto kNonStorageLocationToken = quint8(0x10);
-constexpr auto kLegacyInMessagePeerIdFlag = quint8(0x08);
-constexpr auto kModernLocationFlag = quint8(0x20);
-constexpr auto kInMessageFieldsFlag = quint8(0x40);
 
 enum class NonStorageLocationType : quint8 {
 	Web,
@@ -37,6 +33,30 @@ enum class NonStorageLocationType : quint8 {
 	Memory,
 	AudioAlbumThumb,
 };
+
+void AppendDimensions(QByteArray &bytes, int width, int height) {
+	std::uint8_t dimensions[8];
+	if (tdesktop_image_dimensions_encode(
+			!bytes.isEmpty(), width, height, &dimensions)) {
+		bytes.append(reinterpret_cast<const char *>(dimensions),
+			sizeof(dimensions));
+	}
+}
+
+std::optional<std::pair<int, int>> ReadDimensions(
+		const QByteArray &bytes) {
+	if (bytes.isEmpty()) {
+		return std::pair(0, 0);
+	} else if (bytes.size() < 8) {
+		return std::nullopt;
+	}
+	std::uint8_t dimensions[8];
+	std::memcpy(dimensions, bytes.constData() + bytes.size() - 8, 8);
+	auto width = std::int32_t();
+	auto height = std::int32_t();
+	tdesktop_image_dimensions_decode(&dimensions, &width, &height);
+	return std::pair(width, height);
+}
 
 MTPInputPeer GenerateInputPeer(
 		PeerId id,
@@ -285,40 +305,45 @@ MTPInputFileLocation StorageFileLocation::tl(UserId self) const {
 	Unexpected("Type in StorageFileLocation::tl.");
 }
 
+ImageLocationBridge::StorageFields StorageFileLocation::storageFields() const {
+	return {
+		.id = _id,
+		.accessHash = _accessHash,
+		.volume = _volumeId,
+		.messagePeer = _inMessagePeerId.value,
+		.dc = _dcId,
+		.local = _localId,
+		.message = std::int32_t(_inMessageId),
+		.kind = std::uint8_t(_type),
+		.letter = _sizeLetter,
+	};
+}
+
 QByteArray StorageFileLocation::serialize() const {
+	const auto fields = storageFields();
+	std::uint8_t prefix[44];
+	const auto size = _fileReference.isNull()
+		? ImageLocationBridge::kNullBytes
+		: std::uint32_t(_fileReference.size());
+	const auto encoded = tdesktop_image_storage_encode(&fields, size, &prefix);
+	if (!encoded) {
+		return QByteArray();
+	}
+	Assert(encoded == 1);
 	auto result = QByteArray();
-	if (valid()) {
-		result.reserve(serializeSize());
+	// Qt owns the size-limit behavior when the legacy length cannot fit.
+	if (_fileReference.size() >= ImageLocationBridge::kNullBytes) {
+		result.append(reinterpret_cast<const char *>(prefix), 40);
 		auto buffer = QBuffer(&result);
-		buffer.open(QIODevice::WriteOnly);
+		buffer.open(QIODevice::Append);
 		auto stream = QDataStream(&buffer);
 		stream.setVersion(QDataStream::Qt_5_1);
-
-		Assert(!(quint8(_type) & kModernLocationFlag)
-			&& !(quint8(_type) & kInMessageFieldsFlag));
-		auto typeWithFlags = quint8(_type);
-		typeWithFlags |= kModernLocationFlag;
-		auto field1 = qint32(_localId);
-		auto field2 = qint32(0);
-		if (_inMessagePeerId != 0) {
-			Assert(field1 == 0);
-			typeWithFlags |= kInMessageFieldsFlag;
-			field1 = qint32(uint32(_inMessagePeerId.value >> 32));
-			field2 = qint32(uint32(_inMessagePeerId.value & 0xFFFFFFFFULL));
-		}
-		Assert(typeWithFlags != kNonStorageLocationToken);
-		stream
-			<< quint16(_dcId)
-			<< typeWithFlags
-			<< quint8(_sizeLetter)
-			<< field1
-			<< quint64(_id)
-			<< quint64(_accessHash)
-			<< quint64(_volumeId)
-			<< field2
-			<< qint32(_inMessageId)
-			<< _fileReference;
+		stream << _fileReference;
+		return result;
 	}
+	result.reserve(sizeof(prefix) + _fileReference.size());
+	result.append(reinterpret_cast<const char *>(prefix), sizeof(prefix));
+	result.append(_fileReference);
 	return result;
 }
 
@@ -333,87 +358,37 @@ std::optional<StorageFileLocation> StorageFileLocation::FromSerialized(
 	if (serialized.isEmpty()) {
 		return StorageFileLocation();
 	}
-
-	quint16 dcId = 0;
-	quint8 typeWithFlags = 0;
-	quint8 sizeLetter = 0;
-	qint32 field1 = 0;
-	quint64 id = 0;
-	quint64 accessHash = 0;
-	quint64 volumeId = 0;
-	qint32 field2 = 0;
-	qint32 inMessageId = 0;
-	QByteArray fileReference;
-	auto stream = QDataStream(serialized);
-	stream.setVersion(QDataStream::Qt_5_1);
-	stream
-		>> dcId
-		>> typeWithFlags;
-	if (typeWithFlags == kNonStorageLocationToken) {
+	auto fields = ImageLocationBridge::StorageFields();
+	auto length = std::uint32_t();
+	auto offset = std::size_t();
+	if (!tdesktop_image_storage_decode(
+			reinterpret_cast<const std::uint8_t *>(serialized.constData()),
+			serialized.size(),
+			&fields,
+			&length,
+			&offset)) {
 		return std::nullopt;
 	}
-	stream
-		>> sizeLetter
-		>> field1
-		>> id
-		>> accessHash
-		>> volumeId;
-	const auto modern = ((typeWithFlags & kModernLocationFlag) != 0);
-	const auto inMessageFields
-		= ((typeWithFlags & kInMessageFieldsFlag) != 0);
-	if (modern) {
-		stream >> field2 >> inMessageId;
-		typeWithFlags &= ~kModernLocationFlag;
-		if (inMessageFields) {
-			typeWithFlags &= ~kInMessageFieldsFlag;
-		}
-	} else if (typeWithFlags & kLegacyInMessagePeerIdFlag) {
-		typeWithFlags &= ~kLegacyInMessagePeerIdFlag;
-		stream >> field2 >> inMessageId;
-	}
-	stream >> fileReference;
-
 	auto result = StorageFileLocation();
-	result._dcId = dcId;
-	result._type = Type(typeWithFlags);
-	result._sizeLetter = sizeLetter;
-	result._accessHash = accessHash;
-	result._volumeId = volumeId;
-	result._inMessageId = inMessageId;
-	result._fileReference = fileReference;
-
-	if (modern) {
-		result._id = id;
-		if (inMessageFields) {
-			result._localId = 0;
-			result._inMessagePeerId = PeerId(
-				(uint64(uint32(field1)) << 32) | uint64(uint32(field2)));
-		} else {
-			result._localId = field1;
-			result._inMessagePeerId = 0;
-		}
-	} else {
-		result._id = (result._type == Type::PeerPhoto)
-			? DeserializePeerId(id).value
-			: id;
-		result._localId = (result._type == Type::PeerPhoto)
-			? 0
-			: field1;
-		result._inMessagePeerId = (field2 && result._type == Type::PeerPhoto)
-			? ((field2 > 0)
-				? peerFromUser(UserId(field2))
-				: peerFromChannel(ChannelId(-field2)))
-			: PeerId();
+	result._dcId = fields.dc;
+	result._type = Type(fields.kind);
+	result._sizeLetter = fields.letter;
+	result._localId = fields.local;
+	result._id = fields.id;
+	result._accessHash = fields.accessHash;
+	result._volumeId = fields.volume;
+	result._inMessagePeerId = PeerId(fields.messagePeer);
+	result._inMessageId = fields.message;
+	if (!length) {
+		// Match the zero-length QByteArray extraction in QDataStream.
+		result._fileReference.resize(0);
+		(void)result._fileReference.data();
+	} else if (length != ImageLocationBridge::kNullBytes) {
+		result._fileReference = QByteArray(
+			serialized.constData() + offset,
+			length);
 	}
-	if (result._type == Type::StickerSetThumb && result._volumeId != 0) {
-		// Legacy field values that cannot be converted to modern.
-		// No information about thumb_version, which is required.
-		return std::nullopt;
-	}
-
-	return (stream.status() == QDataStream::Ok && result.valid())
-		? std::make_optional(result)
-		: std::nullopt;
+	return result;
 }
 
 StorageFileLocation::Type StorageFileLocation::type() const {
@@ -421,29 +396,8 @@ StorageFileLocation::Type StorageFileLocation::type() const {
 }
 
 bool StorageFileLocation::valid() const {
-	switch (_type) {
-	case Type::Legacy:
-		return (_dcId != 0) && (_volumeId != 0) && (_localId != 0);
-
-	case Type::Encrypted:
-	case Type::Secure:
-	case Type::Document:
-		return (_dcId != 0) && (_id != 0);
-
-	case Type::Photo:
-		return (_dcId != 0) && (_id != 0) && (_sizeLetter != 0);
-
-	case Type::Takeout:
-		return true;
-
-	case Type::PeerPhoto:
-	case Type::StickerSetThumb:
-		return (_dcId != 0) && (_id != 0);
-
-	case Type::GroupCallStream:
-		return (_dcId != 0) && (_id != 0) && (_volumeId != 0);
-	}
-	return false;
+	const auto fields = storageFields();
+	return tdesktop_image_storage_valid(&fields);
 }
 
 bool StorageFileLocation::isLegacy() const {
@@ -455,95 +409,22 @@ bool StorageFileLocation::isDocumentThumbnail() const {
 }
 
 Storage::Cache::Key StorageFileLocation::cacheKey() const {
-	using Key = Storage::Cache::Key;
-
-	// Skip '1' for legacy document cache keys.
-	// Skip '2' because it is used for good (fullsize) document thumbnails.
-	const auto shifted = ((uint64(_type) + 3) << 8);
-	const auto sliced = uint64(_dcId) & 0xFFULL;
-	switch (_type) {
-	case Type::Legacy:
-	case Type::PeerPhoto:
-		return Key{
-			shifted | sliced | (uint64(uint32(_localId)) << 16),
-			_volumeId };
-
-	case Type::StickerSetThumb:
-		return Key{
-			shifted | sliced | (uint64(uint32(_localId)) << 16),
-			_id };
-
-	case Type::Encrypted:
-	case Type::Secure:
-		return Key{ shifted | sliced, _id };
-
-	case Type::Document:
-		// Keep old cache keys for documents.
-		if (_sizeLetter == 0) {
-			return Data::DocumentCacheKey(_dcId, _id);
-			//return Key{ 0x100ULL | sliced, _id };
-		}
-		[[fallthrough]];
-	case Type::Photo:
-		return Key{ shifted | sliced | (uint64(_sizeLetter) << 16), _id };
-
-	case Type::Takeout:
-		return Key{ shifted, 0 };
-
-	case Type::GroupCallStream:
-		return Key{
-			(shifted
-				| sliced
-				| (uint32(_localId) << 16)
-				| (_volumeId << 20)
-				| (uint64(_sizeLetter) << 56)),
-			_id };
-	}
-	return Key();
+	const auto fields = storageFields();
+	std::uint64_t key[2];
+	tdesktop_image_storage_cache_key(&fields, &key);
+	return { key[0], key[1] };
 }
 
 Storage::Cache::Key StorageFileLocation::bigFileBaseCacheKey() const {
-	switch (_type) {
-	case Type::Document: {
-		const auto high = kDocumentBaseCacheTag
-			| ((uint64(_dcId) << 16) & kDocumentBaseCacheMask)
-			| (_id >> 48);
-		const auto low = (_id << 16);
-
-		Ensures((low & 0x1FFULL) == 0);
-		return Storage::Cache::Key{ high, low };
+	const auto fields = storageFields();
+	std::uint64_t key[2];
+	if (tdesktop_image_storage_big_key(&fields, &key)) {
+		Ensures((key[1] & ((_type == Type::Document) ? 0x1FF : 0xFF)) == 0);
+		return { key[0], key[1] };
 	}
-
-	case Type::StickerSetThumb: {
-		const auto high = (uint64(uint32(_localId)) << 24)
-			| ((uint64(_type) + 1) << 16)
-			| ((uint64(_dcId) & 0xFFULL) << 8)
-			| (_id >> 56);
-		const auto low = (_id << 8);
-
-		Ensures((low & 0xFFULL) == 0);
-		return Storage::Cache::Key{ high, low };
-	}
-
-	case Type::Photo: {
-		const auto high = kPhotoBaseCacheTag
-			| ((uint64(_dcId) << 16) & kPhotoBaseCacheMask)
-			| (_id >> 48);
-		const auto low = (_id << 16);
-
-		Ensures((low & 0xFFULL) == 0);
-		return Storage::Cache::Key{ high, low };
-	}
-
-	case Type::Legacy:
-	case Type::PeerPhoto:
-	case Type::Encrypted:
-	case Type::Secure:
-	case Type::Takeout:
-	case Type::GroupCallStream:
+	if (_type <= Type::GroupCallStream) {
 		Unexpected("Not implemented file location type.");
-
-	};
+	}
 	Unexpected("Invalid file location type.");
 }
 
@@ -750,14 +631,7 @@ StorageImageLocation::StorageImageLocation(
 
 QByteArray StorageImageLocation::serialize() const {
 	auto result = _file.serialize();
-	if (!result.isEmpty() || (_width > 0) || (_height > 0)) {
-		result.reserve(result.size() + 2 * sizeof(qint32));
-		auto buffer = QBuffer(&result);
-		buffer.open(QIODevice::Append);
-		auto stream = QDataStream(&buffer);
-		stream.setVersion(QDataStream::Qt_5_1);
-		stream << qint32(_width) << qint32(_height);
-	}
+	AppendDimensions(result, _width, _height);
 	return result;
 }
 
@@ -771,33 +645,18 @@ int StorageImageLocation::serializeSize() const {
 std::optional<StorageImageLocation> StorageImageLocation::FromSerialized(
 		const QByteArray &serialized) {
 	if (const auto file = StorageFileLocation::FromSerialized(serialized)) {
-		const auto my = 2 * sizeof(qint32);
-		const auto full = serialized.size();
-		if (!full) {
-			return StorageImageLocation(*file, 0, 0);
-		} else if (full >= my) {
-			qint32 width = 0;
-			qint32 height = 0;
-
-			const auto dimensions = QByteArray::fromRawData(
-				serialized.data() + full - my, my);
-			auto stream = QDataStream(dimensions);
-			stream.setVersion(QDataStream::Qt_5_1);
-			stream >> width >> height;
-
-			return (stream.status() == QDataStream::Ok)
-				? StorageImageLocation(*file, width, height)
-				: std::optional<StorageImageLocation>();
+		if (const auto dimensions = ReadDimensions(serialized)) {
+			return StorageImageLocation(*file, dimensions->first, dimensions->second);
 		}
 	}
 	return std::nullopt;
 }
 
 QByteArray DownloadLocation::serialize() const {
-	if (!valid()) {
-		return QByteArray();
-	} else if (v::is<StorageFileLocation>(data)) {
+	if (v::is<StorageFileLocation>(data)) {
 		return v::get<StorageFileLocation>(data).serialize();
+	} else if (!valid()) {
+		return QByteArray();
 	}
 	auto result = QByteArray();
 	auto buffer = QBuffer(&result);
@@ -837,10 +696,10 @@ QByteArray DownloadLocation::serialize() const {
 }
 
 int DownloadLocation::serializeSize() const {
-	if (!valid()) {
-		return 0;
-	} else if (v::is<StorageFileLocation>(data)) {
+	if (v::is<StorageFileLocation>(data)) {
 		return v::get<StorageFileLocation>(data).serializeSize();
+	} else if (!valid()) {
+		return 0;
 	}
 	auto result = sizeof(quint16) + sizeof(quint8) + sizeof(quint8);
 	v::match(data, [&](const StorageFileLocation &data) {
@@ -1040,14 +899,7 @@ ImageLocation::ImageLocation(
 
 QByteArray ImageLocation::serialize() const {
 	auto result = _file.serialize();
-	if (!result.isEmpty() || (_width > 0) || (_height > 0)) {
-		result.reserve(result.size() + 2 * sizeof(qint32));
-		auto buffer = QBuffer(&result);
-		buffer.open(QIODevice::Append);
-		auto stream = QDataStream(&buffer);
-		stream.setVersion(QDataStream::Qt_5_1);
-		stream << qint32(_width) << qint32(_height);
-	}
+	AppendDimensions(result, _width, _height);
 	return result;
 }
 
@@ -1061,23 +913,8 @@ int ImageLocation::serializeSize() const {
 std::optional<ImageLocation> ImageLocation::FromSerialized(
 		const QByteArray &serialized) {
 	if (const auto file = DownloadLocation::FromSerialized(serialized)) {
-		const auto my = 2 * sizeof(qint32);
-		const auto full = serialized.size();
-		if (!full) {
-			return ImageLocation(*file, 0, 0);
-		} else if (full >= my) {
-			qint32 width = 0;
-			qint32 height = 0;
-
-			const auto dimensions = QByteArray::fromRawData(
-				serialized.data() + full - my, my);
-			auto stream = QDataStream(dimensions);
-			stream.setVersion(QDataStream::Qt_5_1);
-			stream >> width >> height;
-
-			return (stream.status() == QDataStream::Ok)
-				? ImageLocation(*file, width, height)
-				: std::optional<ImageLocation>();
+		if (const auto dimensions = ReadDimensions(serialized)) {
+			return ImageLocation(*file, dimensions->first, dimensions->second);
 		}
 	}
 	return std::nullopt;

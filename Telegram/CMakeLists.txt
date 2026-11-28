@@ -2523,6 +2523,7 @@ PRIVATE
     ui/image/image.h
     ui/image/image_location.cpp
     ui/image/image_location.h
+    ui/image/image_location_bridge.h
     ui/image/image_location_factory.cpp
     ui/image/image_location_factory.h
     ui/image/image_opaque_bounds.cpp
