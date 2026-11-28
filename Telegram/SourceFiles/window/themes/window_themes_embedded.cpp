@@ -12,10 +12,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "core/core_settings.h"
 #include "data/data_wall_paper.h"
 #include "lang/lang_keys.h"
-#include "storage/serialize_common.h"
 #include "ui/chat/chat_theme.h"
 #include "ui/style/style_palette_colorizer.h"
 #include "window/themes/window_theme.h"
+#include "window/themes/window_theme_accent_bridge.h"
 
 #include <QtGui/QGuiApplication>
 #include <QtGui/QPalette>
@@ -24,80 +24,14 @@ namespace Window {
 namespace Theme {
 namespace {
 
+// Persisted type tags and the Rust configuration use this ordering.
+static_assert(int(EmbeddedType::DayBlue) == 0);
+static_assert(int(EmbeddedType::Default) == 1);
+static_assert(int(EmbeddedType::Night) == 2);
+static_assert(int(EmbeddedType::NightGreen) == 3);
 constexpr auto kMaxAccentColors = 4;
 constexpr auto kDayBaseFile = ":/gui/day-custom-base.tdesktop-theme"_cs;
 constexpr auto kNightBaseFile = ":/gui/night-custom-base.tdesktop-theme"_cs;
-
-const auto kColorizeIgnoredKeys = base::flat_set<QLatin1String>{ {
-	qstr("boxTextFgGood"),
-	qstr("boxTextFgError"),
-	qstr("callIconFg"),
-	qstr("historyPeer1NameFg"),
-	qstr("historyPeer1NameFgSelected"),
-	qstr("historyPeer1UserpicBg"),
-	qstr("historyPeer2NameFg"),
-	qstr("historyPeer2NameFgSelected"),
-	qstr("historyPeer2UserpicBg"),
-	qstr("historyPeer3NameFg"),
-	qstr("historyPeer3NameFgSelected"),
-	qstr("historyPeer3UserpicBg"),
-	qstr("historyPeer4NameFg"),
-	qstr("historyPeer4NameFgSelected"),
-	qstr("historyPeer4UserpicBg"),
-	qstr("historyPeer5NameFg"),
-	qstr("historyPeer5NameFgSelected"),
-	qstr("historyPeer5UserpicBg"),
-	qstr("historyPeer6NameFg"),
-	qstr("historyPeer6NameFgSelected"),
-	qstr("historyPeer6UserpicBg"),
-	qstr("historyPeer7NameFg"),
-	qstr("historyPeer7NameFgSelected"),
-	qstr("historyPeer7UserpicBg"),
-	qstr("historyPeer8NameFg"),
-	qstr("historyPeer8NameFgSelected"),
-	qstr("historyPeer8UserpicBg"),
-	qstr("historyPeer1UserpicBg2"),
-	qstr("historyPeer2UserpicBg2"),
-	qstr("historyPeer3UserpicBg2"),
-	qstr("historyPeer4UserpicBg2"),
-	qstr("historyPeer5UserpicBg2"),
-	qstr("historyPeer6UserpicBg2"),
-	qstr("historyPeer7UserpicBg2"),
-	qstr("historyPeer8UserpicBg2"),
-	qstr("msgFile1Bg"),
-	qstr("msgFile1BgDark"),
-	qstr("msgFile1BgOver"),
-	qstr("msgFile1BgSelected"),
-	qstr("msgFile2Bg"),
-	qstr("msgFile2BgDark"),
-	qstr("msgFile2BgOver"),
-	qstr("msgFile2BgSelected"),
-	qstr("msgFile3Bg"),
-	qstr("msgFile3BgDark"),
-	qstr("msgFile3BgOver"),
-	qstr("msgFile3BgSelected"),
-	qstr("msgFile4Bg"),
-	qstr("msgFile4BgDark"),
-	qstr("msgFile4BgOver"),
-	qstr("msgFile4BgSelected"),
-	qstr("mediaviewFileRedCornerFg"),
-	qstr("mediaviewFileYellowCornerFg"),
-	qstr("mediaviewFileGreenCornerFg"),
-	qstr("mediaviewFileBlueCornerFg"),
-	qstr("settingsIconBg1"),
-	qstr("settingsIconBg2"),
-	qstr("settingsIconBg3"),
-	qstr("settingsIconBg4"),
-	qstr("settingsIconBg5"),
-	qstr("settingsIconBg6"),
-	qstr("settingsIconBg8"),
-	qstr("settingsIconBgArchive"),
-	qstr("premiumButtonBg1"),
-	qstr("premiumButtonBg2"),
-	qstr("premiumButtonBg3"),
-	qstr("premiumIconBg1"),
-	qstr("premiumIconBg2"),
-} };
 
 // Mirrors kMustBeContrast of the codegen style generator, in its order.
 const auto kContrastPairs = std::array{
@@ -105,28 +39,20 @@ const auto kContrastPairs = std::array{
 	std::pair(qstr("windowBoldFg"), qstr("windowBg")),
 };
 
-enum class SlotStatus {
-	Initial,
-	Created,
-	Loaded,
-};
+[[nodiscard]] AccentBridge::Bytes View(QLatin1String text) {
+	return { text.data(), std::size_t(text.size()) };
+}
 
-struct SlotSource {
-	SlotStatus status = SlotStatus::Initial;
-	int leaf = -1;
-};
+[[nodiscard]] std::uint32_t Pack(const QColor &color) {
+	return std::uint32_t(uchar(color.red()))
+		| (std::uint32_t(uchar(color.green())) << 8)
+		| (std::uint32_t(uchar(color.blue())) << 16)
+		| (std::uint32_t(uchar(color.alpha())) << 24);
+}
 
-struct SourceLeaf {
-	QLatin1String rule;
-	QColor raw;
-	bool dependent = false;
-};
-
-struct PaletteDefault {
-	QLatin1String name;
-	QColor raw;
-	int fallback = -1;
-};
+[[nodiscard]] QColor Unpack(std::uint32_t raw) {
+	return QColor(raw & 255, (raw >> 8) & 255, (raw >> 16) & 255, raw >> 24);
+}
 
 style::colorizer::Color cColor(std::string_view hex) {
 	const auto q = style::ColorFromHex(hex);
@@ -144,77 +70,6 @@ style::colorizer::Color cColor(std::string_view hex) {
 	return *i;
 }
 
-[[nodiscard]] int HexDigit(char ch) {
-	return (ch >= '0' && ch <= '9')
-		? (ch - '0')
-		: (ch >= 'a' && ch <= 'f')
-		? (ch - 'a' + 10)
-		: (ch >= 'A' && ch <= 'F')
-		? (ch - 'A' + 10)
-		: -1;
-}
-
-[[nodiscard]] bool IsHexValue(QLatin1String value) {
-	return (value.size() == 7 || value.size() == 9)
-		&& (value.data()[0] == '#');
-}
-
-[[nodiscard]] std::optional<QColor> ParseHexValue(QLatin1String value) {
-	auto parts = std::array<int, 4>{ 0, 0, 0, 255 };
-	for (auto i = 0; 2 * i + 1 < value.size(); ++i) {
-		const auto high = HexDigit(value.data()[2 * i + 1]);
-		const auto low = HexDigit(value.data()[2 * i + 2]);
-		if (high < 0 || low < 0) {
-			return std::nullopt;
-		}
-		parts[i] = high * 16 + low;
-	}
-	return QColor(parts[0], parts[1], parts[2], parts[3]);
-}
-
-[[nodiscard]] std::vector<PaletteDefault> PaletteDefaults() {
-	using style::internal::GetPaletteIndex;
-
-	auto result = std::vector<PaletteDefault>(style::palette::kCount);
-	result[0].raw = QColor(255, 255, 255, 0);
-	result[1].raw = QColor(255, 255, 255, 255);
-	for (const auto &row : style::main_palette::data()) {
-		const auto index = GetPaletteIndex(row.name);
-		Assert(index > 1);
-		auto &entry = result[index];
-		entry.name = row.name;
-		if (IsHexValue(row.value)) {
-			const auto raw = ParseHexValue(row.value);
-			Assert(raw.has_value());
-			entry.raw = *raw;
-			entry.fallback = row.fallback.isEmpty()
-				? -1
-				: GetPaletteIndex(row.fallback);
-		} else {
-			entry.fallback = GetPaletteIndex(row.value);
-			Assert(entry.fallback > 1 && entry.fallback < index);
-			entry.raw = result[entry.fallback].raw;
-		}
-	}
-	return result;
-}
-
-[[nodiscard]] bool FollowsAccent(
-		const style::colorizer &colorizer,
-		QLatin1String rule,
-		const QColor &raw) {
-	if (colorizer.ignoreKeys.contains(rule)) {
-		return false;
-	} else if (colorizer.keepContrast.contains(rule)) {
-		return true;
-	}
-	auto hue = 0;
-	auto saturation = 0;
-	auto value = 0;
-	raw.getHsv(&hue, &saturation, &value);
-	return std::abs(hue - colorizer.was.hue) < colorizer.hueThreshold;
-}
-
 } // namespace
 
 style::colorizer ColorizerFrom(
@@ -224,49 +79,31 @@ style::colorizer ColorizerFrom(
 	using Pair = std::pair<Color, Color>;
 
 	auto result = style::colorizer();
-	result.ignoreKeys = kColorizeIgnoredKeys;
-	result.hueThreshold = 15;
+	auto bounds = AccentBridge::Bounds();
+	AccentBridge::td_theme_accent_configure(
+		static_cast<std::int32_t>(scheme.type),
+		&bounds,
+		&result,
+		+[](void *context, AccentBridge::Bytes name,
+				AccentBridge::Bytes over, AccentBridge::Bytes under) {
+			auto &result = *static_cast<style::colorizer*>(context);
+			const auto key = QLatin1String(name.data, name.size);
+			if (over.size == 0) {
+				result.ignoreKeys.insert(key);
+			} else {
+				result.keepContrast.emplace(key, Pair{
+					cColor({ over.data, over.size }),
+					cColor({ under.data, under.size }),
+				});
+			}
+		});
+	result.hueThreshold = bounds.threshold;
+	result.lightnessMin = bounds.min;
+	result.lightnessMax = bounds.max;
 	scheme.accentColor.getHsv(
 		&result.was.hue,
 		&result.was.saturation,
 		&result.was.value);
-	switch (scheme.type) {
-	case EmbeddedType::Default:
-		result.lightnessMax = 160;
-		break;
-	case EmbeddedType::DayBlue:
-		result.lightnessMax = 160;
-		break;
-	case EmbeddedType::Night:
-		result.keepContrast = base::flat_map<QLatin1String, Pair>{ {
-			//{ qstr("windowFgActive"), Pair{ cColor("5288c1"), cColor("17212b") } }, // windowBgActive
-			{ qstr("activeButtonFg"), Pair{ cColor("2f6ea5"), cColor("17212b") } }, // activeButtonBg
-			{ qstr("profileVerifiedCheckFg"), Pair{ cColor("5288c1"), cColor("17212b") } }, // profileVerifiedCheckBg
-			{ qstr("overviewCheckFgActive"), Pair{ cColor("5288c1"), cColor("17212b") } }, // overviewCheckBgActive
-			{ qstr("historyFileInIconFg"), Pair{ cColor("3f96d0"), cColor("182533") } }, // msgFileInBg, msgInBg
-			{ qstr("historyFileInIconFgSelected"), Pair{ cColor("6ab4f4"), cColor("2e70a5") } }, // msgFileInBgSelected, msgInBgSelected
-			{ qstr("historyFileInRadialFg"), Pair{ cColor("3f96d0"), cColor("182533") } }, // msgFileInBg, msgInBg
-			{ qstr("historyFileInRadialFgSelected"), Pair{ cColor("6ab4f4"), cColor("2e70a5") } }, // msgFileInBgSelected, msgInBgSelected
-			{ qstr("historyFileOutIconFg"), Pair{ cColor("4c9ce2"), cColor("2b5278") } }, // msgFileOutBg, msgOutBg
-			{ qstr("historyFileOutIconFgSelected"), Pair{ cColor("58abf3"), cColor("2e70a5") } }, // msgFileOutBgSelected, msgOutBgSelected
-			{ qstr("historyFileOutRadialFg"), Pair{ cColor("4c9ce2"), cColor("2b5278") } }, // msgFileOutBg, msgOutBg
-			{ qstr("historyFileOutRadialFgSelected"), Pair{ cColor("58abf3"), cColor("2e70a5") } }, // msgFileOutBgSelected, msgOutBgSelected
-		} };
-		result.lightnessMin = 64;
-		break;
-	case EmbeddedType::NightGreen:
-		result.keepContrast = base::flat_map<QLatin1String, Pair>{ {
-			//{ qstr("windowFgActive"), Pair{ cColor("3fc1b0"), cColor("282e33") } }, // windowBgActive, windowBg
-			{ qstr("activeButtonFg"), Pair{ cColor("2da192"), cColor("282e33") } }, // activeButtonBg, windowBg
-			{ qstr("profileVerifiedCheckFg"), Pair{ cColor("3fc1b0"), cColor("282e33") } }, // profileVerifiedCheckBg, windowBg
-			{ qstr("overviewCheckFgActive"), Pair{ cColor("3fc1b0"), cColor("282e33") } }, // overviewCheckBgActive
-			// callIconFg is used not only over callAnswerBg,
-			// so this contrast-forcing breaks other buttons.
-			//{ qstr("callIconFg"), Pair{ cColor("5ad1c1"), cColor("1b1f23") } }, // callAnswerBg, callBgOpaque
-		} };
-		result.lightnessMin = 64;
-		break;
-	}
 	ApplyColorizerAccent(result, color);
 	return result;
 }
@@ -277,7 +114,7 @@ void ApplyColorizerAccent(style::colorizer &colorizer, const QColor &color) {
 		&colorizer.now.saturation,
 		&colorizer.now.value);
 	const auto nowLightness = color.lightness();
-	const auto limitedLightness = std::clamp(
+	const auto limitedLightness = AccentBridge::td_theme_accent_lightness(
 		nowLightness,
 		colorizer.lightnessMin,
 		colorizer.lightnessMax);
@@ -315,16 +152,25 @@ style::colorizer ColorizerForTheme(const QString &absolutePath) {
 		return {};
 	}
 	const auto &settings = Core::App().settings();
-	if (settings.systemAccentColorEnabled()) {
-		if (const auto accent = SystemAccentColor()) {
-			return ColorizerFrom(*i, *accent);
-		}
-	}
-	const auto &colors = settings.themesAccentColors();
-	if (const auto accent = colors.get(i->type)) {
-		return ColorizerFrom(*i, *accent);
-	}
-	return {};
+	struct Selection {
+		const Core::Settings &settings;
+		EmbeddedType type;
+		std::optional<QColor> accent;
+	};
+	auto selection = Selection{ settings, i->type, std::nullopt };
+	AccentBridge::td_theme_accent_select(
+		settings.systemAccentColorEnabled(),
+		&selection,
+		+[](void *context, bool system) {
+			auto &selection = *static_cast<Selection*>(context);
+			selection.accent = system
+				? SystemAccentColor()
+				: selection.settings.themesAccentColors().get(selection.type);
+			return selection.accent.has_value();
+		});
+	return selection.accent
+		? ColorizerFrom(*i, *selection.accent)
+		: style::colorizer();
 }
 
 void Colorize(EmbeddedScheme &scheme, const style::colorizer &colorizer) {
@@ -515,107 +361,99 @@ std::unique_ptr<style::palette> PrepareEmbeddedPalette(
 EmbeddedAccentRecipe::EmbeddedAccentRecipe(EmbeddedType type)
 : _scheme(EmbeddedSchemeOf(type)) {
 	using style::internal::GetPaletteIndex;
+	using namespace AccentBridge;
 
 	const auto colorizer = ColorizerFrom(_scheme, _scheme.accentColor);
-	const auto defaults = PaletteDefaults();
-	auto leaves = std::vector<SourceLeaf>();
-	auto slots = std::vector<SlotSource>(style::palette::kCount);
-	const auto add = [&](int index, QLatin1String rule, const QColor &raw) {
-		slots[index].leaf = int(leaves.size());
-		leaves.push_back({
-			.rule = rule,
-			.raw = raw,
-			.dependent = (index > 0) && FollowsAccent(colorizer, rule, raw),
-		});
-	};
+	const auto count = style::palette::kCount;
+	const auto rows = style::main_palette::data();
+	auto defaults = std::vector<Row>(count);
+	auto names = std::vector<QLatin1String>(count);
+	auto rules = std::vector<std::uint8_t>(count);
+	for (const auto &row : rows) {
+		const auto index = GetPaletteIndex(row.name);
+		Assert(index > 1);
+		defaults[index] = { {}, View(row.value), View(row.fallback) };
+		names[index] = row.name;
+		rules[index] = (colorizer.ignoreKeys.contains(row.name) ? 1 : 0)
+			| (colorizer.keepContrast.contains(row.name) ? 2 : 0);
+	}
+
+	auto owned = std::vector<std::pair<QByteArray, QByteArray>>();
 	if (!_scheme.path.isEmpty()) {
 		const auto content = ReadPaletteContent(_scheme.path);
 		Assert(content.has_value());
-		auto unsupported = QMap<QLatin1String, QLatin1String>();
 		const auto read = ReadPaletteValues(*content, [&](
 				QLatin1String name,
 				QLatin1String value) {
-			value = unsupported.value(value, value);
-			const auto index = GetPaletteIndex(name);
-			if (IsHexValue(value)) {
-				const auto raw = ParseHexValue(value);
-				if (!raw) {
-					return true;
-				} else if (index < 0) {
-					unsupported.insert(name, value);
-				} else {
-					slots[index].status = SlotStatus::Loaded;
-					add(index, defaults[index].name, *raw);
-				}
-			} else if (index < 0) {
-				unsupported.insert(name, value);
-			} else {
-				const auto from = GetPaletteIndex(value);
-				if (from >= 0 && slots[from].status == SlotStatus::Loaded) {
-					slots[index] = slots[from];
-				}
-			}
+			owned.emplace_back(
+				QByteArray(name.data(), name.size()),
+				QByteArray(value.data(), value.size()));
 			return true;
 		});
 		Assert(read);
 	}
-	for (auto index = 0; index != style::palette::kCount; ++index) {
-		auto &slot = slots[index];
-		const auto &entry = defaults[index];
-		if (slot.status != SlotStatus::Initial) {
-			continue;
-		} else if (entry.fallback >= 0
-			&& slots[entry.fallback].status == SlotStatus::Loaded) {
-			slot = slots[entry.fallback];
-		} else {
-			slot.status = (!index || colorizer.ignoreKeys.contains(entry.name))
-				? SlotStatus::Created
-				: SlotStatus::Loaded;
-			add(index, entry.name, entry.raw);
-		}
+	auto overrides = std::vector<Row>();
+	overrides.reserve(owned.size());
+	for (const auto &[name, value] : owned) {
+		overrides.push_back({
+			{ name.constData(), std::size_t(name.size()) },
+			{ value.constData(), std::size_t(value.size()) },
+			{},
+		});
 	}
 
-	auto compact = std::vector<int>(leaves.size(), -1);
-	const auto leafOf = [&](int index) {
-		const auto leaf = slots[index].leaf;
-		if (compact[leaf] < 0 && leaves[leaf].dependent) {
-			compact[leaf] = int(_leaves.size());
-			_leaves.push_back({ leaves[leaf].rule, leaves[leaf].raw });
-		}
-		return compact[leaf];
-	};
+	auto pairs = std::array<Pair, kContrastPairs.size()>();
+	for (auto i = std::size_t(); i != pairs.size(); ++i) {
+		const auto &[over, under] = kContrastPairs[i];
+		pairs[i] = { GetPaletteIndex(over), GetPaletteIndex(under) };
+		Assert(pairs[i].over > 1 && pairs[i].under > 1);
+	}
+	auto slots = std::vector<Slot>(count);
+	auto leaves = std::vector<AccentBridge::Leaf>(count);
+	const auto used = td_theme_accent_recipe(
+		defaults.data(),
+		count,
+		overrides.data(),
+		overrides.size(),
+		pairs.data(),
+		pairs.size(),
+		rules.data(),
+		colorizer.was.hue,
+		colorizer.hueThreshold,
+		+[](const char *data, std::size_t size) -> std::int32_t {
+			return GetPaletteIndex(QLatin1String(data, size));
+		},
+		+[](std::uint32_t raw) -> std::int32_t {
+			auto hue = 0;
+			auto saturation = 0;
+			auto value = 0;
+			Unpack(raw).getHsv(&hue, &saturation, &value);
+			return hue;
+		},
+		slots.data(),
+		leaves.data());
+	_leaves.reserve(used);
+	for (auto i = std::size_t(); i != used; ++i) {
+		_leaves.push_back({ names[leaves[i].rule], Unpack(leaves[i].raw) });
+	}
 	const auto operand = [&](int index) {
-		const auto leaf = leafOf(index);
-		return (leaf >= 0)
-			? Operand{ .leaf = leaf }
-			: Operand{ .fixed = leaves[slots[index].leaf].raw };
+		const auto &slot = slots[index];
+		return (slot.leaf >= 0)
+			? Operand{ .leaf = slot.leaf }
+			: Operand{ .fixed = Unpack(slot.raw) };
 	};
-	for (const auto &[over, under] : kContrastPairs) {
-		const auto overIndex = GetPaletteIndex(over);
-		const auto underIndex = GetPaletteIndex(under);
-		Assert(overIndex > 1 && underIndex > 1);
-		const auto pair = Contrast{
-			.name = over,
-			.index = overIndex,
-			.over = operand(overIndex),
-			.under = operand(underIndex),
-		};
-		if (pair.over.leaf >= 0 || pair.under.leaf >= 0) {
-			_contrast.push_back(pair);
+	for (const auto &pair : pairs) {
+		const auto over = operand(pair.over);
+		const auto under = operand(pair.under);
+		if (over.leaf >= 0 || under.leaf >= 0) {
+			_contrast.push_back({ names[pair.over], pair.over, over, under });
 		}
 	}
-	for (auto index = 0; index != style::palette::kCount; ++index) {
-		const auto leaf = leafOf(index);
-		if (leaf < 0
-			|| ranges::contains(_contrast, index, &Contrast::index)) {
-			continue;
+	for (auto index = 0; index != count; ++index) {
+		if (slots[index].writeKey) {
+			Assert(index > 1);
+			_keys.push_back({ names[index], index, slots[index].leaf });
 		}
-		Assert(index > 1);
-		_keys.push_back({
-			.name = defaults[index].name,
-			.index = index,
-			.leaf = leaf,
-		});
 	}
 }
 
@@ -702,63 +540,37 @@ Ui::ChatThemeBackground PrepareDefaultBackground(bool dark) {
 }
 
 QByteArray AccentColors::serialize() const {
-	auto result = QByteArray();
-	if (_data.empty()) {
-		return result;
-	}
-
-	const auto count = _data.size();
-	auto size = sizeof(qint32) * (count + 1)
-		+ Serialize::colorSize() * count;
-	result.reserve(size);
-
-	auto stream = QDataStream(&result, QIODevice::WriteOnly);
-	stream.setVersion(QDataStream::Qt_5_1);
-	stream << qint32(_data.size());
+	auto entries = std::vector<AccentBridge::Entry>();
+	entries.reserve(_data.size());
 	for (const auto &[type, color] : _data) {
-		stream << static_cast<qint32>(type);
-		Serialize::writeColor(stream, color);
+		entries.push_back({ static_cast<std::int32_t>(type), Pack(color) });
 	}
-	stream.device()->close();
-
+	auto result = QByteArray();
+	if (!entries.empty()) {
+		result.resize(4 + entries.size() * 8);
+		const auto written = AccentBridge::td_theme_accent_encode(
+			entries.data(),
+			entries.size(),
+			result.data());
+		Assert(written == std::size_t(result.size()));
+	}
 	return result;
 }
 
 bool AccentColors::setFromSerialized(const QByteArray &serialized) {
-	if (serialized.isEmpty()) {
-		_data.clear();
-		return true;
-	}
-	auto copy = QByteArray(serialized);
-	auto stream = QDataStream(&copy, QIODevice::ReadOnly);
-	stream.setVersion(QDataStream::Qt_5_1);
-
-	auto count = qint32();
-	stream >> count;
-	if (stream.status() != QDataStream::Ok) {
-		return false;
-	} else if (count <= 0 || count > kMaxAccentColors) {
+	auto entries = std::array<AccentBridge::Entry, kMaxAccentColors>();
+	const auto count = AccentBridge::td_theme_accent_decode(
+		serialized.constData(),
+		serialized.size(),
+		entries.data());
+	if (count < 0) {
 		return false;
 	}
 	auto data = base::flat_map<EmbeddedType, QColor>();
 	for (auto i = 0; i != count; ++i) {
-		auto type = qint32();
-		stream >> type;
-		const auto color = Serialize::readColor(stream);
-		const auto uncheckedType = static_cast<EmbeddedType>(type);
-		switch (uncheckedType) {
-		case EmbeddedType::Default:
-		case EmbeddedType::DayBlue:
-		case EmbeddedType::Night:
-		case EmbeddedType::NightGreen:
-			data.emplace(uncheckedType, color);
-			break;
-		default:
-			return false;
-		}
-	}
-	if (stream.status() != QDataStream::Ok) {
-		return false;
+		data.emplace(
+			static_cast<EmbeddedType>(entries[i].type),
+			Unpack(entries[i].raw));
 	}
 	_data = std::move(data);
 	return true;

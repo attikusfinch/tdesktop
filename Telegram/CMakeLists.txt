@@ -2786,6 +2786,7 @@ PRIVATE
     window/themes/window_themes_cloud_list.h
     window/themes/window_themes_embedded.cpp
     window/themes/window_themes_embedded.h
+    window/themes/window_theme_accent_bridge.h
     window/themes/window_themes_generate_name.cpp
     window/themes/window_themes_generate_name.h
     apiwrap.cpp
