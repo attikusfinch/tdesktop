@@ -8,8 +8,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "statistics/view/bar_chart_view.h"
 
 #include "data/data_statistics_chart.h"
-#include "statistics/view/stack_chart_common.h"
 #include "statistics/chart_lines_filter_controller.h"
+#include "statistics/view/stack_chart_common.h"
+#include "statistics/view/statistics_projection_rust.h"
 #include "ui/effects/animation_value_f.h"
 #include "ui/painter.h"
 #include "ui/rect.h"
@@ -218,7 +219,10 @@ int BarChartView::findXIndexByPosition(
 		const Limits &xPercentageLimits,
 		const QRect &rect,
 		float64 xPos) {
-	if ((xPos < rect.x()) || (xPos > (rect.x() + rect.width()))) {
+	if (chartData.lines.empty()
+		|| chartData.xPercentage.empty()
+		|| xPos < rect.x()
+		|| xPos > (rect.x() + rect.width())) {
 		return _lastSelectedXIndex = -1;
 	}
 	const auto &[localStart, localEnd] = _lastPaintedXIndices;
@@ -227,16 +231,12 @@ int BarChartView::findXIndexByPosition(
 		xPercentageLimits,
 		rect,
 		localStart);
-
-	for (auto i = 0; i < chartData.lines.size(); i++) {
-		for (auto x = localStart; x <= localEnd; x++) {
-			const auto left = leftStart + (x - localStart) * w;
-			if ((xPos >= left) && (xPos < (left + w))) {
-				return _lastSelectedXIndex = x;
-			}
-		}
-	}
-	return _lastSelectedXIndex = -1;
+	return _lastSelectedXIndex = tdesktop_statistics_bar_hit_index(
+		localStart,
+		std::min(localEnd, float64(chartData.xPercentage.size() - 1)),
+		leftStart,
+		w,
+		xPos);
 }
 
 AbstractChartView::HeightLimits BarChartView::heightLimits(

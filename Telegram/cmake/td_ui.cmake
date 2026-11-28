@@ -407,6 +407,7 @@ PRIVATE
     statistics/chart_widget.h
     statistics/segment_tree.cpp
     statistics/segment_tree.h
+    statistics/statistics_chart_data_rust.h
     statistics/statistics_common.h
     statistics/statistics_data_deserialize.cpp
     statistics/statistics_data_deserialize.h
@@ -435,6 +436,7 @@ PRIVATE
     statistics/view/stack_linear_chart_common.h
     statistics/view/stack_linear_chart_view.cpp
     statistics/view/stack_linear_chart_view.h
+    statistics/view/statistics_projection_rust.h
     statistics/widgets/chart_header_widget.cpp
     statistics/widgets/chart_header_widget.h
     statistics/widgets/chart_lines_filter_widget.cpp

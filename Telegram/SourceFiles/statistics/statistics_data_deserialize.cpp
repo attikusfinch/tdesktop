@@ -9,7 +9,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "base/debug_log.h"
 #include "data/data_statistics_chart.h"
-#include "statistics/statistics_types.h"
+#include "statistics/statistics_chart_data_rust.h"
 #include "ui/text/format_values.h" // kCreditsCurrency.
 
 #include <QtCore/QJsonArray>
@@ -81,29 +81,20 @@ Data::StatisticalChart StatisticalChartFromJSON(const QByteArray &json) {
 			line.id = (++columnIdCount);
 			line.idString = columnId;
 			line.isHiddenOnStart = ranges::contains(hiddenLines, columnId);
-			line.y.resize(length);
+			auto values = std::vector<double>(length);
 			for (auto i = 0; i < length; i++) {
-				const auto multiplier = 1;
-				const auto value = ChartValue(
-						base::SafeRound(array.at(i + 1).toDouble()))
-					* multiplier;
-				line.y[i] = value;
-				if (value > line.maxValue) {
-					line.maxValue = value;
-				}
-				if (value < line.minValue) {
-					line.minValue = value;
-				}
+				values[i] = array.at(i + 1).toDouble();
 			}
+			line.y.resize(length);
+			const auto range
+				= ChartDataRust::tdesktop_statistics_chart_round_column(
+					values.data(),
+					values.size(),
+					line.y.data());
+			line.minValue = range.min;
+			line.maxValue = range.max;
 			result.lines.push_back(std::move(line));
 		}
-		if (result.x.size() > 1) {
-			result.timeStep = std::max(1., result.x[1] - result.x[0]);
-		} else {
-			constexpr auto kOneDay = 3600 * 24 * 1000;
-			result.timeStep = kOneDay;
-		}
-		result.measure();
 	}
 	if (result.x.empty()
 		|| ranges::any_of(result.lines, [&](const auto &line) {
@@ -112,6 +103,11 @@ Data::StatisticalChart StatisticalChartFromJSON(const QByteArray &json) {
 		LOG(("API Error: Mismatched columns from stats graph received."));
 		return {};
 	}
+	constexpr auto kOneDay = 3600 * 24 * 1000;
+	result.timeStep = (result.x.size() > 1)
+		? std::max(1., result.x[1] - result.x[0])
+		: kOneDay;
+	result.measure();
 	if (result.maxValue == result.minValue) {
 		if (result.minValue) {
 			result.minValue = 0;
@@ -128,25 +124,19 @@ Data::StatisticalChart StatisticalChartFromJSON(const QByteArray &json) {
 				result.isFooterHidden = !(subchartShowIt->toBool());
 			}
 		}
-		const auto defaultZoomIt = subchart.constFind(u"defaultZoom"_q);
-		auto min = int(0);
-		auto max = int(result.x.size() - 1);
-		if (defaultZoomIt != subchart.constEnd()) {
-			if (const auto array = defaultZoomIt->toArray(); !array.empty()) {
-				const auto minValue = array.first().toDouble();
-				const auto maxValue = array.last().toDouble();
-				for (auto i = 0; i < result.x.size(); i++) {
-					if (result.x[i] == minValue) {
-						min = i;
-					}
-					if (result.x[i] == maxValue) {
-						max = i;
-					}
-				}
-			}
+		const auto zoom = subchart.value(u"defaultZoom"_q).toArray();
+		if (zoom.empty()) {
+			result.defaultZoomXIndex.max = result.x.size() - 1;
+		} else {
+			const auto indexes
+				= ChartDataRust::tdesktop_statistics_chart_default_zoom(
+					result.x.data(),
+					result.x.size(),
+					zoom.first().toDouble(),
+					zoom.last().toDouble());
+			result.defaultZoomXIndex.min = indexes.min;
+			result.defaultZoomXIndex.max = indexes.max;
 		}
-		result.defaultZoomXIndex.min = std::min(min, max);
-		result.defaultZoomXIndex.max = std::max(min, max);
 	}
 	{
 
