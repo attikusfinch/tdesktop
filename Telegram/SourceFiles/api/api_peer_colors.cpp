@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "api/api_peer_colors.h"
 
+#include "api/api_peer_colors_bridge.h"
+
 #include "apiwrap.h"
 #include "data/data_peer.h"
 #include "ui/chat/chat_style.h"
@@ -15,6 +17,35 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 namespace Api {
 namespace {
+
+using namespace PeerColorsBridge;
+
+static_assert(kIndexCount == Ui::kColorIndexCount);
+static_assert(kPatternCount == Ui::kColorPatternsCount);
+
+[[nodiscard]] auto ReadColorRow(const MTPhelp_PeerColorOption &option)
+-> std::optional<Row> {
+	const auto &data = option.data();
+	const auto index = data.vcolor_id().v;
+	if (!tdesktop_peer_colors_valid_index(index)) {
+		LOG(("API Error: Bad color index: %1").arg(index));
+		return std::nullopt;
+	}
+	const auto group = data.vgroup_min_level();
+	const auto channel = data.vchannel_min_level();
+	return Row{
+		.index = uint8(index),
+		.hidden = data.is_hidden(),
+		.hasLight = bool(data.vcolors()),
+		.hasDark = bool(data.vdark_colors()),
+		.hasGroup = bool(group),
+		.hasChannel = bool(channel),
+		.group = group ? group->v : 0,
+		.channel = channel ? channel->v : 0,
+		.light = {},
+		.dark = {},
+	};
+}
 
 constexpr auto kRequestEach = 3600 * crl::time(1000);
 
@@ -103,82 +134,86 @@ int PeerColors::requiredLevelFor(
 		bool isMegagroup,
 		bool profile) const {
 	if (Data::DecideColorIndex(channel) == index) {
-		return 0;
+		return tdesktop_peer_colors_level(true, false, 0);
 	}
 	if (profile) {
 		const auto it = _profileColors.find(index);
-		if (it != end(_profileColors)) {
-			return isMegagroup
+		const auto found = (it != end(_profileColors));
+		const auto level = !found
+			? 0
+			: (isMegagroup
 				? it->second.requiredLevelsGroup
-				: it->second.requiredLevelsChannel;
-		}
-		return 1;
+				: it->second.requiredLevelsChannel);
+		return tdesktop_peer_colors_level(false, found, level);
 	}
 	const auto &levels = isMegagroup
 		? _requiredLevelsGroup
 		: _requiredLevelsChannel;
-	if (const auto i = levels.find(index); i != end(levels)) {
-		return i->second;
-	}
-	return 1;
+	const auto i = levels.find(index);
+	return tdesktop_peer_colors_level(
+		false,
+		i != end(levels),
+		(i != end(levels)) ? i->second : 0);
 }
 
 void PeerColors::apply(const MTPDhelp_peerColors &data) {
-	auto suggested = std::vector<uint8>();
-	auto colors = std::make_shared<
-		std::array<Ui::ColorIndexData, Ui::kColorIndexCount>>();
-
-	using ParsedColor = std::array<uint32, Ui::kColorPatternsCount>;
-	const auto parseColors = [](const MTPhelp_PeerColorSet &set) {
-		return set.match([&](const MTPDhelp_peerColorSet &data) {
-			auto result = ParsedColor();
+	const auto parseColors = [](const MTPhelp_PeerColorSet &set, auto *out) {
+		set.match([&](const MTPDhelp_peerColorSet &data) {
 			const auto &list = data.vcolors().v;
-			if (list.empty() || list.size() > Ui::kColorPatternsCount) {
+			if (list.empty() || list.size() > kPatternCount) {
 				LOG(("API Error: Bad count for PeerColorSet.colors: %1"
 					).arg(list.size()));
-				return ParsedColor();
+				return;
 			}
-			auto fill = result.data();
 			for (const auto &color : list) {
-				*fill++ = (uint32(1) << 24) | uint32(color.v);
+				*out++ = tdesktop_peer_colors_serialize(color.v);
 			}
-			return result;
 		}, [](const MTPDhelp_peerColorProfileSet &) {
 			LOG(("API Error: peerColorProfileSet in colors result!"));
-			return ParsedColor();
 		});
 	};
 
 	const auto &list = data.vcolors().v;
-	_requiredLevelsGroup.clear();
-	_requiredLevelsChannel.clear();
-	suggested.reserve(list.size());
-	for (const auto &color : list) {
-		const auto &data = color.data();
-		const auto colorIndexBare = data.vcolor_id().v;
-		if (colorIndexBare < 0 || colorIndexBare >= Ui::kColorIndexCount) {
-			LOG(("API Error: Bad color index: %1").arg(colorIndexBare));
+	auto rows = std::vector<Row>();
+	rows.reserve(list.size());
+	for (const auto &option : list) {
+		auto row = ReadColorRow(option);
+		if (!row) {
 			continue;
 		}
-		const auto colorIndex = uint8(colorIndexBare);
-		if (const auto min = data.vgroup_min_level()) {
-			_requiredLevelsGroup[colorIndex] = min->v;
-		}
-		if (const auto min = data.vchannel_min_level()) {
-			_requiredLevelsChannel[colorIndex] = min->v;
-		}
-		if (!data.is_hidden()) {
-			suggested.push_back(colorIndex);
-		}
+		const auto &data = option.data();
 		if (const auto light = data.vcolors()) {
-			auto &fields = (*colors)[colorIndex];
-			fields.light = parseColors(*light);
+			parseColors(*light, row->light);
 			if (const auto dark = data.vdark_colors()) {
-				fields.dark = parseColors(*dark);
-			} else {
-				fields.dark = fields.light;
+				parseColors(*dark, row->dark);
 			}
 		}
+		rows.push_back(*row);
+	}
+
+	auto suggested = std::vector<uint8>(rows.size());
+	auto indices = std::array<Index, kIndexCount>();
+	suggested.resize(tdesktop_peer_colors_collect(
+		rows.data(),
+		rows.size(),
+		false,
+		indices.data(),
+		suggested.data()));
+	auto colors = std::make_shared<
+		std::array<Ui::ColorIndexData, Ui::kColorIndexCount>>();
+	_requiredLevelsGroup.clear();
+	_requiredLevelsChannel.clear();
+	for (auto i = 0; i != kIndexCount; ++i) {
+		const auto &entry = indices[i];
+		if (entry.hasGroup) {
+			_requiredLevelsGroup[uint8(i)] = entry.group;
+		}
+		if (entry.hasChannel) {
+			_requiredLevelsChannel[uint8(i)] = entry.channel;
+		}
+		auto &fields = (*colors)[i];
+		std::copy_n(entry.light, kPatternCount, fields.light.begin());
+		std::copy_n(entry.dark, kPatternCount, fields.dark.begin());
 	}
 
 	if (!_colorIndicesCurrent) {
@@ -195,7 +230,7 @@ void PeerColors::apply(const MTPDhelp_peerColors &data) {
 void PeerColors::applyProfile(const MTPDhelp_peerColors &data) {
 	const auto parseColors = [](const MTPhelp_PeerColorSet &set) {
 		const auto toUint = [](const MTPint &c) {
-			return (uint32(1) << 24) | uint32(c.v);
+			return tdesktop_peer_colors_serialize(c.v);
 		};
 		return set.match([&](const MTPDhelp_peerColorSet &) {
 			LOG(("API Error: peerColorSet in profile colors result!"));
@@ -219,28 +254,43 @@ void PeerColors::applyProfile(const MTPDhelp_peerColors &data) {
 	};
 
 	const auto &list = data.vcolors().v;
-	for (const auto &color : list) {
-		const auto &data = color.data();
-		const auto colorIndexBare = data.vcolor_id().v;
-		if (colorIndexBare < 0 || colorIndexBare >= Ui::kColorIndexCount) {
-			LOG(("API Error: Bad color index: %1").arg(colorIndexBare));
+	auto rows = std::vector<Row>();
+	auto profiles = std::vector<Data::ColorProfileData>();
+	rows.reserve(list.size());
+	profiles.reserve(list.size());
+	for (const auto &option : list) {
+		const auto row = ReadColorRow(option);
+		if (!row) {
 			continue;
 		}
-		const auto colorIndex = uint8(colorIndexBare);
-		auto result = ProfileColorOption();
-		if (const auto min = data.vgroup_min_level()) {
-			result.requiredLevelsGroup = min->v;
-		}
-		if (const auto min = data.vchannel_min_level()) {
-			result.requiredLevelsChannel = min->v;
-		}
+		const auto &data = option.data();
+		auto result = Data::ColorProfileData();
 		if (const auto light = data.vcolors()) {
-			result.data.light = parseColors(*light);
+			result.light = parseColors(*light);
 		}
 		if (const auto dark = data.vdark_colors()) {
-			result.data.dark = parseColors(*dark);
+			result.dark = parseColors(*dark);
 		}
-		_profileColors[colorIndex] = std::move(result);
+		rows.push_back(*row);
+		profiles.push_back(std::move(result));
+	}
+
+	auto indices = std::array<Index, kIndexCount>();
+	tdesktop_peer_colors_collect(
+		rows.data(),
+		rows.size(),
+		true,
+		indices.data(),
+		nullptr);
+	for (auto i = 0; i != kIndexCount; ++i) {
+		const auto &entry = indices[i];
+		if (entry.profileSource) {
+			_profileColors[uint8(i)] = {
+				.data = std::move(profiles[entry.profileSource - 1]),
+				.requiredLevelsChannel = entry.channel,
+				.requiredLevelsGroup = entry.group,
+			};
+		}
 	}
 }
 
@@ -256,7 +306,8 @@ std::optional<Data::ColorProfileSet> PeerColors::colorProfileFor(
 		uint8 index) const {
 	const auto i = _profileColors.find(index);
 	if (i != end(_profileColors)) {
-		return Window::Theme::IsNightMode()
+		const auto night = Window::Theme::IsNightMode();
+		return tdesktop_peer_colors_profile_variant(night)
 			? i->second.data.dark
 			: i->second.data.light;
 	}
