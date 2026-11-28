@@ -56,6 +56,7 @@ mod lang_values_runtime;
 mod message_reactions;
 mod message_slices;
 mod notify_settings;
+mod peer_colors;
 mod player_button;
 mod player_controls;
 mod player_float;
