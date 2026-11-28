@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/view/history_view_pinned_bar.h"
 
+#include "history/view/pinned_bar_bridge.h"
+
 #include "api/api_bot.h"
 #include "apiwrap.h"
 #include "base/weak_ptr.h"
@@ -34,6 +36,21 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 namespace HistoryView {
 namespace {
+
+using namespace PinnedBarBridge;
+
+[[nodiscard]] bool IsCallPage(WebPageType type) {
+	return tdesktop_pinned_bar_call_page(
+		static_cast<std::uint8_t>(type),
+		static_cast<std::uint8_t>(WebPageType::VoiceChat),
+		static_cast<std::uint8_t>(WebPageType::Livestream),
+		static_cast<std::uint8_t>(WebPageType::ConferenceCall));
+}
+
+template <typename Callback>
+bool RunProbe(void *context) {
+	return (*static_cast<Callback*>(context))();
+}
 
 [[nodiscard]] Ui::MessageBarContent ContentWithoutPreview(
 		not_null<HistoryItem*> item,
@@ -76,7 +93,7 @@ std::shared_ptr<Ui::DynamicImage> PreviewImage::clone() {
 }
 
 void PreviewImage::subscribeToUpdates(Fn<void()> callback) {
-	if (!callback || !_spoilered) {
+	if (!tdesktop_pinned_bar_animate_spoiler(bool(callback), _spoilered)) {
 		_spoiler = nullptr;
 	} else {
 		_spoiler = std::make_unique<Ui::SpoilerAnimation>(
@@ -115,11 +132,12 @@ QImage PreviewImage::image(int size) {
 		bool spoiler,
 		Fn<void()> repaint) {
 	auto result = ContentWithoutPreview(item, repaint);
+	const auto kind = tdesktop_pinned_bar_preview_image(preview != nullptr, spoiler);
 	result.preview = std::make_shared<PreviewImage>(
-		(preview
-			? Images::Round(preview->original(), ImageRoundRadius::Small)
-			: QImage()),
-		preview && spoiler);
+		(kind == ImageKind::Placeholder
+			? QImage()
+			: Images::Round(preview->original(), ImageRoundRadius::Small)),
+		kind == ImageKind::Spoiler);
 	return result;
 }
 
@@ -141,24 +159,33 @@ QImage PreviewImage::image(int size) {
 			Data::MessageUpdate::Flag::Edited
 		) | rpl::map([=]() -> rpl::producer<Ui::MessageBarContent> {
 			const auto media = item->media();
-			if (!media || !media->hasReplyPreview()) {
+			auto hasReplyPreview = [&] { return media->hasReplyPreview(); };
+			if (!tdesktop_pinned_bar_preview_available(
+					media != nullptr,
+					&hasReplyPreview,
+					RunProbe<decltype(hasReplyPreview)>)) {
 				return rpl::single(ContentWithoutPreview(item, repaint));
 			}
 			// Media resets free the old object before any Edited is sent.
 			const auto owned = [=] {
 				return (item->media() == media);
 			};
-			constexpr auto kFullLoaded = 2;
+			const auto fullLoaded = tdesktop_pinned_bar_full_load_level();
 			const auto loadedLevel = [=] {
-				constexpr auto kSomeLoaded = 1;
-				constexpr auto kNotLoaded = 0;
 				const auto current = item->media();
-				const auto preview = current->replyPreview();
-				return current->replyPreviewLoaded()
-					? kFullLoaded
-					: preview
-					? kSomeLoaded
-					: kNotLoaded;
+				auto reads = std::pair{
+					[&] { return current->replyPreview() != nullptr; },
+					[&] { return current->replyPreviewLoaded(); },
+				};
+				using Reads = decltype(reads);
+				return tdesktop_pinned_bar_load_level(
+					&reads,
+					[](void *context) {
+						return static_cast<Reads*>(context)->first();
+					},
+					[](void *context) {
+						return static_cast<Reads*>(context)->second();
+					});
 			};
 			return rpl::single(
 				loadedLevel()
@@ -167,9 +194,9 @@ QImage PreviewImage::image(int size) {
 				) | rpl::take_while(owned) | rpl::map(loadedLevel)
 			) | rpl::distinct_until_changed(
 			) | rpl::take_while([=](int loadLevel) {
-				return loadLevel < kFullLoaded;
+				return loadLevel < fullLoaded;
 			}) | rpl::then(
-				rpl::single(kFullLoaded)
+				rpl::single(fullLoaded)
 			) | rpl::take_while(owned) | rpl::map([=] {
 				const auto current = item->media();
 				return ContentWithPreview(
@@ -191,12 +218,22 @@ QImage PreviewImage::image(int size) {
 		FullMsgId id,
 		Fn<void()> repaint,
 		bool alreadyLoaded = false) {
-	if (!id) {
+	auto item = static_cast<HistoryItem*>(nullptr);
+	auto findMessage = [&] {
+		item = session->data().message(id);
+		return item != nullptr;
+	};
+	switch (tdesktop_pinned_bar_lookup(
+			bool(id),
+			alreadyLoaded,
+			&findMessage,
+			RunProbe<decltype(findMessage)>)) {
+	case Lookup::Empty:
 		return rpl::single(Ui::MessageBarContent());
-	} else if (const auto item = session->data().message(id)) {
+	case Lookup::Found:
 		return ContentByItem(item, repaint);
-	} else if (alreadyLoaded) {
-		return rpl::single(Ui::MessageBarContent()); // Deleted message?..
+	case Lookup::Request:
+		break;
 	}
 	auto load = rpl::make_producer<Ui::MessageBarContent>([=](auto consumer) {
 		consumer.put_next(Ui::MessageBarContent{
@@ -220,15 +257,22 @@ auto WithPinnedTitle(not_null<Main::Session*> session, PinnedId id) {
 		if (!item) {
 			return std::move(content);
 		}
-		content.title = (id.index + 1 >= id.count)
-			? tr::lng_pinned_message(tr::now)
-			: (id.count == 2)
-			? tr::lng_pinned_previous(tr::now)
-			: (tr::lng_pinned_message(tr::now)
+		const auto heading = tdesktop_pinned_bar_heading(id.index, id.count);
+		switch (heading.title) {
+		case Title::Latest:
+			content.title = tr::lng_pinned_message(tr::now);
+			break;
+		case Title::Previous:
+			content.title = tr::lng_pinned_previous(tr::now);
+			break;
+		case Title::Numbered:
+			content.title = tr::lng_pinned_message(tr::now)
 				+ " #"
-				+ QString::number(id.index + 1));
-		content.count = std::max(id.count, 1);
-		content.index = std::clamp(id.index, 0, content.count - 1);
+				+ QString::number(heading.number);
+			break;
+		}
+		content.count = heading.count;
+		content.index = heading.index;
 		return std::move(content);
 	};
 }
@@ -318,11 +362,10 @@ rpl::producer<HistoryItem*> PinnedBarItemWithCustomButton(
 			const auto media = item->media();
 			const auto page = media ? media->webpage() : nullptr;
 			const auto possiblyHasCustomButton = replyMarkup
-				|| (page
-					&& (page->type == WebPageType::VoiceChat
-						|| page->type == WebPageType::Livestream
-						|| page->type == WebPageType::ConferenceCall));
-			if (!state->hasCustomButton && !possiblyHasCustomButton) {
+				|| (page && IsCallPage(page->type));
+			if (!tdesktop_pinned_bar_emit_custom_button(
+					state->hasCustomButton,
+					possiblyHasCustomButton)) {
 				return;
 			}
 			state->hasCustomButton = possiblyHasCustomButton;
@@ -402,38 +445,59 @@ rpl::producer<HistoryItem*> PinnedBarItemWithCustomButton(
 		Fn<ClickHandlerContext(FullMsgId)> context) {
 	if (!item) {
 		return nullptr;
-	} else if (const auto replyMarkup = item->inlineReplyMarkup()) {
-		const auto &rows = replyMarkup->data.rows;
-		if ((rows.size() == 1) && (rows.front().size() == 1)) {
-			const auto text = rows.front().front().text;
-			if (!text.isEmpty()) {
-				if (item->hideInlineKeyboard()) {
-					item->setHasHiddenLinks(true);
-					return nullptr;
-				}
-				const auto contextId = item->fullId();
-				const auto callback = [=] {
-					Api::ActivateBotCommand(context(contextId), 0, 0);
-				};
-				return MakePinnedBarCustomButton(parent, text, callback);
+	}
+	struct ButtonSource {
+		HistoryItem *item;
+		const HistoryMessageReplyMarkup *markup;
+		QString text;
+		WebPageData *page = nullptr;
+	};
+	auto source = ButtonSource{ item, item->inlineReplyMarkup(), {} };
+	const auto kind = tdesktop_pinned_bar_custom_button(
+		source.markup != nullptr,
+		&source,
+		[](void *context) {
+			auto &source = *static_cast<ButtonSource*>(context);
+			const auto &rows = source.markup->data.rows;
+			if (!tdesktop_pinned_bar_single_button(
+					rows.size(),
+					rows.size() == 1 ? rows.front().size() : 0)) {
+				return false;
 			}
+			source.text = rows.front().front().text;
+			return !source.text.isEmpty();
+		},
+		[](void *context) {
+			auto &source = *static_cast<ButtonSource*>(context);
+			const auto media = source.item->media();
+			source.page = media ? media->webpage() : nullptr;
+			return source.page && IsCallPage(source.page->type);
+		});
+	switch (kind) {
+	case CustomButton::Command: {
+		if (item->hideInlineKeyboard()) {
+			item->setHasHiddenLinks(true);
+			return nullptr;
 		}
-	} else if (const auto media = item->media()) {
-		if (const auto page = media->webpage()) {
-			if (page->type == WebPageType::VoiceChat
-				|| page->type == WebPageType::Livestream
-				|| page->type == WebPageType::ConferenceCall) {
-				const auto url = page->url;
-				const auto contextId = item->fullId();
-				const auto callback = [=] {
-					UrlClickHandler::Open(
-						url,
-						QVariant::fromValue(context(contextId)));
-				};
-				const auto text = tr::lng_group_call_join(tr::now);
-				return MakePinnedBarCustomButton(parent, text, callback);
-			}
-		}
+		const auto contextId = item->fullId();
+		const auto callback = [=] {
+			Api::ActivateBotCommand(context(contextId), 0, 0);
+		};
+		return MakePinnedBarCustomButton(parent, source.text, callback);
+	}
+	case CustomButton::JoinCall: {
+		const auto url = source.page->url;
+		const auto contextId = item->fullId();
+		const auto callback = [=] {
+			UrlClickHandler::Open(
+				url,
+				QVariant::fromValue(context(contextId)));
+		};
+		const auto text = tr::lng_group_call_join(tr::now);
+		return MakePinnedBarCustomButton(parent, text, callback);
+	}
+	case CustomButton::None:
+		return nullptr;
 	}
 	return nullptr;
 }

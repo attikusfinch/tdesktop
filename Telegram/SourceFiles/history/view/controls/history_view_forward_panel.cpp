@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/view/controls/history_view_forward_panel.h"
 
+#include "history/view/controls/forward_panel_bridge.h"
+
 #include "apiwrap.h"
 #include "boxes/peer_list_controllers.h"
 #include "core/ui_integration.h"
@@ -40,8 +42,107 @@ namespace HistoryView::Controls {
 namespace {
 
 constexpr auto kUnknownVersion = -1;
-constexpr auto kNameWithCaptionsVersion = -2;
-constexpr auto kNameNoCaptionsVersion = -3;
+using namespace ForwardPanelBridge;
+using Options = Data::ForwardOptions;
+
+static_assert(int(Options::PreserveInfo) == 0);
+static_assert(int(Options::NoSenderNames) == 1);
+static_assert(int(Options::NoNamesAndCaptions) == 2);
+
+struct PreviewAuthors {
+	const HistoryItemsList &items;
+	std::vector<QString> names;
+	QString fullname;
+	PeerData *peer = nullptr;
+	const HiddenSenderInfo *hidden = nullptr;
+};
+
+int ReadNameVersion(const void *context, std::size_t index) {
+	const auto item = (*static_cast<const HistoryItemsList*>(context))[index];
+	if (const auto from = item->originalSender()) {
+		return from->nameVersion();
+	} else if (item->originalHiddenSenderInfo()) {
+		return 1;
+	}
+	Unexpected("Corrupt forwarded information in message.");
+}
+
+void ReadPreviewAuthor(void *context, std::size_t index, AuthorKey *key) {
+	const auto authors = static_cast<PreviewAuthors*>(context);
+	const auto item = authors->items[index];
+	authors->peer = item->originalSender();
+	if (authors->peer) {
+		key->peer = authors->peer;
+	} else if ((authors->hidden = item->originalHiddenSenderInfo())) {
+		const auto &name = authors->hidden->name;
+		key->hidden = name.utf16();
+		key->hiddenSize = name.size();
+	} else {
+		Unexpected("Corrupt forwarded information in message.");
+	}
+}
+
+void AppendPreviewAuthor(void *context) {
+	const auto authors = static_cast<PreviewAuthors*>(context);
+	if (const auto peer = authors->peer) {
+		authors->names.push_back(peer->shortName());
+		authors->fullname = peer->name();
+	} else {
+		authors->names.push_back(authors->hidden->firstName);
+		authors->fullname = authors->hidden->name;
+	}
+}
+
+bool ReadAllDropped(const void *context) {
+	return HasOnlyDroppedForwardedInfo(
+		*static_cast<const HistoryItemsList*>(context));
+}
+
+bool CheckItemRule(const HistoryItemsList &items, ItemRule rule) {
+	return td_forward_panel_item_rule(
+		items.size(),
+		&items,
+		rule,
+		[](const void *context, std::size_t index, ItemRule rule) {
+			const auto item = (*static_cast<const HistoryItemsList*>(context))[index];
+			switch (rule) {
+			case ItemRule::Forced:
+				if (const auto media = item->media()) {
+					return media->forceForwardedInfo();
+				}
+				return false;
+			case ItemRule::Dropped:
+				return !item->isSavedMusicItem() && item->computeDropForwardedInfo();
+			case ItemRule::DropSetting:
+				return !item->computeDropForwardedInfo();
+			case ItemRule::RichPage:
+				return bool(item->richPage());
+			}
+			Unexpected("Unknown forward item rule.");
+		});
+}
+
+struct AuthorContext {
+	not_null<Main::Session*> session;
+	const HistoryItemsList &items;
+};
+
+bool ReadAuthorPolicy(const void *opaque, AuthorRule rule) {
+	const auto &context = *static_cast<const AuthorContext*>(opaque);
+	switch (rule) {
+	case AuthorRule::EditorAllowed:
+		return Iv::Editor::CanAuthorRichMessages(context.session);
+	case AuthorRule::Premium:
+		return context.session->premium();
+	case AuthorRule::Forced:
+		return HasOnlyForcedForwardedInfo(context.items);
+	case AuthorRule::RichPage:
+		return HasRichPage(context.items);
+	case AuthorRule::DropSetting:
+		return HasDropForwardedInfoSetting(context.items);
+	}
+	Unexpected("Unknown forward author rule.");
+}
 
 } // namespace
 
@@ -93,26 +194,11 @@ void ForwardPanel::checkTexts() {
 	if (empty()) {
 		return;
 	}
-	const auto keepNames = (_data.options
-		== Data::ForwardOptions::PreserveInfo);
-	const auto keepCaptions = (_data.options
-		!= Data::ForwardOptions::NoNamesAndCaptions);
-	auto version = keepNames
-		? 0
-		: keepCaptions
-		? kNameWithCaptionsVersion
-		: kNameNoCaptionsVersion;
-	if (keepNames) {
-		for (const auto &item : _data.items) {
-			if (const auto from = item->originalSender()) {
-				version += from->nameVersion();
-			} else if (item->originalHiddenSenderInfo()) {
-				++version;
-			} else {
-				Unexpected("Corrupt forwarded information in message.");
-			}
-		}
-	}
+	const auto version = td_forward_panel_name_version(
+		int(_data.options),
+		_data.items.size(),
+		&_data.items,
+		ReadNameVersion);
 	if (_nameVersion != version) {
 		_nameVersion = version;
 		updateTexts();
@@ -130,54 +216,44 @@ void ForwardPanel::updateTexts() {
 	}
 	QString from;
 	TextWithEntities text;
-	const auto keepNames = (_data.options
-		== Data::ForwardOptions::PreserveInfo);
-	const auto keepCaptions = (_data.options
-		!= Data::ForwardOptions::NoNamesAndCaptions);
+	const auto options = int(_data.options);
+	const auto keepCaptions = td_forward_panel_keep_captions(options);
 	if (const auto count = int(_data.items.size())) {
-		auto insertedPeers = base::flat_set<not_null<PeerData*>>();
-		auto insertedNames = base::flat_set<QString>();
-		auto fullname = QString();
-		auto names = std::vector<QString>();
-		names.reserve(_data.items.size());
-		for (const auto &item : _data.items) {
-			if (const auto from = item->originalSender()) {
-				if (!insertedPeers.contains(from)) {
-					insertedPeers.emplace(from);
-					names.push_back(from->shortName());
-					fullname = from->name();
-				}
-			} else if (const auto info = item->originalHiddenSenderInfo()) {
-				if (!insertedNames.contains(info->name)) {
-					insertedNames.emplace(info->name);
-					names.push_back(info->firstName);
-					fullname = info->name;
-				}
-			} else {
-				Unexpected("Corrupt forwarded information in message.");
-			}
-		}
-		if (!keepNames || HasOnlyDroppedForwardedInfo(_data.items)) {
+		auto authors = PreviewAuthors{ _data.items, {}, {} };
+		authors.names.reserve(_data.items.size());
+		td_forward_panel_collect_authors(
+			_data.items.size(),
+			&authors,
+			ReadPreviewAuthor,
+			AppendPreviewAuthor);
+		const auto &names = authors.names;
+		switch (td_forward_panel_sender_label(
+				options, names.size(), &_data.items, ReadAllDropped)) {
+		case SenderLabel::Removed:
 			from = tr::lng_forward_sender_names_removed(tr::now);
-		} else if (names.size() > 2) {
+			break;
+		case SenderLabel::Many:
 			from = tr::lng_forwarding_from(
 				tr::now,
 				lt_count,
 				names.size() - 1,
 				lt_user,
 				names[0]);
-		} else if (names.size() < 2) {
-			from = fullname;
-		} else {
+			break;
+		case SenderLabel::Full:
+			from = authors.fullname;
+			break;
+		case SenderLabel::Two:
 			from = tr::lng_forwarding_from_two(
 				tr::now,
 				lt_user,
 				names[0],
 				lt_second_user,
 				names[1]);
+			break;
 		}
 
-		if (count < 2) {
+		if (td_forward_panel_single_preview(count)) {
 			const auto item = _data.items.front();
 			text = item->toPreview({
 				.hideSender = true,
@@ -185,7 +261,9 @@ void ForwardPanel::updateTexts() {
 				.generateImages = false,
 				.ignoreGroup = true,
 			}).text;
-			if (item->computeDropForwardedInfo() || !keepNames) {
+			if (td_forward_panel_filter_emoji(
+					options,
+					item->computeDropForwardedInfo())) {
 				text = DropDisallowedCustomEmoji(_to->peer(), std::move(text));
 			}
 		} else {
@@ -249,7 +327,6 @@ void ForwardPanel::applyOptions(Data::ForwardOptions options) {
 }
 
 void ForwardPanel::editToNextOption() {
-	using Options = Data::ForwardOptions;
 	if (_data.items.empty()) {
 		return;
 	}
@@ -258,12 +335,7 @@ void ForwardPanel::editToNextOption() {
 		&_to->session(),
 		_data.items,
 		_data.options);
-	const auto next = (now == Options::PreserveInfo)
-		? Options::NoSenderNames
-		: ((now == Options::NoSenderNames) && captionsCount)
-		? Options::NoNamesAndCaptions
-		: Options::PreserveInfo;
-	applyOptions(next);
+	applyOptions(Options(td_forward_panel_next_option(int(now), captionsCount)));
 }
 
 void ForwardPanel::paint(
@@ -360,78 +432,43 @@ void ClearDraftReplyTo(
 }
 
 bool HasOnlyForcedForwardedInfo(const HistoryItemsList &list) {
-	for (const auto &item : list) {
-		if (const auto media = item->media()) {
-			if (!media->forceForwardedInfo()) {
-				return false;
-			}
-		} else {
-			return false;
-		}
-	}
-	return true;
+	return CheckItemRule(list, ItemRule::Forced);
 }
 
 bool HasOnlyDroppedForwardedInfo(const HistoryItemsList &list) {
-	for (const auto &item : list) {
-		if (item->isSavedMusicItem() || !item->computeDropForwardedInfo()) {
-			return false;
-		}
-	}
-	return true;
+	return CheckItemRule(list, ItemRule::Dropped);
 }
 
 bool HasDropForwardedInfoSetting(const HistoryItemsList &list) {
-	for (const auto &item : list) {
-		if (!item->computeDropForwardedInfo()) {
-			return true;
-		}
-	}
-	return false;
+	return CheckItemRule(list, ItemRule::DropSetting);
 }
 
 bool HasRichPage(const HistoryItemsList &list) {
-	for (const auto &item : list) {
-		if (item->richPage()) {
-			return true;
-		}
-	}
-	return false;
+	return CheckItemRule(list, ItemRule::RichPage);
 }
 
 bool CanHideForwardAuthor(
 		not_null<Main::Session*> session,
 		const HistoryItemsList &list) {
-	if (list.empty()) {
-		return true;
-	}
-	if (HasOnlyForcedForwardedInfo(list)) {
-		return false;
-	}
-	if (!Iv::Editor::CanAuthorRichMessages(session) && HasRichPage(list)) {
-		return false;
-	}
-	return session->premium() || !HasRichPage(list);
+	const auto context = AuthorContext{ session, list };
+	return td_forward_panel_can_hide(list.size(), &context, ReadAuthorPolicy);
 }
 
 bool HideForwardAuthorPremiumRequired(
 		not_null<Main::Session*> session,
 		const HistoryItemsList &list) {
-	return Iv::Editor::CanAuthorRichMessages(session)
-		&& !list.empty()
-		&& !session->premium()
-		&& !HasOnlyForcedForwardedInfo(list)
-		&& HasRichPage(list)
-		&& HasDropForwardedInfoSetting(list);
+	const auto context = AuthorContext{ session, list };
+	return td_forward_panel_premium_required(
+		list.size(), &context, ReadAuthorPolicy);
 }
 
 Data::ForwardOptions NormalizeForwardOptions(
 		not_null<Main::Session*> session,
 		const HistoryItemsList &list,
 		Data::ForwardOptions options) {
-	return CanHideForwardAuthor(session, list)
-		? options
-		: Data::ForwardOptions::PreserveInfo;
+	return Options(td_forward_panel_normalize_option(
+		int(options),
+		CanHideForwardAuthor(session, list)));
 }
 
 } // namespace HistoryView::Controls
