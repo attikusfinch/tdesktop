@@ -7,7 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "api/api_send_progress.h"
+#include "history/view/send_action_bridge.h"
 #include "ui/effects/send_action_animations.h"
 
 class UserData;
@@ -19,11 +19,6 @@ class Session;
 namespace Data {
 class ForumTopic;
 } // namespace Data
-
-namespace Api {
-enum class SendProgressType;
-struct SendProgress;
-} // namespace Api
 
 namespace HistoryView {
 
@@ -67,9 +62,7 @@ private:
 	const base::weak_ptr<Main::Session> _weak;
 	const style::TextStyle &_st;
 	Data::ForumTopic *_topic = nullptr;
-	base::flat_map<not_null<UserData*>, crl::time> _typing;
-	base::flat_map<not_null<UserData*>, crl::time> _speaking;
-	base::flat_map<not_null<UserData*>, Api::SendProgress> _sendActions;
+	SendActionBridge::Activity _activity;
 	QString _sendActionString;
 	Ui::Text::String _sendActionText;
 	Ui::SendActionAnimation _sendActionAnimation;

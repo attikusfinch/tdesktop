@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "layout/layout_mosaic.h"
 
+#include "layout/layout_mosaic_bridge.h"
+
 #include "styles/style_chat_helpers.h"
 
 namespace Mosaic::Layout {
@@ -38,13 +40,12 @@ FoundItem AbstractMosaicLayout::findByPoint(const QPoint &globalPoint) const {
 	auto sel = -1;
 	bool exact = true;
 	if (sy >= 0) {
-		row = 0;
-		for (auto rows = rowsCount(); row < rows; ++row) {
-			const auto rowHeight = _rows[row].height;
-			if (sy < rowHeight) {
-				break;
-			}
-			sy -= rowHeight;
+		const auto count = rowsCount();
+		row = td_mosaic_hit_axis(&sy, count, 0, &_rows, [](const void *ctx, int i) {
+			return (*static_cast<const std::vector<Row>*>(ctx))[i].height;
+		});
+		if (row < 0) {
+			row = count;
 		}
 	} else {
 		row = 0;
@@ -60,15 +61,13 @@ FoundItem AbstractMosaicLayout::findByPoint(const QPoint &globalPoint) const {
 	}
 	if (sx >= 0 && row >= 0 && row < rowsCount()) {
 		const auto columnsCount = _rows[row].items.size();
-		col = 0;
-		for (int cols = columnsCount; col < cols; ++col) {
-			const auto item = itemAt(row, col);
-			const auto width = item->width();
-			if (sx < width) {
-				break;
-			}
-			sx -= width;
-			sx -= _rightSkip;
+		const auto &items = _rows[row].items;
+		col = td_mosaic_hit_axis(&sx, int(columnsCount), _rightSkip, &items,
+			[](const void *ctx, int i) {
+				return (*static_cast<const std::vector<AbstractLayoutItem*>*>(ctx))[i]->width();
+			});
+		if (col < 0) {
+			col = int(columnsCount);
 		}
 		if (col >= columnsCount) {
 			col = columnsCount - 1;
@@ -251,51 +250,35 @@ int AbstractMosaicLayout::validateExistingRows(
 			untilCol = 0;
 		}
 	}
-	if (until == count) { // All items are layed out.
-		if (untilRow == _rows.size()) { // Nothing changed.
-			return until;
-		}
-
-		{
-			const auto rows = _rows.size();
-			auto skip = untilCol;
-			for (auto i = untilRow; i < rows; ++i) {
-				for (const auto &item : _rows[i].items) {
-					if (skip) {
-						--skip;
-					} else {
-						item->setPosition(-1);
-					}
-				}
+	const auto previousCount = untilRow
+		? int(_rows[untilRow - 1].items.size())
+		: 0;
+	const auto plan = td_mosaic_reuse_rows(
+		until, count, untilRow, untilCol, previousCount);
+	if (plan.row == _rows.size()) {
+		return plan.resume;
+	}
+	auto skip = plan.columns;
+	for (auto i = plan.row; i < _rows.size(); ++i) {
+		for (const auto &item : _rows[i].items) {
+			if (skip) {
+				--skip;
+			} else {
+				item->setPosition(-1);
 			}
 		}
-		if (!untilCol) { // All good rows are filled.
-			_rows.resize(untilRow);
-			return until;
-		}
-		_rows.resize(untilRow + 1);
-		_rows[untilRow].items.resize(untilCol);
-		_rows[untilRow].maxWidth = ranges::accumulate(
-			_rows[untilRow].items,
+	}
+	_rows.resize(plan.row + (plan.columns != 0));
+	if (plan.columns) {
+		auto &row = _rows[plan.row];
+		row.items.resize(plan.columns);
+		row.maxWidth = ranges::accumulate(
+			row.items,
 			0,
-			[](int w, auto &row) { return w + row->maxWidth(); });
-		layoutRow(_rows[untilRow], _width);
-		return until;
+			[](int width, const auto &item) { return width + item->maxWidth(); });
+		layoutRow(row, _width);
 	}
-	if (untilRow && !untilCol) { // Remove last row, maybe it is not full.
-		--untilRow;
-		untilCol = _rows[untilRow].items.size();
-	}
-	until -= untilCol;
-
-	for (auto i = untilRow; i < _rows.size(); ++i) {
-		for (const auto &item : _rows[i].items) {
-			item->setPosition(-1);
-		}
-	}
-	_rows.resize(untilRow);
-
-	return until;
+	return plan.resume;
 }
 
 void AbstractMosaicLayout::addItem(
@@ -319,23 +302,18 @@ void AbstractMosaicLayout::addItem(
 }
 
 bool AbstractMosaicLayout::rowFinalize(Row &row, int &sumWidth, bool force) {
-	if (row.items.empty()) {
+	const auto maxWidth = td_mosaic_finalize_row(
+		row.items.size(), sumWidth, _bigWidth, force);
+	if (!maxWidth.finalize) {
 		return false;
 	}
-
-	const auto full = (row.items.size() >= kInlineItemsMaxPerRow);
-	// Currently use the same GIFs layout for all widget sizes.
-	const auto big = (sumWidth >= _bigWidth);
-	if (full || big || force) {
-		row.maxWidth = (full || big) ? sumWidth : 0;
-		layoutRow(row, _width);
-		_rows.push_back(std::move(row));
-		row = Row();
-		row.items.reserve(kInlineItemsMaxPerRow);
-		sumWidth = 0;
-		return true;
-	}
-	return false;
+	row.maxWidth = maxWidth.width;
+	layoutRow(row, _width);
+	_rows.push_back(std::move(row));
+	row = Row();
+	row.items.reserve(kInlineItemsMaxPerRow);
+	sumWidth = 0;
+	return true;
 }
 
 void AbstractMosaicLayout::layoutRow(Row &row, int fullWidth) {
@@ -352,28 +330,18 @@ void AbstractMosaicLayout::layoutRow(Row &row, int fullWidth) {
 		return row.items[a]->maxWidth() < row.items[b]->maxWidth();
 	});
 
-	auto desiredWidth = row.maxWidth;
 	row.height = 0;
-	auto availableWidth = fullWidth - _padding.left() - _padding.right();
-	for (auto i = 0; i < count; ++i) {
-		const auto index = indices[i];
-		const auto &item = row.items[index];
-		const auto w = desiredWidth
-			? (item->maxWidth() * availableWidth / desiredWidth)
-			: item->maxWidth();
-		const auto actualWidth = std::max(w, st::inlineResultsMinWidth);
-		row.height = std::max(
-			row.height,
-			item->resizeGetHeight(actualWidth));
-		if (desiredWidth) {
-			availableWidth -= actualWidth;
-			desiredWidth -= row.items[index]->maxWidth();
-			if (index > 0 && _rightSkip) {
-				availableWidth -= _rightSkip;
-				desiredWidth -= _rightSkip;
-			}
-		}
-	}
+	td_mosaic_layout_row(
+		indices, count, row.maxWidth,
+		fullWidth - _padding.left() - _padding.right(),
+		_rightSkip, st::inlineResultsMinWidth, &row,
+		[](void *context, int index) {
+			return static_cast<Row*>(context)->items[index]->maxWidth();
+		},
+		[](void *context, int index, int width) {
+			auto &row = *static_cast<Row*>(context);
+			row.height = std::max(row.height, row.items[index]->resizeGetHeight(width));
+		});
 }
 
 } // namespace Mosaic::Layout

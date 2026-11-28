@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/view/history_view_pinned_tracker.h"
 
+#include "history/view/pinned_tracker_bridge.h"
+
 #include "data/data_changes.h"
 #include "data/data_channel.h"
 #include "data/data_chat.h"
@@ -23,7 +25,24 @@ namespace HistoryView {
 namespace{
 
 constexpr auto kLoadedLimit = 5;
-constexpr auto kChangeViewerLimit = 2;
+struct Positions {
+	const std::vector<FullMsgId> &ids;
+	bool migrated;
+};
+
+extern "C" std::int64_t PinnedTrackerPositionAt(
+		const void *context,
+		std::int32_t offset) {
+	const auto &positions = *static_cast<const Positions*>(context);
+	const auto id = positions.ids[offset];
+	return (positions.migrated && !peerIsChannel(id.peer))
+		? (id.msg - ServerMaxMsgId).bare
+		: id.msg.bare;
+}
+
+PinnedTrackerBridge::OptionalCount OptionalCount(std::optional<int> count) {
+	return { count.value_or(0), count.has_value() };
+}
 
 } // namespace
 
@@ -74,16 +93,14 @@ PinnedId PinnedTracker::currentMessageId() const {
 }
 
 FullMsgId PinnedTracker::nextPinnedId(UniversalMsgId messageId) const {
-	const auto proj1 = [](FullMsgId id) {
-		return peerIsChannel(id.peer) ? id.msg : (id.msg - ServerMaxMsgId);
-	};
-	const auto proj2 = [](FullMsgId id) {
-		return id.msg;
-	};
-	const auto i = _migratedPeer
-		? ranges::upper_bound(_slice.ids, messageId, ranges::less(), proj1)
-		: ranges::upper_bound(_slice.ids, messageId, ranges::less(), proj2);
-	return (i != end(_slice.ids)) ? *i : FullMsgId();
+	const auto positions = Positions{ _slice.ids, _migratedPeer != nullptr };
+	const auto size = int(_slice.ids.size());
+	const auto offset = PinnedTrackerBridge::tdesktop_pinned_tracker_next(
+		&positions,
+		PinnedTrackerPositionAt,
+		size,
+		messageId.bare);
+	return (offset != size) ? _slice.ids[offset] : FullMsgId();
 }
 
 void PinnedTracker::refreshViewer() {
@@ -127,40 +144,25 @@ void PinnedTracker::refreshViewer() {
 }
 
 void PinnedTracker::refreshCurrentFromSlice() {
-	const auto proj1 = [](FullMsgId id) {
-		return peerIsChannel(id.peer) ? id.msg : (id.msg - ServerMaxMsgId);
-	};
-	const auto proj2 = [](FullMsgId id) {
-		return id.msg;
-	};
-	const auto i = _migratedPeer
-		? ranges::lower_bound(_slice.ids, _aroundId, ranges::less(), proj1)
-		: ranges::lower_bound(_slice.ids, _aroundId, ranges::less(), proj2);
-	const auto before = int(i - begin(_slice.ids));
-	const auto after = int(end(_slice.ids) - i);
-	const auto haveValidData = (before > 0 || _slice.skippedBefore == 0)
-		&& (after > 0 || _slice.skippedAfter == 0);
-	const auto nearEnd = !haveValidData
-		|| (before <= kChangeViewerLimit && _slice.skippedBefore != 0)
-		|| (after <= kChangeViewerLimit && _slice.skippedAfter != 0);
-	if (haveValidData) {
-		const auto count = std::max(
-			_slice.fullCount.value_or(1),
-			int(_slice.ids.size()));
-		const auto index = _slice.skippedBefore.has_value()
-			? (*_slice.skippedBefore + before)
-			: _slice.skippedAfter.has_value()
-			? (count - *_slice.skippedAfter - after)
-			: 1;
-		if (i != begin(_slice.ids)) {
-			_current = PinnedId{ *(i - 1), index - 1, count };
-		} else if (!_slice.ids.empty()) {
-			_current = PinnedId{ _slice.ids.front(), 0, count };
-		} else {
-			_current = PinnedId();
-		}
+	const auto positions = Positions{ _slice.ids, _migratedPeer != nullptr };
+	const auto selection = PinnedTrackerBridge::tdesktop_pinned_tracker_select(
+		&positions,
+		PinnedTrackerPositionAt,
+		int(_slice.ids.size()),
+		_aroundId.bare,
+		OptionalCount(_slice.fullCount),
+		OptionalCount(_slice.skippedBefore),
+		OptionalCount(_slice.skippedAfter));
+	if (selection.update) {
+		_current = (selection.offset >= 0)
+			? PinnedId{
+				_slice.ids[selection.offset],
+				selection.index,
+				selection.count,
+			}
+			: PinnedId();
 	}
-	if (nearEnd) {
+	if (selection.refreshViewer) {
 		refreshViewer();
 	}
 }
