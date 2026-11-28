@@ -10,12 +10,14 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "core/utils.h"
 #include "countries/countries_instance.h"
 #include "export/data/export_data_types.h"
+#include "export/output/export_html_anchors_rust.h"
 #include "export/output/export_html_pages_rust.h"
 #include "export/output/export_output_html_rust.h"
 #include "export/output/export_output_result.h"
 #include "ui/grouped_layout_geometry.h"
 #include "ui/text/format_values.h"
 
+#include <algorithm>
 #include <cmath>
 
 #include <QtCore/QDateTime>
@@ -540,8 +542,6 @@ enum class RichTailState {
 };
 
 constexpr auto kRichTargetMaxBytes = 4096;
-constexpr auto kRichAnchorDirectBytes = 72;
-constexpr auto kRichAnchorPrefixBytes = 48;
 constexpr auto kRichTableSpanMax = 1000;
 constexpr auto kRichHashtagMinLength = 2;
 constexpr auto kRichHashtagMaxLength = 64;
@@ -646,9 +646,11 @@ private:
 	void collectCaptionAnchors(const Data::RichCaption &caption);
 	void collectBlockAnchors(const Data::RichBlock &block);
 	void collectBlockAnchors(const std::vector<Data::RichBlock> &blocks);
-	[[nodiscard]] QByteArray registerAnchor(const QByteArray &name);
+	[[nodiscard]] uint32 collectAnchorEntry(
+		const QByteArray &value,
+		bool fragment);
 	[[nodiscard]] std::optional<QByteArray> fragmentHref(
-		const QByteArray &target) const;
+		const Data::RichText &text) const;
 	[[nodiscard]] std::optional<QByteArray> textAnchorId(
 		const Data::RichText &text) const;
 	[[nodiscard]] std::optional<QByteArray> blockAnchorId(
@@ -661,10 +663,10 @@ private:
 	const QString &_internalLinksDomain;
 	const QByteArray &_relativeBase;
 	const RichMediaCallbacks &_media;
-	std::map<QByteArray, QByteArray> _firstAnchorIds;
-	std::map<QByteArray, int> _anchorOccurrences;
-	std::map<const Data::RichText*, QByteArray> _textAnchorIds;
-	std::map<const Data::RichBlock*, QByteArray> _blockAnchorIds;
+	std::vector<HtmlAnchorsRust::Entry> _anchorEntries;
+	std::vector<HtmlAnchorsRust::Id> _anchorIds;
+	std::map<const Data::RichText*, uint32> _textAnchorIndices;
+	std::map<const Data::RichBlock*, uint32> _blockAnchorIndices;
 
 };
 
@@ -1352,24 +1354,6 @@ std::optional<QByteArray> PlainTarget(const Data::RichText &text) {
 	return AppendPlainTarget(result, text)
 		? std::make_optional(result)
 		: std::nullopt;
-}
-
-QByteArray AnchorToken(const QByteArray &name) {
-	if (name.isEmpty()) {
-		return "empty";
-	}
-	const auto encoded = [](const QByteArray &value) {
-		return value.toBase64(
-			QByteArray::Base64UrlEncoding
-			| QByteArray::OmitTrailingEquals);
-	};
-	if (name.size() <= kRichAnchorDirectBytes) {
-		return encoded(name);
-	}
-	const auto hash = hashSha256(name.data(), int(name.size()));
-	return encoded(name.left(kRichAnchorPrefixBytes))
-		+ '-'
-		+ QByteArray(hash.data(), int(hash.size())).toHex().left(16);
 }
 
 RichHtmlRenderer::RichHtmlRenderer(
@@ -2161,32 +2145,51 @@ QByteArray RichHtmlRenderer::renderRelatedArticles(
 }
 
 void RichHtmlRenderer::collectAnchors() {
-	_firstAnchorIds.clear();
-	_anchorOccurrences.clear();
-	_textAnchorIds.clear();
-	_blockAnchorIds.clear();
+	_textAnchorIndices.clear();
+	_blockAnchorIndices.clear();
 	collectBlockAnchors(_message.blocks);
+	_anchorIds.resize(_anchorEntries.size());
+	HtmlAnchorsRust::tg_export_html_resolve_anchors(
+		_anchorEntries.data(),
+		uint32(_anchorEntries.size()),
+		_messageId,
+		_anchorIds.data());
+	_anchorEntries.clear();
 }
 
-QByteArray RichHtmlRenderer::registerAnchor(const QByteArray &name) {
-	const auto base = QByteArray("rich-message-")
-		+ Data::NumberToString(_messageId)
-		+ "-anchor-"
-		+ AnchorToken(name);
-	auto &occurrence = _anchorOccurrences[base];
-	++occurrence;
-	const auto result = base + ((occurrence > 1)
-		? ('-' + Data::NumberToString(occurrence))
-		: QByteArray());
-	_firstAnchorIds.emplace(name, result);
-	return result;
+uint32 RichHtmlRenderer::collectAnchorEntry(
+		const QByteArray &value,
+		bool fragment) {
+	const auto index = uint32(_anchorEntries.size());
+	auto entry = HtmlAnchorsRust::Entry{
+		.bytes = reinterpret_cast<const uint8*>(value.constData()),
+		.size = uint32(value.size()),
+		.fragment = uint32(fragment),
+		.digest = {},
+	};
+	if (!fragment && value.size() > HtmlAnchorsRust::kDirectBytes) {
+		const auto digest = hashSha256(value.constData(), int(value.size()));
+		std::copy_n(digest.data(), sizeof(entry.digest), entry.digest);
+	}
+	_anchorEntries.push_back(entry);
+	return index;
 }
 
 void RichHtmlRenderer::collectTextAnchors(const Data::RichText &text) {
 	using Type = Data::RichText::Type;
 	switch (text.type) {
 	case Type::Anchor:
-		_textAnchorIds.emplace(&text, registerAnchor(text.data));
+		_textAnchorIndices.emplace(
+			&text,
+			collectAnchorEntry(text.data, false));
+		collectTextAnchors(text.children);
+		break;
+	case Type::Url:
+		if (text.data.startsWith('#') && IsStrictTarget(text.data)) {
+			_textAnchorIndices.emplace(
+				&text,
+				collectAnchorEntry(text.data, true));
+		}
 		collectTextAnchors(text.children);
 		break;
 	case Type::Concat:
@@ -2195,7 +2198,6 @@ void RichHtmlRenderer::collectTextAnchors(const Data::RichText &text) {
 	case Type::Underline:
 	case Type::Strike:
 	case Type::Fixed:
-	case Type::Url:
 	case Type::Email:
 	case Type::Phone:
 	case Type::Subscript:
@@ -2263,7 +2265,9 @@ void RichHtmlRenderer::collectBlockAnchors(const Data::RichBlock &block) {
 		collectTextAnchors(block.text);
 		break;
 	case Kind::Anchor:
-		_blockAnchorIds.emplace(&block, registerAnchor(block.name));
+		_blockAnchorIndices.emplace(
+			&block,
+			collectAnchorEntry(block.name, false));
 		break;
 	case Kind::List:
 		for (const auto &item : block.listItems) {
@@ -2343,30 +2347,33 @@ void RichHtmlRenderer::collectBlockAnchors(const Data::RichBlock &block) {
 }
 
 std::optional<QByteArray> RichHtmlRenderer::fragmentHref(
-		const QByteArray &target) const {
-	if (!IsStrictTarget(target) || target.front() != '#') {
-		return std::nullopt;
+		const Data::RichText &text) const {
+	if (const auto id = textAnchorId(text)) {
+		return '#' + *id;
 	}
-	const auto i = _firstAnchorIds.find(target.mid(1));
-	return (i != end(_firstAnchorIds))
-		? std::make_optional('#' + i->second)
-		: std::nullopt;
+	return std::nullopt;
 }
 
 std::optional<QByteArray> RichHtmlRenderer::textAnchorId(
 		const Data::RichText &text) const {
-	const auto i = _textAnchorIds.find(&text);
-	return (i != end(_textAnchorIds))
-		? std::make_optional(i->second)
+	const auto i = _textAnchorIndices.find(&text);
+	if (i == end(_textAnchorIndices)) {
+		return std::nullopt;
+	}
+	const auto &id = _anchorIds[i->second];
+	return id.size
+		? std::make_optional(QByteArray(id.bytes, id.size))
 		: std::nullopt;
 }
 
 std::optional<QByteArray> RichHtmlRenderer::blockAnchorId(
 		const Data::RichBlock &block) const {
-	const auto i = _blockAnchorIds.find(&block);
-	return (i != end(_blockAnchorIds))
-		? std::make_optional(i->second)
-		: std::nullopt;
+	const auto i = _blockAnchorIndices.find(&block);
+	if (i == end(_blockAnchorIndices)) {
+		return std::nullopt;
+	}
+	const auto &id = _anchorIds[i->second];
+	return QByteArray(id.bytes, id.size);
 }
 
 QByteArray RichHtmlRenderer::renderTexts(
@@ -2531,7 +2538,7 @@ QByteArray RichHtmlRenderer::renderText(const Data::RichText &text) {
 		});
 	case Type::Url: {
 		const auto href = text.data.startsWith('#')
-			? fragmentHref(text.data)
+			? fragmentHref(text)
 			: SafeHttpHref(text.data);
 		auto attributes = Attributes();
 		if (text.id) {

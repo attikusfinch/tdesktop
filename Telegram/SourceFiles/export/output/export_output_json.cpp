@@ -350,52 +350,45 @@ QByteArray SerializeRichArray(
 	return SerializeArray(context, values);
 }
 
-QByteArray RichTextTypeToString(Data::RichText::Type type) {
+details::JsonRichKind JsonRichTextKind(Data::RichText::Type type) {
 	using Type = Data::RichText::Type;
+	using Kind = details::JsonRichKind;
 	switch (type) {
-	case Type::Empty: return "empty";
-	case Type::Plain: return "plain";
-	case Type::Concat: return "concat";
-	case Type::Bold: return "bold";
-	case Type::Italic: return "italic";
-	case Type::Underline: return "underline";
-	case Type::Strike: return "strikethrough";
-	case Type::Fixed: return "code";
-	case Type::Url: return "text_link";
-	case Type::Email: return "email";
-	case Type::Phone: return "phone";
-	case Type::Subscript: return "subscript";
-	case Type::Superscript: return "superscript";
-	case Type::Marked: return "marked";
-	case Type::Anchor: return "anchor";
-	case Type::Math: return "math";
-	case Type::CustomEmoji: return "custom_emoji";
-	case Type::Spoiler: return "spoiler";
-	case Type::Mention: return "mention";
-	case Type::Hashtag: return "hashtag";
-	case Type::BotCommand: return "bot_command";
-	case Type::Cashtag: return "cashtag";
-	case Type::AutoUrl: return "link";
-	case Type::AutoEmail: return "email";
-	case Type::AutoPhone: return "phone";
-	case Type::BankCard: return "bank_card";
-	case Type::TonAddress: return "ton_address";
-	case Type::MentionName: return "mention_name";
-	case Type::FormattedDate: return "formatted_date";
-	case Type::InlineImage: return "inline_image";
-	case Type::Diff: return "diff";
-	case Type::Button: return "button";
+	case Type::Empty: return Kind::Empty;
+	case Type::Plain: return Kind::Plain;
+	case Type::Concat: return Kind::Concat;
+	case Type::Bold: return Kind::Bold;
+	case Type::Italic: return Kind::Italic;
+	case Type::Underline: return Kind::Underline;
+	case Type::Strike: return Kind::Strike;
+	case Type::Fixed: return Kind::Fixed;
+	case Type::Url: return Kind::Url;
+	case Type::Email: return Kind::Email;
+	case Type::Phone: return Kind::Phone;
+	case Type::Subscript: return Kind::Subscript;
+	case Type::Superscript: return Kind::Superscript;
+	case Type::Marked: return Kind::Marked;
+	case Type::Anchor: return Kind::Anchor;
+	case Type::Math: return Kind::Math;
+	case Type::CustomEmoji: return Kind::CustomEmoji;
+	case Type::Spoiler: return Kind::Spoiler;
+	case Type::Mention: return Kind::Mention;
+	case Type::Hashtag: return Kind::Hashtag;
+	case Type::BotCommand: return Kind::BotCommand;
+	case Type::Cashtag: return Kind::Cashtag;
+	case Type::AutoUrl: return Kind::AutoUrl;
+	case Type::AutoEmail: return Kind::AutoEmail;
+	case Type::AutoPhone: return Kind::AutoPhone;
+	case Type::BankCard: return Kind::BankCard;
+	case Type::TonAddress: return Kind::TonAddress;
+	case Type::MentionName: return Kind::MentionName;
+	case Type::FormattedDate: return Kind::FormattedDate;
+	case Type::InlineImage: return Kind::InlineImage;
+	case Type::Diff: return Kind::Diff;
+	case Type::Button: return Kind::Button;
 	}
 	Unexpected("Type in RichText::Type.");
 }
-
-QByteArray SerializeRichText(
-		RichSerializeContext &context,
-		const Data::RichText &data);
-
-QByteArray SerializeRichTexts(
-		RichSerializeContext &context,
-		const std::vector<Data::RichText> &data);
 
 QByteArray SerializeRichButtonAction(
 		Context &context,
@@ -477,207 +470,128 @@ QByteArray SerializeRichButtonAction(
 	return SerializeObject(context, values);
 }
 
-void AppendRichButtonFields(
-		std::vector<std::pair<QByteArray, QByteArray>> &values,
-		RichSerializeContext &context,
-		const Data::RichText &button) {
-	Expects(button.type == Data::RichText::Type::Button);
-	Expects(button.children.size() == 1);
-	Expects(button.button != nullptr);
-	values.emplace_back(
-		"text",
-		SerializeRichText(context, button.children.front()));
-	values.emplace_back(
-		"button",
-		SerializeRichButtonAction(context.json, button.button->action));
-	if (button.button->style) {
-		values.emplace_back(
-			"style",
-			SerializeString(Data::RichButtonStyleToString(
-				*button.button->style)));
-	}
-}
+struct RichTextInput {
+	std::vector<details::JsonRichNode> nodes;
+	std::vector<details::JsonField> extras;
+	std::vector<std::vector<std::pair<QByteArray, QByteArray>>> storage;
+};
 
-QByteArray SerializeRichTextChild(
+void CollectRichText(
 		RichSerializeContext &context,
-		const std::vector<Data::RichText> &children) {
-	Expects(children.size() == 1);
-	return SerializeRichText(context, children.front());
-}
-
-QByteArray SerializeRichText(
-		RichSerializeContext &context,
-		const Data::RichText &data) {
+		const Data::RichText &data,
+		RichTextInput &input) {
 	using Type = Data::RichText::Type;
-	auto values = std::vector<std::pair<QByteArray, QByteArray>>{
-		{ "type", SerializeString(RichTextTypeToString(data.type)) },
+	const auto index = input.nodes.size();
+	input.nodes.push_back({
+		.text = BorrowJsonBytes(data.text),
+		.additional = BorrowJsonBytes((data.type == Type::CustomEmoji)
+			? data.customEmojiData
+			: data.data),
+		.id = data.id,
+		.width = data.width,
+		.height = data.height,
+		.kind = JsonRichTextKind(data.type),
+		.dateFlags = std::uint8_t(
+			(data.relative ? 1 : 0)
+			| (data.shortTime ? 2 : 0)
+			| (data.longTime ? 4 : 0)
+			| (data.shortDate ? 8 : 0)
+			| (data.longDate ? 16 : 0)
+			| (data.dayOfWeek ? 32 : 0)),
+	});
+
+	auto &nesting = context.json.nesting;
+	nesting.push_back(Context::kObject);
+	const auto guard = gsl::finally([&] { nesting.pop_back(); });
+	const auto child = [&](const std::vector<Data::RichText> &children) {
+		Expects(children.size() == 1);
+		CollectRichText(context, children.front(), input);
 	};
-	{
-		context.json.nesting.push_back(Context::kObject);
-		const auto guard = gsl::finally([&] {
-			context.json.nesting.pop_back();
-		});
-		switch (data.type) {
-		case Type::Empty:
-			break;
-		case Type::Plain:
-			values.emplace_back("text", SerializeString(data.text));
-			break;
-		case Type::Concat:
-			values.emplace_back(
-				"text",
-				SerializeRichTexts(context, data.children));
-			break;
-		case Type::Bold:
-		case Type::Italic:
-		case Type::Underline:
-		case Type::Strike:
-		case Type::Fixed:
-		case Type::Subscript:
-		case Type::Superscript:
-		case Type::Marked:
-		case Type::Spoiler:
-		case Type::Mention:
-		case Type::Hashtag:
-		case Type::BotCommand:
-		case Type::Cashtag:
-		case Type::AutoUrl:
-		case Type::AutoEmail:
-		case Type::AutoPhone:
-		case Type::BankCard:
-		case Type::TonAddress:
-			values.emplace_back(
-				"text",
-				SerializeRichTextChild(context, data.children));
-			break;
-		case Type::Url:
-			values.emplace_back("href", SerializeString(data.data));
-			if (data.id) {
-				values.emplace_back(
-					"webpage_id",
-					SerializeRichNumberString(data.id));
-			}
-			values.emplace_back(
-				"text",
-				SerializeRichTextChild(context, data.children));
-			break;
-		case Type::Email:
-			values.emplace_back("email", SerializeString(data.data));
-			values.emplace_back(
-				"text",
-				SerializeRichTextChild(context, data.children));
-			break;
-		case Type::Phone:
-			values.emplace_back("phone", SerializeString(data.data));
-			values.emplace_back(
-				"text",
-				SerializeRichTextChild(context, data.children));
-			break;
-		case Type::Anchor:
-			values.emplace_back("name", SerializeString(data.data));
-			values.emplace_back(
-				"text",
-				SerializeRichTextChild(context, data.children));
-			break;
-		case Type::Math:
-			values.emplace_back("source", SerializeString(data.data));
-			break;
-		case Type::CustomEmoji:
-			values.emplace_back("text", SerializeString(data.text));
-			values.emplace_back(
-				"document_id",
-				SerializeString(data.customEmojiData));
-			break;
-		case Type::MentionName:
-			values.emplace_back(
-				"user_id",
-				SerializeRichNumberString(data.id));
-			values.emplace_back(
-				"text",
-				SerializeRichTextChild(context, data.children));
-			break;
-		case Type::FormattedDate:
-			values.emplace_back(
-				"text",
-				SerializeRichTextChild(context, data.children));
+	switch (data.type) {
+	case Type::Empty:
+	case Type::Plain:
+	case Type::Math:
+	case Type::CustomEmoji:
+	case Type::InlineImage:
+		break;
+	case Type::Concat: {
+		nesting.push_back(Context::kArray);
+		const auto guard = gsl::finally([&] { nesting.pop_back(); });
+		for (const auto &part : data.children) {
+			CollectRichText(context, part, input);
+		}
+	} break;
+	case Type::Diff:
+		child(data.children);
+		child(data.oldChildren);
+		break;
+	default:
+		child(data.children);
+		break;
+	}
+
+	const auto firstExtra = input.extras.size();
+	if (data.type == Type::FormattedDate
+		|| data.type == Type::InlineImage
+		|| data.type == Type::Button) {
+		auto &values = input.storage.emplace_back();
+		if (data.type == Type::FormattedDate) {
 			values.emplace_back("date", SerializeDate(data.date));
-			values.emplace_back(
-				"date_unixtime",
-				SerializeDateRaw(data.date));
-			values.emplace_back(
-				"relative",
-				SerializeRichBool(data.relative));
-			values.emplace_back(
-				"short_time",
-				SerializeRichBool(data.shortTime));
-			values.emplace_back(
-				"long_time",
-				SerializeRichBool(data.longTime));
-			values.emplace_back(
-				"short_date",
-				SerializeRichBool(data.shortDate));
-			values.emplace_back(
-				"long_date",
-				SerializeRichBool(data.longDate));
-			values.emplace_back(
-				"day_of_week",
-				SerializeRichBool(data.dayOfWeek));
-			break;
-		case Type::InlineImage:
-			values.emplace_back(
-				"document_id",
-				SerializeRichNumberString(data.id));
+			values.emplace_back("date_unixtime", SerializeDateRaw(data.date));
+		} else if (data.type == Type::InlineImage) {
 			AppendRichDocumentMetadata(
 				values,
 				FindRichDocument(context, data.id),
 				false);
+		} else {
+			Expects(data.button != nullptr);
 			values.emplace_back(
-				"width",
-				Data::NumberToString(data.width));
-			values.emplace_back(
-				"height",
-				Data::NumberToString(data.height));
-			break;
-		case Type::Diff:
-			values.emplace_back("unsupported", "true");
-			values.emplace_back(
-				"text",
-				SerializeRichTextChild(context, data.children));
-			values.emplace_back(
-				"old_text",
-				SerializeRichTextChild(context, data.oldChildren));
-			break;
-		case Type::Button:
-			AppendRichButtonFields(values, context, data);
-			break;
+				"button",
+				SerializeRichButtonAction(context.json, data.button->action));
+			if (data.button->style) {
+				values.emplace_back(
+					"style",
+					SerializeString(Data::RichButtonStyleToString(
+						*data.button->style)));
+			}
+		}
+		for (const auto &[key, value] : values) {
+			input.extras.push_back({
+				BorrowJsonBytes(key),
+				BorrowJsonBytes(value),
+			});
 		}
 	}
-	return SerializeObject(context.json, values);
+	auto &node = input.nodes[index];
+	node.subtreeSize = input.nodes.size() - index;
+	node.firstExtra = firstExtra;
+	node.extraCount = input.extras.size() - firstExtra;
 }
 
-QByteArray SerializeRichTexts(
+QByteArray SerializeRichText(
 		RichSerializeContext &context,
-		const std::vector<Data::RichText> &data) {
-	return SerializeRichArray(
-		context.json,
-		data,
-		[&](const Data::RichText &text) {
-			return SerializeRichText(context, text);
-		});
+		const Data::RichText &data,
+		bool omitType = false) {
+	auto input = RichTextInput();
+	CollectRichText(context, data, input);
+	auto result = QByteArray();
+	details::desktop_export_json_rich_text(
+		input.nodes.data(),
+		input.nodes.size(),
+		input.extras.data(),
+		input.extras.size(),
+		context.json.nesting.size(),
+		omitType,
+		WriteExportJson,
+		&result);
+	return result;
 }
 
 QByteArray SerializeRichButton(
 		RichSerializeContext &context,
 		const Data::RichText &data) {
-	auto values = std::vector<std::pair<QByteArray, QByteArray>>();
-	{
-		context.json.nesting.push_back(Context::kObject);
-		const auto guard = gsl::finally([&] {
-			context.json.nesting.pop_back();
-		});
-		AppendRichButtonFields(values, context, data);
-	}
-	return SerializeObject(context.json, values);
+	Expects(data.type == Data::RichText::Type::Button);
+	return SerializeRichText(context, data, true);
 }
 
 QByteArray SerializeRichButtons(
