@@ -74,12 +74,18 @@ private:
 		const MTPmessages_Messages &list);
 	HistoryItem *append(
 		not_null<History*> history,
-		List &list,
 		const MTPMessage &message);
-	void clearNotSending(not_null<History*> history);
+	[[nodiscard]] bool refreshSentContent(
+		not_null<History*> history,
+		MsgId id,
+		not_null<HistoryItem*> item,
+		const MTPDmessage &data);
+	[[nodiscard]] HistoryItem *lookupServerItem(
+		not_null<History*> history,
+		MsgId id) const;
 	void updated(
 		not_null<History*> history,
-		const base::flat_set<not_null<HistoryItem*>> &added,
+		bool added,
 		const base::flat_set<not_null<HistoryItem*>> &clear);
 	void sort(List &list);
 	void remove(not_null<const HistoryItem*> item);

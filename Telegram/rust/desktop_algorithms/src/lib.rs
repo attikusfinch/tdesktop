@@ -17,6 +17,8 @@ mod notify_settings;
 mod poll_results;
 mod premium_limits;
 mod pts_waiter;
+mod saved_music;
+mod scheduled_messages;
 mod shared_media;
 mod sparse_builder;
 mod sparse_ids;
