@@ -751,6 +751,7 @@ PRIVATE
     data/stickers/data_stickers_set.h
     data/stickers/data_stickers.cpp
     data/stickers/data_stickers.h
+    data/stickers/data_stickers_rust.h
     data/data_abstract_sparse_ids.h
     data/data_abstract_structure.cpp
     data/data_abstract_structure.h
@@ -862,6 +863,7 @@ PRIVATE
     data/data_pts_waiter.h
     data/data_replies_list.cpp
     data/data_replies_list.h
+    data/data_replies_list_ffi.h
     data/data_reply_preview.cpp
     data/data_reply_preview.h
     data/data_report.h

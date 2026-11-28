@@ -286,7 +286,6 @@ private:
 		std::shared_ptr<ChatHelpers::Show> show,
 		not_null<DocumentData*> document,
 		const std::vector<not_null<EmojiPtr>> &emojiList);
-	void moveFavedToFront(StickersSet &set, int index);
 	void requestSetToPushFaved(
 		std::shared_ptr<ChatHelpers::Show> show,
 		not_null<DocumentData*> document);

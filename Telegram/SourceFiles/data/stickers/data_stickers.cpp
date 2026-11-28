@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "data/stickers/data_stickers.h"
 
+#include "data/stickers/data_stickers_rust.h"
+
 #include "api/api_hash.h"
 #include "apiwrap.h"
 #include "base/unixtime.h"
@@ -38,6 +40,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "styles/style_chat_helpers.h"
 
+#include <algorithm>
+
 namespace Data {
 namespace {
 
@@ -45,6 +49,7 @@ constexpr auto kPremiumToastDuration = 5 * crl::time(1000);
 constexpr auto kSlice = 65536;
 
 using SetFlag = StickersSetFlag;
+using namespace StickerListsRust;
 
 struct StickerWithDate {
 	not_null<DocumentData*> document;
@@ -116,7 +121,10 @@ void RemoveFromSet(
 		return;
 	}
 	const auto set = it->second.get();
-	const auto index = set->stickers.indexOf(document);
+	const auto index = tg_sticker_lists_find(
+		set->stickers.constData(),
+		set->stickers.size(),
+		document);
 	if (index < 0) {
 		return;
 	}
@@ -321,12 +329,18 @@ void Stickers::incrementSticker(not_null<DocumentData*> document) {
 	}
 	const auto set = it->second.get();
 	auto removedFromEmoji = std::vector<not_null<EmojiPtr>>();
-	auto index = set->stickers.indexOf(document);
+	auto dates = RecentDates::Keep;
+	const auto index = tg_sticker_lists_recent_plan(
+		set->stickers.constData(),
+		set->stickers.size(),
+		document,
+		set->dates.size(),
+		&dates);
 	if (index > 0) {
-		if (set->dates.empty()) {
+		if (dates == RecentDates::Request) {
 			session().api().requestSpecialStickersForce(false, true, false);
 		} else {
-			Assert(set->dates.size() == set->stickers.size());
+			Assert(dates == RecentDates::Move);
 			set->dates.erase(set->dates.begin() + index);
 		}
 		set->stickers.removeAt(index);
@@ -343,7 +357,7 @@ void Stickers::incrementSticker(not_null<DocumentData*> document) {
 		}
 	}
 	if (index) {
-		if (set->dates.size() == set->stickers.size()) {
+		if (dates == RecentDates::Move || dates == RecentDates::Prepend) {
 			set->dates.insert(set->dates.begin(), base::unixtime::now());
 		}
 		set->stickers.push_front(document);
@@ -363,23 +377,25 @@ void Stickers::incrementSticker(not_null<DocumentData*> document) {
 	}
 
 	// Remove that sticker from old recent, now it is in cloud recent stickers.
-	bool writeOldRecent = false;
 	auto &recent = getRecentPack();
-	for (auto i = recent.begin(), e = recent.end(); i != e; ++i) {
-		if (i->first == document) {
-			writeOldRecent = true;
-			recent.erase(i);
-			break;
-		}
+	const auto oldSize = recent.size();
+	const auto old = ranges::find(
+		std::as_const(recent),
+		document.get(),
+		&RecentStickerPack::value_type::first);
+	const auto removed = (old != recent.cend())
+		? (old - recent.cbegin())
+		: -1;
+	const auto keep = tg_sticker_lists_legacy_size(
+		set->stickers.size(),
+		oldSize,
+		removed,
+		session().serverConfig().stickersRecentLimit);
+	if (removed >= 0 && removed < keep) {
+		recent.removeAt(removed);
 	}
-	while (!recent.isEmpty()
-		&& (set->stickers.size() + recent.size()
-			> session().serverConfig().stickersRecentLimit)) {
-		writeOldRecent = true;
-		recent.pop_back();
-	}
-
-	if (writeOldRecent) {
+	if (keep != oldSize) {
+		recent.resize(keep);
 		session().saveSettings();
 	}
 
@@ -388,7 +404,10 @@ void Stickers::incrementSticker(not_null<DocumentData*> document) {
 	auto customIt = sets.find(Data::Stickers::CustomSetId);
 	if (customIt != sets.cend()) {
 		const auto custom = customIt->second.get();
-		int removeIndex = custom->stickers.indexOf(document);
+		const auto removeIndex = tg_sticker_lists_find(
+			custom->stickers.constData(),
+			custom->stickers.size(),
+			document);
 		if (removeIndex >= 0) {
 			custom->stickers.removeAt(removeIndex);
 			if (custom->stickers.isEmpty()) {
@@ -410,17 +429,21 @@ void Stickers::incrementSticker(not_null<DocumentData*> document) {
 void Stickers::addSavedGif(
 		std::shared_ptr<ChatHelpers::Show> show,
 		not_null<DocumentData*> document) {
-	const auto index = _savedGifs.indexOf(document);
-	if (!index) {
+	if (!_savedGifs.isEmpty() && _savedGifs.constFirst() == document) {
 		return;
 	}
-	if (index > 0) {
-		_savedGifs.remove(index);
+	const auto index = tg_sticker_lists_promote(
+		_savedGifs.data(),
+		_savedGifs.size(),
+		document);
+	if (index < 0) {
+		_savedGifs.push_front(document);
 	}
-	_savedGifs.push_front(document);
 	const auto session = &document->session();
 	const auto limits = Data::PremiumLimits(session);
-	if (_savedGifs.size() > limits.gifsCurrent()) {
+	if (tg_sticker_lists_capped_size(
+			_savedGifs.size(),
+			limits.gifsCurrent()) != _savedGifs.size()) {
 		_savedGifs.pop_back();
 		MaybeShowPremiumToast(
 			show,
@@ -602,12 +625,11 @@ bool Stickers::isFaved(not_null<const DocumentData*> document) const {
 	if (it == sets.cend()) {
 		return false;
 	}
-	for (const auto sticker : std::as_const(it->second->stickers)) {
-		if (sticker == document) {
-			return true;
-		}
-	}
-	return false;
+	const auto &stickers = it->second->stickers;
+	return tg_sticker_lists_find(
+		stickers.constData(),
+		stickers.size(),
+		document) >= 0;
 }
 
 void Stickers::checkFavedLimit(
@@ -615,7 +637,9 @@ void Stickers::checkFavedLimit(
 		std::shared_ptr<ChatHelpers::Show> show) {
 	const auto session = &_owner->session();
 	const auto limits = Data::PremiumLimits(session);
-	if (set.stickers.size() <= limits.stickersFavedCurrent()) {
+	if (tg_sticker_lists_capped_size(
+			set.stickers.size(),
+			limits.stickersFavedCurrent()) == set.stickers.size()) {
 		return;
 	}
 	auto removing = set.stickers.back();
@@ -649,25 +673,6 @@ void Stickers::pushFavedToFront(
 	checkFavedLimit(set, std::move(show));
 }
 
-void Stickers::moveFavedToFront(StickersSet &set, int index) {
-	Expects(index > 0 && index < set.stickers.size());
-
-	auto document = set.stickers[index];
-	while (index-- != 0) {
-		set.stickers[index + 1] = set.stickers[index];
-	}
-	set.stickers[0] = document;
-	for (auto &[emoji, list] : set.emoji) {
-		auto index = list.indexOf(document);
-		if (index > 0) {
-			while (index-- != 0) {
-				list[index + 1] = list[index];
-			}
-			list[0] = document;
-		}
-	}
-}
-
 void Stickers::setIsFaved(
 		std::shared_ptr<ChatHelpers::Show> show,
 		not_null<DocumentData*> document,
@@ -687,12 +692,21 @@ void Stickers::setIsFaved(
 			TimeId(0))).first;
 	}
 	const auto set = it->second.get();
-	auto index = set->stickers.indexOf(document);
-	if (index == 0) {
+	if (!set->stickers.isEmpty() && set->stickers.constFirst() == document) {
 		return;
 	}
+	const auto index = tg_sticker_lists_promote(
+		set->stickers.data(),
+		set->stickers.size(),
+		document);
 	if (index > 0) {
-		moveFavedToFront(*set, index);
+		for (auto &[emoji, list] : set->emoji) {
+			const auto index = list.indexOf(document);
+			if (index > 0) {
+				auto first = list.begin();
+				std::rotate(first, first + index, first + index + 1);
+			}
+		}
 	} else if (emojiList) {
 		pushFavedToFront(*set, show, document, *emojiList);
 	} else if (auto list = getEmojiListFromSet(document)) {
