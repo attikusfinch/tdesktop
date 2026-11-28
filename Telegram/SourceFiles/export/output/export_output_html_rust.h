@@ -52,11 +52,86 @@ struct Attribute {
 	Bytes value;
 };
 
+struct ButtonInput {
+	Bytes type;
+	Bytes style;
+	Bytes value;
+	Bytes forwardText;
+	const Bytes *peers;
+	std::size_t peerCount;
+	std::uint64_t userId;
+	std::int32_t buttonId;
+	bool inlineButton;
+	bool hasPeers;
+	bool requiresPassword;
+	bool samePeer;
+};
+
+struct ListItemInput {
+	bool hasMarkerText;
+	bool blocks;
+	bool task;
+	bool checked;
+};
+
+struct ListPlan {
+	const char *tag;
+	const char *kind;
+	const char *typeAttribute;
+};
+
+struct ListItemPlan {
+	const char *classes;
+	const char *contentKind;
+	const char *contentTag;
+	const char *markerClass;
+	const char *ariaChecked;
+	const char *taskGlyph;
+};
+
+struct TableCell {
+	std::int32_t colspan;
+	std::int32_t rowspan;
+	std::uint8_t alignment;
+	std::uint8_t verticalAlignment;
+	bool header;
+};
+
+struct TableCellPlan {
+	Bytes tag;
+	Bytes className;
+	std::int32_t colspan;
+	std::int32_t rowspan;
+	std::int32_t sourceColspan;
+	std::int32_t sourceRowspan;
+};
+
 using Write = void (*)(void *, const char *, std::size_t);
 
 // All buffers are borrowed for the duration of the call. The sink consumes
 // the output synchronously and owns any storage needed after it returns.
 extern "C" {
+
+void tg_export_html_button_attributes(
+	const ButtonInput &input,
+	void *context,
+	void (*write)(void *, const Attribute *, std::size_t));
+
+void tg_export_html_plan_list(
+	bool ordered,
+	Bytes listType,
+	const ListItemInput *items,
+	std::size_t count,
+	ListPlan *listPlan,
+	ListItemPlan *itemPlans);
+
+const char *tg_export_html_plan_table(
+	bool bordered,
+	bool striped,
+	bool compact,
+	const TableCell *cells,
+	std::size_t count,
+	TableCellPlan *output);
 
 void tg_export_html_escape(
 	Bytes value, bool linkify, void *context, Write write);

@@ -534,7 +534,6 @@ enum class RichTailState {
 };
 
 constexpr auto kRichTargetMaxBytes = 4096;
-constexpr auto kRichTableSpanMax = 1000;
 constexpr auto kRichHashtagMinLength = 2;
 constexpr auto kRichHashtagMaxLength = 64;
 constexpr auto kRichCommandMaxLength = 64;
@@ -620,14 +619,16 @@ private:
 	[[nodiscard]] QByteArray renderList(const Data::RichBlock &block);
 	[[nodiscard]] QByteArray renderListItem(
 		const Data::RichListItem &item,
-		bool ordered);
+		const HtmlRust::ListItemPlan &plan);
 	[[nodiscard]] QByteArray renderQuote(const Data::RichBlock &block);
 	[[nodiscard]] QByteArray renderDetails(const Data::RichBlock &block);
 	[[nodiscard]] QByteArray renderTable(const Data::RichBlock &block);
 	[[nodiscard]] QByteArray renderTableRow(
-		const Data::RichTableRow &row);
+		const Data::RichTableRow &row,
+		const HtmlRust::TableCellPlan *&plans);
 	[[nodiscard]] QByteArray renderTableCell(
-		const Data::RichTableCell &cell);
+		const Data::RichTableCell &cell,
+		const HtmlRust::TableCellPlan &plan);
 	[[nodiscard]] QByteArray renderFallback(
 		const QByteArray &kind,
 		const QByteArray &label);
@@ -691,108 +692,91 @@ QByteArray RichButtonMetadata(const QByteArray &value) {
 	return QUrl::toPercentEncoding(QString::fromUtf8(value));
 }
 
-QByteArray RichButtonPeerTypes(
-		const std::vector<Data::InlineButtonPeerType> &types) {
-	auto result = QByteArray("[");
-	auto first = true;
-	for (const auto type : types) {
-		if (!first) {
-			result += ',';
-		}
-		first = false;
-		result += '"';
-		result += Data::InlineButtonPeerTypeToString(type);
-		result += '"';
-	}
-	return RichButtonMetadata(result + ']');
-}
-
 std::map<QByteArray, QByteArray> RichButtonAttributes(
 		const Data::InlineButtonAction &action,
 		const std::optional<Data::RichButtonStyle> &style,
 		bool inlineButton) {
 	using Type = Data::InlineButtonAction::Type;
+	using Attributes = std::map<QByteArray, QByteArray>;
 
-	const auto resolvedStyle = style.value_or(Data::RichButtonStyle::Default);
-	const auto styleName = Data::RichButtonStyleToString(resolvedStyle);
-	auto classes = QByteArray("rich_button ")
-		+ (inlineButton
-			? QByteArray("rich_button_inline")
-			: QByteArray("rich_button_block"))
-		+ " rich_button_style_"
-		+ styleName
-		+ " rich_button_action_"
-		+ Data::InlineButtonAction::TypeToString(action);
-	auto result = std::map<QByteArray, QByteArray>{
-		{ "class", std::move(classes) },
-		{
-			"data-button-type",
-			Data::InlineButtonAction::TypeToString(action),
-		},
-		{ "inline", QByteArray() },
-	};
-	if (style) {
-		result.emplace("data-button-style", styleName);
-	}
+	const auto type = Data::InlineButtonAction::TypeToString(action);
+	const auto styleName = style
+		? Data::RichButtonStyleToString(*style)
+		: QByteArray();
+	auto value = QByteArray();
+	auto forwardText = QByteArray();
+	auto peers = std::vector<QByteArray>();
 	switch (action.type) {
 	case Type::Url:
 	case Type::Auth:
 	case Type::WebView:
-		result.emplace("data-button-url", RichButtonMetadata(action.url));
-		if (action.type == Type::Auth) {
-			if (action.forwardText) {
-				result.emplace(
-					"data-button-forward-text",
-					RichButtonMetadata(*action.forwardText));
-			}
-			result.emplace(
-				"data-button-id",
-				Data::NumberToString(action.buttonId));
+		value = RichButtonMetadata(action.url);
+		if (action.type == Type::Auth && action.forwardText) {
+			forwardText = RichButtonMetadata(*action.forwardText);
 		}
 		break;
 	case Type::Callback:
 	case Type::CallbackWithPassword:
-		result.emplace(
-			"data-callback-data-base64",
-			action.callbackData.toBase64(
-				QByteArray::Base64UrlEncoding
-				| QByteArray::OmitTrailingEquals));
-		result.emplace(
-			"data-button-requires-password",
-			RichBoolAttribute(action.requiresPassword));
-		break;
-	case Type::Game:
-	case Type::Buy:
-	case Type::Disabled:
+		value = action.callbackData.toBase64(
+			QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals);
 		break;
 	case Type::SwitchInline:
 	case Type::SwitchInlineSame:
-		result.emplace(
-			"data-button-query",
-			RichButtonMetadata(action.query));
-		result.emplace(
-			"data-button-same-peer",
-			RichBoolAttribute(action.samePeer));
+		value = RichButtonMetadata(action.query);
 		if (action.peerTypes) {
-			result.emplace(
-				"data-button-peer-types",
-				RichButtonPeerTypes(*action.peerTypes));
+			peers.reserve(action.peerTypes->size());
+			for (const auto peer : *action.peerTypes) {
+				peers.push_back(Data::InlineButtonPeerTypeToString(peer));
+			}
 		}
 		break;
-	case Type::UserProfile:
-		result.emplace(
-			"data-button-user-id",
-			Data::NumberToString(action.userId));
-		break;
 	case Type::CopyText:
-		result.emplace(
-			"data-copy-text",
-			RichButtonMetadata(action.copyText));
+		value = RichButtonMetadata(action.copyText);
+		break;
+	case Type::Game:
+	case Type::Buy:
+	case Type::UserProfile:
+	case Type::Disabled:
 		break;
 	}
-	if (action.type == Type::Disabled) {
-		result.emplace("aria-disabled", "true");
-	}
+
+	const auto peerSpans = std::vector<HtmlRust::Bytes>(
+		peers.begin(),
+		peers.end());
+	auto result = Attributes();
+	HtmlRust::tg_export_html_button_attributes({
+		.type = type,
+		.style = styleName,
+		.value = value,
+		.forwardText = !action.forwardText
+			? HtmlRust::Bytes()
+			: forwardText.isEmpty()
+			? HtmlRust::Bytes("")
+			: HtmlRust::Bytes(forwardText),
+		.peers = peerSpans.data(),
+		.peerCount = peerSpans.size(),
+		.userId = action.userId,
+		.buttonId = action.buttonId,
+		.inlineButton = inlineButton,
+		.hasPeers = action.peerTypes.has_value(),
+		.requiresPassword = action.requiresPassword,
+		.samePeer = action.samePeer,
+	}, &result, [](
+			void *context,
+			const HtmlRust::Attribute *attributes,
+			std::size_t count) {
+		const auto output = static_cast<Attributes*>(context);
+		for (auto i = std::size_t(0); i != count; ++i) {
+			const auto &attribute = attributes[i];
+			output->emplace(
+				QByteArray(
+					attribute.name.data,
+					qsizetype(attribute.name.size)),
+				QByteArray(
+					attribute.value.data,
+					qsizetype(attribute.value.size)));
+		}
+	});
 	return result;
 }
 
@@ -2815,12 +2799,36 @@ QByteArray RichHtmlRenderer::renderCode(const Data::RichBlock &block) {
 }
 
 QByteArray RichHtmlRenderer::renderList(const Data::RichBlock &block) {
-	using Kind = Data::RichListKind;
+	using Content = Data::RichListItemContent;
+	using State = Data::RichTaskState;
 
-	const auto ordered = (block.listKind == Kind::Ordered);
+	const auto ordered = (block.listKind == Data::RichListKind::Ordered);
+	auto items = std::vector<HtmlRust::ListItemInput>();
+	items.reserve(block.listItems.size());
+	for (const auto &item : block.listItems) {
+		items.push_back({
+			item.num && !item.num->isEmpty(),
+			item.content == Content::Blocks,
+			item.taskState != State::None,
+			item.taskState == State::Checked,
+		});
+	}
+	auto plans = std::vector<HtmlRust::ListItemPlan>(items.size());
+	auto plan = HtmlRust::ListPlan();
+	HtmlRust::tg_export_html_plan_list(
+		ordered,
+		!block.orderedList.type
+			? HtmlRust::Bytes()
+			: block.orderedList.type->isEmpty()
+			? HtmlRust::Bytes("")
+			: HtmlRust::Bytes(*block.orderedList.type),
+		items.data(),
+		items.size(),
+		&plan,
+		plans.data());
 	auto attributes = RichBlockAttributes(
 		"rich_list",
-		ordered ? QByteArray("ordered-list") : QByteArray("list"));
+		plan.kind);
 	if (ordered) {
 		if (block.orderedList.reversed) {
 			attributes.emplace("reversed", QByteArray());
@@ -2830,30 +2838,14 @@ QByteArray RichHtmlRenderer::renderList(const Data::RichBlock &block) {
 				"start",
 				Data::NumberToString(*block.orderedList.start));
 		}
-		if (block.orderedList.type) {
-			const auto &type = *block.orderedList.type;
-			auto native = false;
-			if (type.size() == 1) {
-				switch (type[0]) {
-				case '1':
-				case 'a':
-				case 'A':
-				case 'i':
-				case 'I':
-					native = true;
-					break;
-				}
-			}
-			attributes.emplace(
-				native ? QByteArray("type") : QByteArray("data-list-type"),
-				type);
+		if (plan.typeAttribute) {
+			attributes.emplace(plan.typeAttribute, *block.orderedList.type);
 		}
 	}
-	auto result = _context.pushTag(
-		ordered ? QByteArray("ol") : QByteArray("ul"),
-		std::move(attributes));
+	auto result = _context.pushTag(plan.tag, std::move(attributes));
+	auto next = plans.begin();
 	for (const auto &item : block.listItems) {
-		result += renderListItem(item, ordered);
+		result += renderListItem(item, *next++);
 	}
 	result += _context.popTag();
 	return result;
@@ -2861,27 +2853,12 @@ QByteArray RichHtmlRenderer::renderList(const Data::RichBlock &block) {
 
 QByteArray RichHtmlRenderer::renderListItem(
 		const Data::RichListItem &item,
-		bool ordered) {
+		const HtmlRust::ListItemPlan &plan) {
 	using Content = Data::RichListItemContent;
-	using State = Data::RichTaskState;
 
-	const auto task = (item.taskState != State::None);
-	const auto checked = (item.taskState == State::Checked);
-	const auto customMarker = ordered
-		&& !task
-		&& item.num
-		&& !item.num->isEmpty();
-	auto classes = QByteArray("rich_list_item");
-	if (task) {
-		classes += " rich_task_item";
-	} else if (customMarker) {
-		classes += " rich_order_item";
-	}
 	auto attributes = std::map<QByteArray, QByteArray>{
-		{ "class", std::move(classes) },
-		{ "data-rich-content", (item.content == Content::Blocks)
-			? QByteArray("blocks")
-			: QByteArray("text") },
+		{ "class", plan.classes },
+		{ "data-rich-content", plan.contentKind },
 	};
 	if (item.num) {
 		attributes.emplace("data-num", *item.num);
@@ -2893,25 +2870,23 @@ QByteArray RichHtmlRenderer::renderListItem(
 		attributes.emplace("value", Data::NumberToString(*item.value));
 	}
 	auto result = _context.pushTag("li", std::move(attributes));
-	if (task) {
-		result += _context.pushTag("span", {
-			{ "aria-checked", RichBoolAttribute(checked) },
-			{ "class", "rich_task_marker" },
+	if (plan.markerClass) {
+		auto markerAttributes = std::map<QByteArray, QByteArray>{
+			{ "class", plan.markerClass },
 			{ "inline", QByteArray() },
-			{ "role", "checkbox" },
-		});
-		result += checked ? "\xE2\x98\x91" : "\xE2\x98\x90";
-		result += _context.popTag();
-	} else if (customMarker) {
-		result += _context.pushTag("span", {
-			{ "class", "rich_order_marker" },
-			{ "inline", QByteArray() },
-		});
-		result += SerializeString(*item.num);
+		};
+		if (plan.ariaChecked) {
+			markerAttributes.emplace("aria-checked", plan.ariaChecked);
+			markerAttributes.emplace("role", "checkbox");
+		}
+		result += _context.pushTag("span", std::move(markerAttributes));
+		result += plan.taskGlyph
+			? QByteArray(plan.taskGlyph)
+			: SerializeString(*item.num);
 		result += _context.popTag();
 	}
 	result += _context.pushTag(
-		(item.content == Content::Blocks) ? "div" : "span",
+		plan.contentTag,
 		{
 			{ "class", "rich_list_content" },
 			{ "inline", QByteArray() },
@@ -2988,21 +2963,32 @@ QByteArray RichHtmlRenderer::renderDetails(const Data::RichBlock &block) {
 }
 
 QByteArray RichHtmlRenderer::renderTable(const Data::RichBlock &block) {
+	const auto &rows = block.tableRows;
+	auto cells = std::vector<HtmlRust::TableCell>();
+	for (const auto &row : rows) {
+		for (const auto &cell : row.cells) {
+			cells.push_back({
+				.colspan = cell.colspan.value_or(0),
+				.rowspan = cell.rowspan.value_or(0),
+				.alignment = uint8(cell.alignment),
+				.verticalAlignment = uint8(cell.verticalAlignment),
+				.header = cell.header,
+			});
+		}
+	}
+	auto plans = std::vector<HtmlRust::TableCellPlan>(cells.size());
+	const auto tableClass = HtmlRust::tg_export_html_plan_table(
+		block.bordered,
+		block.striped,
+		block.compact,
+		cells.data(),
+		cells.size(),
+		plans.data());
 	auto wrapperAttributes = RichBlockAttributes("rich_table_wrap", "table");
 	wrapperAttributes.emplace("tabindex", "0");
 	auto result = _context.pushTag("div", std::move(wrapperAttributes));
-	auto classes = QByteArray("rich_table");
-	if (block.bordered) {
-		classes += " bordered";
-	}
-	if (block.striped) {
-		classes += " striped";
-	}
-	if (block.compact) {
-		classes += " compact";
-	}
 	result += _context.pushTag("table", {
-		{ "class", std::move(classes) },
+		{ "class", tableClass },
 	});
 	const auto caption = renderText(block.text);
 	if (!caption.isEmpty()) {
@@ -3011,8 +2997,9 @@ QByteArray RichHtmlRenderer::renderTable(const Data::RichBlock &block) {
 		result += _context.popTag();
 	}
 	result += _context.pushTag("tbody", {});
-	for (const auto &row : block.tableRows) {
-		result += renderTableRow(row);
+	const auto *nextPlan = plans.data();
+	for (const auto &row : rows) {
+		result += renderTableRow(row, nextPlan);
 	}
 	result += _context.popTag();
 	result += _context.popTag();
@@ -3021,71 +3008,33 @@ QByteArray RichHtmlRenderer::renderTable(const Data::RichBlock &block) {
 }
 
 QByteArray RichHtmlRenderer::renderTableRow(
-		const Data::RichTableRow &row) {
+		const Data::RichTableRow &row,
+		const HtmlRust::TableCellPlan *&plans) {
 	auto result = _context.pushTag("tr", {});
 	for (const auto &cell : row.cells) {
-		result += renderTableCell(cell);
+		result += renderTableCell(cell, *plans++);
 	}
 	result += _context.popTag();
 	return result;
 }
 
 QByteArray RichHtmlRenderer::renderTableCell(
-		const Data::RichTableCell &cell) {
-	using Alignment = Data::RichTableAlignment;
-	using VerticalAlignment = Data::RichTableVerticalAlignment;
-
-	auto horizontalClass = QByteArray("rich_align_left");
-	switch (cell.alignment) {
-	case Alignment::Left:
-		break;
-	case Alignment::Center:
-		horizontalClass = "rich_align_center";
-		break;
-	case Alignment::Right:
-		horizontalClass = "rich_align_right";
-		break;
-	}
-	auto verticalClass = QByteArray("rich_valign_top");
-	switch (cell.verticalAlignment) {
-	case VerticalAlignment::Top:
-		break;
-	case VerticalAlignment::Middle:
-		verticalClass = "rich_valign_middle";
-		break;
-	case VerticalAlignment::Bottom:
-		verticalClass = "rich_valign_bottom";
-		break;
-	}
+		const Data::RichTableCell &cell,
+		const HtmlRust::TableCellPlan &plan) {
 	auto attributes = std::map<QByteArray, QByteArray>{
-		{ "class", horizontalClass + ' ' + verticalClass },
+		{ "class", QByteArray(plan.className.data, plan.className.size) },
 	};
-	if (cell.colspan && *cell.colspan > 0) {
-		const auto source = *cell.colspan;
-		const auto span = (source > kRichTableSpanMax)
-			? kRichTableSpanMax
-			: source;
-		attributes.emplace("colspan", Data::NumberToString(span));
-		if (span != source) {
-			attributes.emplace(
-				"data-source-colspan",
-				Data::NumberToString(source));
+	const auto addSpan = [&](const char *name, int value) {
+		if (value) {
+			attributes.emplace(name, Data::NumberToString(value));
 		}
-	}
-	if (cell.rowspan && *cell.rowspan > 0) {
-		const auto source = *cell.rowspan;
-		const auto span = (source > kRichTableSpanMax)
-			? kRichTableSpanMax
-			: source;
-		attributes.emplace("rowspan", Data::NumberToString(span));
-		if (span != source) {
-			attributes.emplace(
-				"data-source-rowspan",
-				Data::NumberToString(source));
-		}
-	}
+	};
+	addSpan("colspan", plan.colspan);
+	addSpan("rowspan", plan.rowspan);
+	addSpan("data-source-colspan", plan.sourceColspan);
+	addSpan("data-source-rowspan", plan.sourceRowspan);
 	auto result = _context.pushTag(
-		cell.header ? QByteArray("th") : QByteArray("td"),
+		QByteArray(plan.tag.data, plan.tag.size),
 		std::move(attributes));
 	if (cell.text) {
 		result += renderText(*cell.text);
