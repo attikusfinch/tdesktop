@@ -1117,6 +1117,7 @@ PRIVATE
     history/view/controls/history_view_draft_options.h
     history/view/controls/history_view_forward_panel.cpp
     history/view/controls/history_view_forward_panel.h
+    history/view/controls/forward_panel_bridge.h
     history/view/controls/history_view_bot_menu_hold.cpp
     history/view/controls/history_view_bot_menu_hold.h
     history/view/controls/history_view_rich_draft_preview.cpp
@@ -1293,6 +1294,7 @@ PRIVATE
     history/view/history_view_paid_reaction_toast.h
     history/view/history_view_pinned_bar.cpp
     history/view/history_view_pinned_bar.h
+    history/view/pinned_bar_bridge.h
     history/view/history_view_pinned_section.cpp
     history/view/history_view_pinned_section.h
     history/view/history_view_pinned_tracker.cpp
