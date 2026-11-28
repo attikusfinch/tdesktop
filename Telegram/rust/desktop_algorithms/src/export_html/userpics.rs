@@ -1,4 +1,4 @@
-use super::{append_escaped, append_open_tag, Bytes, Write};
+use super::{append_close_tag, append_escaped, append_open_tag, Bytes, Write};
 use std::ffi::c_void;
 
 #[repr(C)]
@@ -13,12 +13,6 @@ pub struct UserpicInput {
     color_index: u8,
     has_image: bool,
     has_link: bool,
-}
-
-fn close_tag(output: &mut Vec<u8>, tag: &[u8], depth: usize) {
-    output.push(b'\n');
-    output.resize(output.len() + depth, b' ');
-    output.extend_from_slice(tag);
 }
 
 #[no_mangle]
@@ -89,12 +83,12 @@ pub unsafe extern "C" fn tg_export_html_userpic(
         );
         append_escaped(&mut output, unsafe { input.first_initial.read() });
         append_escaped(&mut output, unsafe { input.last_initial.read() });
-        close_tag(&mut output, b"</div>\n", depth + 1);
-        close_tag(&mut output, b"</div>\n", depth);
+        append_close_tag(&mut output, b"</div>\n", depth + 1);
+        append_close_tag(&mut output, b"</div>\n", depth);
     }
 
     if input.has_link {
-        close_tag(&mut output, b"</a>\n", input.depth);
+        append_close_tag(&mut output, b"</a>\n", input.depth);
     }
     unsafe { write(context, output.as_ptr(), output.len()) };
 }

@@ -12,6 +12,7 @@ mod giveaways;
 mod keyboards;
 mod lists;
 mod media;
+mod media_entries;
 mod membership;
 mod message_media;
 mod paid_posts;
@@ -249,6 +250,12 @@ pub unsafe extern "C" fn tg_export_html_text(
 pub struct Attribute {
     name: Bytes,
     value: Bytes,
+}
+
+fn append_close_tag(output: &mut Vec<u8>, tag: &[u8], depth: usize) {
+    output.push(b'\n');
+    output.resize(output.len() + depth, b' ');
+    output.extend_from_slice(tag);
 }
 
 fn append_open_tag<'a>(

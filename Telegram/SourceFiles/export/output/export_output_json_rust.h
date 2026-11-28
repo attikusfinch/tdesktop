@@ -621,6 +621,47 @@ struct JsonGiveawayServiceResults {
 	std::uint8_t credits;
 };
 
+struct JsonRichCaption {
+	JsonBytes text;
+	JsonBytes credit;
+};
+
+struct JsonRichMessage {
+	JsonBytes blocks;
+	std::uint8_t rtl;
+	std::uint8_t part;
+};
+
+struct JsonRichGalleryBlock {
+	JsonBytes content;
+	JsonBytes caption;
+	std::uint8_t kind;
+};
+
+struct JsonRichMapBlock {
+	JsonBytes geo;
+	JsonBytes zoom;
+	JsonBytes width;
+	JsonBytes height;
+	JsonBytes caption;
+	std::uint8_t input;
+};
+
+struct JsonRequestedPeer {
+	const std::uint64_t *peers;
+	std::size_t count;
+	std::size_t depth;
+	std::int32_t buttonId;
+};
+
+struct JsonGeoProximityReached {
+	JsonBytes from;
+	JsonBytes fromId;
+	JsonBytes to;
+	JsonBytes toId;
+	std::int32_t distance;
+};
+
 struct JsonRichNode {
 	JsonBytes text;
 	JsonBytes additional;
@@ -1017,6 +1058,38 @@ void desktop_export_json_prize_stars(
 
 void desktop_export_json_giveaway_service_results(
 	const JsonGiveawayServiceResults *input,
+	JsonWriteFields write,
+	void *context);
+void desktop_export_json_rich_caption(
+	const JsonRichCaption *value,
+	std::size_t depth,
+	JsonWrite write,
+	void *context) noexcept;
+
+void desktop_export_json_rich_message(
+	const JsonRichMessage *value,
+	std::size_t depth,
+	JsonWrite write,
+	void *context) noexcept;
+
+void desktop_export_json_rich_gallery_block(
+	const JsonRichGalleryBlock *value,
+	std::size_t depth,
+	JsonWrite write,
+	void *context) noexcept;
+
+void desktop_export_json_rich_map_block(
+	const JsonRichMapBlock *value,
+	std::size_t depth,
+	JsonWrite write,
+	void *context) noexcept;
+void desktop_export_json_requested_peer(
+	const JsonRequestedPeer *input,
+	JsonWriteFields write,
+	void *context);
+
+void desktop_export_json_geo_proximity_reached(
+	const JsonGeoProximityReached *input,
 	JsonWriteFields write,
 	void *context);
 void desktop_export_json_item_start(

@@ -239,10 +239,6 @@ QByteArray SerializeTodoItems(
 	return result;
 }
 
-QByteArray SerializeRichBool(bool value) {
-	return value ? "true" : "false";
-}
-
 template <typename Value>
 QByteArray SerializeRichNumberString(Value value) {
 	return SerializeString(Data::NumberToString(value));
@@ -675,18 +671,23 @@ QByteArray SerializeRichButtons(
 QByteArray SerializeRichCaption(
 		RichSerializeContext &context,
 		const Data::RichCaption &data) {
-	auto values = std::vector<std::pair<QByteArray, QByteArray>>();
-	{
-		context.json.nesting.push_back(Context::kObject);
-		const auto guard = gsl::finally([&] {
-			context.json.nesting.pop_back();
-		});
-		values.emplace_back("text", SerializeRichText(context, data.text));
-		values.emplace_back(
-			"credit",
-			SerializeRichText(context, data.credit));
-	}
-	return SerializeObject(context.json, values);
+	context.json.nesting.push_back(Context::kObject);
+	const auto guard = gsl::finally([&] {
+		context.json.nesting.pop_back();
+	});
+	const auto text = SerializeRichText(context, data.text);
+	const auto credit = SerializeRichText(context, data.credit);
+	const auto caption = details::JsonRichCaption{
+		.text = BorrowJsonBytes(text),
+		.credit = BorrowJsonBytes(credit),
+	};
+	auto result = QByteArray();
+	details::desktop_export_json_rich_caption(
+		&caption,
+		context.json.nesting.size() - 1,
+		WriteExportJson,
+		&result);
+	return result;
 }
 
 QByteArray SerializeRichBlock(
@@ -1035,7 +1036,12 @@ QByteArray SerializeRichBlock(
 		&& data.kind != Kind::Photo
 		&& data.kind != Kind::Video
 		&& data.kind != Kind::Audio
-		&& data.kind != Kind::File) {
+		&& data.kind != Kind::File
+		&& data.kind != Kind::Cover
+		&& data.kind != Kind::Collage
+		&& data.kind != Kind::Slideshow
+		&& data.kind != Kind::Map
+		&& data.kind != Kind::InputMap) {
 		values.emplace_back(
 			"type",
 			SerializeString(RichBlockKindToString(data.kind)));
@@ -1160,25 +1166,37 @@ QByteArray SerializeRichBlock(
 				&result);
 			return result;
 		}
-		case Kind::Cover:
-			Expects(data.blocks.size() == 1);
-			values.emplace_back(
-				"block",
-				SerializeRichBlock(context, data.blocks.front()));
-			break;
 		case Kind::Embed:
 			return SerializeRichEmbed(context, data);
 		case Kind::EmbedPost:
 			return SerializeRichEmbedPost(context, data);
+		case Kind::Cover:
 		case Kind::Collage:
-		case Kind::Slideshow:
-			values.emplace_back(
-				"items",
-				SerializeRichBlocks(context, data.blocks));
-			values.emplace_back(
-				"caption",
-				SerializeRichCaption(context, data.caption));
-			break;
+		case Kind::Slideshow: {
+			const auto cover = (data.kind == Kind::Cover);
+			if (cover) {
+				Expects(data.blocks.size() == 1);
+			}
+			const auto content = cover
+				? SerializeRichBlock(context, data.blocks.front())
+				: SerializeRichBlocks(context, data.blocks);
+			const auto caption = cover
+				? QByteArray()
+				: SerializeRichCaption(context, data.caption);
+			const auto block = details::JsonRichGalleryBlock{
+				.content = BorrowJsonBytes(content),
+				.caption = BorrowJsonBytes(caption),
+				.kind = std::uint8_t(
+					cover ? 0 : (data.kind == Kind::Collage) ? 1 : 2),
+			};
+			auto result = QByteArray();
+			details::desktop_export_json_rich_gallery_block(
+				&block,
+				context.json.nesting.size() - 1,
+				WriteExportJson,
+				&result);
+			return result;
+		}
 		case Kind::Channel:
 			values.emplace_back(
 				"channel",
@@ -1268,21 +1286,28 @@ QByteArray SerializeRichBlock(
 					data.relatedArticles));
 			break;
 		case Kind::Map:
-		case Kind::InputMap:
-			values.emplace_back(
-				"geo",
-				SerializeRichMapPoint(context, data.mapPoint));
-			values.emplace_back("zoom", Data::NumberToString(data.zoom));
-			values.emplace_back(
-				"width",
-				Data::NumberToString(data.mapWidth));
-			values.emplace_back(
-				"height",
-				Data::NumberToString(data.mapHeight));
-			values.emplace_back(
-				"caption",
-				SerializeRichCaption(context, data.caption));
-			break;
+		case Kind::InputMap: {
+			const auto geo = SerializeRichMapPoint(context, data.mapPoint);
+			const auto zoom = Data::NumberToString(data.zoom);
+			const auto width = Data::NumberToString(data.mapWidth);
+			const auto height = Data::NumberToString(data.mapHeight);
+			const auto caption = SerializeRichCaption(context, data.caption);
+			const auto block = details::JsonRichMapBlock{
+				.geo = BorrowJsonBytes(geo),
+				.zoom = BorrowJsonBytes(zoom),
+				.width = BorrowJsonBytes(width),
+				.height = BorrowJsonBytes(height),
+				.caption = BorrowJsonBytes(caption),
+				.input = (data.kind == Kind::InputMap),
+			};
+			auto result = QByteArray();
+			details::desktop_export_json_rich_map_block(
+				&block,
+				context.json.nesting.size() - 1,
+				WriteExportJson,
+				&result);
+			return result;
+		}
 		case Kind::ButtonRow:
 			values.emplace_back(
 				"alignment",
@@ -1318,20 +1343,23 @@ QByteArray SerializeRichMessage(
 		Context &context,
 		const Data::RichMessage &data) {
 	auto richContext = RichSerializeContext{ context, data };
-	auto values = std::vector<std::pair<QByteArray, QByteArray>>{
-		{ "rtl", SerializeRichBool(data.rtl) },
-		{ "part", SerializeRichBool(data.part) },
+	context.nesting.push_back(Context::kObject);
+	const auto guard = gsl::finally([&] {
+		context.nesting.pop_back();
+	});
+	const auto blocks = SerializeRichBlocks(richContext, data.blocks);
+	const auto message = details::JsonRichMessage{
+		.blocks = BorrowJsonBytes(blocks),
+		.rtl = data.rtl,
+		.part = data.part,
 	};
-	{
-		context.nesting.push_back(Context::kObject);
-		const auto guard = gsl::finally([&] {
-			context.nesting.pop_back();
-		});
-		values.emplace_back(
-			"blocks",
-			SerializeRichBlocks(richContext, data.blocks));
-	}
-	return SerializeObject(context, values);
+	auto result = QByteArray();
+	details::desktop_export_json_rich_message(
+		&message,
+		context.nesting.size() - 1,
+		WriteExportJson,
+		&result);
+	return result;
 }
 
 QByteArray SerializeMessage(
@@ -1675,16 +1703,29 @@ QByteArray SerializeMessage(
 		pushActor();
 		pushAction("joined_telegram");
 	}, [&](const ActionGeoProximityReached &data) {
-		pushAction("proximity_reached");
-		if (data.fromId) {
-			pushBare("from", wrapPeerName(data.fromId));
-			push("from_id", data.fromId);
-		}
-		if (data.toId) {
-			pushBare("to", wrapPeerName(data.toId));
-			push("to_id", data.toId);
-		}
-		push("distance", data.distance);
+		const auto from = data.fromId
+			? wrapPeerName(data.fromId)
+			: QByteArray();
+		const auto fromId = data.fromId
+			? wrapPeerId(data.fromId)
+			: QByteArray();
+		const auto to = data.toId
+			? wrapPeerName(data.toId)
+			: QByteArray();
+		const auto toId = data.toId
+			? wrapPeerId(data.toId)
+			: QByteArray();
+		const auto input = details::JsonGeoProximityReached{
+			.from = BorrowJsonBytes(from),
+			.fromId = BorrowJsonBytes(fromId),
+			.to = BorrowJsonBytes(to),
+			.toId = BorrowJsonBytes(toId),
+			.distance = data.distance,
+		};
+		details::desktop_export_json_geo_proximity_reached(
+			&input,
+			appendFields,
+			&values);
 	}, [&](const ActionPhoneNumberRequest &data) {
 		pushActor();
 		pushAction("requested_phone_number");
@@ -1762,13 +1803,21 @@ QByteArray SerializeMessage(
 		pushSpoiler(data.photo);
 	}, [&](const ActionRequestedPeer &data) {
 		pushActor();
-		pushAction("requested_peer");
-		push("button_id", data.buttonId);
-		auto values = std::vector<QByteArray>();
+		auto peers = std::vector<std::uint64_t>();
+		peers.reserve(data.peers.size());
 		for (const auto &one : data.peers) {
-			values.push_back(Data::NumberToString(one.value));
+			peers.push_back(one.value);
 		}
-		push("peers", SerializeArray(context, values));
+		const auto input = details::JsonRequestedPeer{
+			.peers = peers.data(),
+			.count = peers.size(),
+			.depth = context.nesting.size(),
+			.buttonId = data.buttonId,
+		};
+		details::desktop_export_json_requested_peer(
+			&input,
+			appendFields,
+			&values);
 	}, [&](const ActionGiftCode &data) {
 		const auto boostPeerId = data.boostPeerId
 			? wrapPeerId(data.boostPeerId)
