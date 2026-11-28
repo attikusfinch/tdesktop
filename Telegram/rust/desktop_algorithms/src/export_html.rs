@@ -18,6 +18,7 @@ mod lists;
 mod media;
 mod media_entries;
 mod membership;
+mod message_attribution;
 mod message_media;
 mod page_navigation;
 mod paid_posts;
@@ -26,8 +27,10 @@ mod polls;
 mod profile_media;
 mod reactions;
 mod references;
+mod rich_leaves;
 mod sessions;
 mod tables;
+mod text_entities;
 mod thumbnails;
 mod timed_actions;
 mod topic_actions;
@@ -55,23 +58,6 @@ unsafe fn borrowed<'a, T>(data: *const T, size: usize) -> &'a [T] {
         unsafe { slice::from_raw_parts(data, size) }
     }
 }
-
-#[repr(C)]
-pub struct Part {
-    text: Bytes,
-    prefix: Bytes,
-    target: Bytes,
-    after_target: Bytes,
-    suffix: Bytes,
-    target_type: u32,
-}
-
-// Keep in sync with HtmlRust::Target.
-const TARGET_TRUSTED: u32 = 0;
-const TARGET_PLAIN: u32 = 1;
-const TARGET_TEXT: u32 = 2;
-const TARGET_TEXT_TAIL: u32 = 3;
-const TARGET_SCRIPT_TAIL: u32 = 4;
 
 type Write = unsafe extern "C" fn(*mut c_void, *const u8, usize);
 
@@ -202,52 +188,6 @@ pub unsafe extern "C" fn tg_export_html_list(
             output.extend_from_slice(separator);
         }
         output.extend_from_slice(unsafe { value.read() });
-    }
-    unsafe { write(context, output.as_ptr(), output.len()) };
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn tg_export_html_text(
-    parts: *const Part,
-    count: usize,
-    context: *mut c_void,
-    write: Write,
-) {
-    let parts = unsafe { borrowed(parts, count) };
-    let mut output = Vec::new();
-    for part in parts {
-        let input = unsafe { part.text.read() };
-        let target = unsafe { part.target.read() };
-        output.extend_from_slice(unsafe { part.prefix.read() });
-        let text = match part.target_type {
-            TARGET_TEXT | TARGET_TEXT_TAIL | TARGET_SCRIPT_TAIL => escape(input),
-            _ => Cow::Borrowed(input),
-        };
-        match part.target_type {
-            TARGET_TRUSTED => output.extend_from_slice(target),
-            TARGET_PLAIN => append_escaped(&mut output, target),
-            TARGET_TEXT => output.extend_from_slice(&text),
-            TARGET_TEXT_TAIL => {
-                output.extend_from_slice(target);
-                output.extend_from_slice(text.get(1..).unwrap_or_default());
-            }
-            TARGET_SCRIPT_TAIL => {
-                output.extend_from_slice(b"&quot;");
-                append_escaped(&mut output, text.get(1..).unwrap_or_default());
-                output.extend_from_slice(b"&quot;");
-            }
-            _ => unreachable!("native HTML target type"),
-        }
-        output.extend_from_slice(unsafe { part.after_target.read() });
-        if matches!(
-            part.target_type,
-            TARGET_TEXT | TARGET_TEXT_TAIL | TARGET_SCRIPT_TAIL
-        ) {
-            output.extend_from_slice(&text);
-        } else {
-            append_escaped(&mut output, input);
-        }
-        output.extend_from_slice(unsafe { part.suffix.read() });
     }
     unsafe { write(context, output.as_ptr(), output.len()) };
 }

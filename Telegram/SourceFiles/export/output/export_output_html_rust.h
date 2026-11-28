@@ -29,24 +29,6 @@ struct Bytes {
 	}
 };
 
-enum class Target : std::uint32_t {
-	Trusted = 0,
-	Plain = 1,
-	Text = 2,
-	TextTail = 3,
-	ScriptTail = 4,
-};
-
-// Prefix, afterTarget and suffix are trusted markup. Text is plain bytes.
-struct Part {
-	Bytes text;
-	Bytes prefix;
-	Bytes target;
-	Bytes afterTarget;
-	Bytes suffix;
-	Target targetType = Target::Trusted;
-};
-
 struct Attribute {
 	Bytes name;
 	Bytes value;
@@ -787,6 +769,55 @@ struct TopicEditInput {
 	bool hasIcon;
 };
 
+struct MessageHeaderInput {
+	Bytes dateTitle;
+	Bytes timeText;
+	Bytes senderName;
+	Bytes escapedVia;
+	std::size_t depth;
+	bool showSender;
+};
+
+struct ForwardedHeaderInput {
+	Bytes senderName;
+	Bytes escapedVia;
+	Bytes dateTitle;
+	Bytes dateText;
+	std::size_t depth;
+};
+
+struct MessageReplyInput {
+	Bytes linkHtml;
+	std::size_t depth;
+	bool anotherChat;
+};
+
+struct TextEntityInput {
+	Bytes text;
+	Bytes href;
+	std::uint32_t kind = 0;
+	bool unavailableEmoji = false;
+};
+
+enum class RichLeafKind : std::uint8_t {
+	Fallback = 0,
+	Divider = 1,
+	Anchor = 2,
+	DisplayMath = 3,
+	InlineMath = 4,
+	InlineImage = 5,
+};
+
+struct RichLeafMarkup {
+	Bytes text;
+	Bytes fallbackKind;
+	std::size_t depth = 0;
+	std::uint64_t documentId = 0;
+	std::int32_t width = 0;
+	std::int32_t height = 0;
+	RichLeafKind kind = RichLeafKind::Fallback;
+};
+
 using Write = void (*)(void *, const char *, std::size_t);
 
 // All buffers are borrowed for the duration of the call. The sink consumes
@@ -1133,13 +1164,37 @@ void tg_export_html_topic_edit(
 	void *context,
 	Write write);
 
+void tg_export_html_message_header(
+	const MessageHeaderInput &input,
+	void *context,
+	Write write);
+
+void tg_export_html_forwarded_header(
+	const ForwardedHeaderInput &input,
+	void *context,
+	Write write);
+
+void tg_export_html_message_reply(
+	const MessageReplyInput &input,
+	void *context,
+	Write write);
+
+void tg_export_html_text_entities(
+	const TextEntityInput *parts,
+	std::size_t count,
+	Bytes domain,
+	void *context,
+	Write write);
+
+void tg_export_html_rich_leaf(
+	const RichLeafMarkup &input,
+	void *context,
+	Write write);
+
 void tg_export_html_escape(
 	Bytes value, bool linkify, void *context, Write write);
 void tg_export_html_list(
 	const Bytes *values, std::size_t count, void *context, Write write);
-void tg_export_html_text(
-	const Part *parts, std::size_t count, void *context, Write write);
-
 void tg_export_html_open_tag(
 	Bytes name,
 	const Attribute *attributes,
