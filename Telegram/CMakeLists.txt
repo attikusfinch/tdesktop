@@ -1303,6 +1303,7 @@ PRIVATE
     history/view/history_view_read_metrics_tracker.h
     history/view/history_view_reply.cpp
     history/view/history_view_reply.h
+    history/view/reply_preview_bridge.h
     history/view/history_view_reply_button.cpp
     history/view/history_view_reply_button.h
     history/view/history_view_requests_bar.cpp
