@@ -1,4 +1,5 @@
 mod articles;
+mod attribution;
 mod bot_permissions;
 mod buttons;
 mod checklist_actions;
@@ -10,6 +11,7 @@ mod gift_actions;
 mod gift_offers;
 mod giveaways;
 mod keyboards;
+mod list_entries;
 mod lists;
 mod media;
 mod media_entries;
@@ -256,6 +258,23 @@ fn append_close_tag(output: &mut Vec<u8>, tag: &[u8], depth: usize) {
     output.push(b'\n');
     output.resize(output.len() + depth, b' ');
     output.extend_from_slice(tag);
+}
+
+fn open_div(output: &mut Vec<u8>, class: &[u8], depth: usize) {
+    append_open_tag(
+        output,
+        b"div",
+        [(b"class".as_slice(), class)],
+        depth,
+        true,
+        false,
+    );
+}
+
+fn text_div(output: &mut Vec<u8>, class: &[u8], text: &[u8], depth: usize) {
+    open_div(output, class, depth);
+    append_escaped(output, text);
+    append_close_tag(output, b"</div>\n", depth);
 }
 
 fn append_open_tag<'a>(

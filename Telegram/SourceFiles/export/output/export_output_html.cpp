@@ -1521,28 +1521,12 @@ QByteArray RichHtmlRenderer::renderCaption(
 		const Data::RichCaption &caption) {
 	const auto text = renderText(caption.text);
 	const auto credit = renderText(caption.credit);
-	if (text.isEmpty() && credit.isEmpty()) {
-		return QByteArray();
-	}
-	auto result = _context.pushTag("figcaption", {
-		{ "class", "rich_media_caption" },
-		{ "dir", "auto" },
-	});
-	if (!text.isEmpty()) {
-		result += _context.pushTag("div", {
-			{ "class", "rich_caption_text" },
-		});
-		result += text;
-		result += _context.popTag();
-	}
-	if (!credit.isEmpty()) {
-		result += _context.pushTag("cite", {
-			{ "class", "rich_caption_credit" },
-		});
-		result += credit;
-		result += _context.popTag();
-	}
-	result += _context.popTag();
+	auto result = QByteArray();
+	HtmlRust::tg_export_html_rich_caption({
+		text,
+		credit,
+		std::size_t(_context.indent().size()),
+	}, &result, WriteHtmlBytes);
 	return result;
 }
 
@@ -1552,39 +1536,14 @@ QByteArray RichHtmlRenderer::renderSourceMeta(
 	if (source.isEmpty()) {
 		return QByteArray();
 	}
-	const auto containerClass = [kind] {
-		switch (kind) {
-		case RichSourceMetaKind::Source:
-			return QByteArray("rich_source_meta");
-		case RichSourceMetaKind::EmbedPost:
-			return QByteArray("rich_embed_post_meta");
-		}
-		Unexpected("Kind in RichHtmlRenderer::renderSourceMeta.");
-	}();
-	auto result = _context.pushTag("div", {
-		{ "class", containerClass },
-	});
 	const auto href = SafeHttpHref(source);
-	if (href && !_linkActive) {
-		result += _context.pushTag("a", {
-			{ "class", "rich_source_link" },
-			{ "href", *href },
-			{ "inline", QByteArray() },
-		});
-		const auto previous = _linkActive;
-		_linkActive = true;
-		const auto guard = gsl::finally([&] { _linkActive = previous; });
-		result += SerializeString(source);
-		result += _context.popTag();
-	} else {
-		result += _context.pushTag("span", {
-			{ "class", "rich_source_text" },
-			{ "inline", QByteArray() },
-		});
-		result += SerializeString(source);
-		result += _context.popTag();
-	}
-	result += _context.popTag();
+	auto result = QByteArray();
+	HtmlRust::tg_export_html_source_attribution({
+		source,
+		(href && !_linkActive) ? HtmlRust::Bytes(*href) : HtmlRust::Bytes(),
+		std::size_t(_context.indent().size()),
+		kind == RichSourceMetaKind::EmbedPost,
+	}, &result, WriteHtmlBytes);
 	return result;
 }
 
@@ -3531,28 +3490,19 @@ QByteArray HtmlWriter::Wrap::pushGenericListEntry(
 	result.append(pushDiv("pull_left userpic_wrap"));
 	result.append(pushUserpic(userpic));
 	result.append(popTag());
-	result.append(pushDiv("body"));
-	if (!info.isEmpty()) {
-		result.append(pushDiv("pull_right info details"));
-		result.append(SerializeString(info));
-		result.append(popTag());
-	}
-	if (!name.isEmpty()) {
-		result.append(pushDiv("name bold"));
-		result.append(SerializeString(name));
-		result.append(popTag());
-	}
-	if (!subname.isEmpty()) {
-		result.append(pushDiv("subname bold"));
-		result.append(SerializeString(subname));
-		result.append(popTag());
-	}
-	for (const auto &detail : details) {
-		result.append(pushDiv("details_entry details"));
-		result.append(SerializeString(detail));
-		result.append(popTag());
-	}
-	result.append(popTag());
+	const auto spans = std::vector<HtmlRust::Bytes>(
+		details.begin(),
+		details.end());
+	auto body = QByteArray();
+	HtmlRust::tg_export_html_generic_list_entry_body({
+		info,
+		name,
+		subname,
+		spans.data(),
+		spans.size(),
+		std::size_t(indent().size()),
+	}, &body, WriteHtmlBytes);
+	result.append(body);
 	result.append(popTag());
 	return result;
 }
@@ -3598,17 +3548,14 @@ QByteArray HtmlWriter::Wrap::pushSection(
 		const QByteArray &type,
 		int count,
 		const QString &link) {
-	auto result = pushTag("a", {
-		{ "class", "section block_link " + type },
-		{ "href", link.toUtf8() + "#allow_back" },
-	});
-	result.append(pushDiv("counter details"));
-	result.append(Data::NumberToString(count));
-	result.append(popTag());
-	result.append(pushDiv("label bold"));
-	result.append(SerializeString(header));
-	result.append(popTag());
-	result.append(popTag());
+	auto result = QByteArray();
+	HtmlRust::tg_export_html_summary_section({
+		header,
+		type,
+		link.toUtf8(),
+		std::size_t(indent().size()),
+		count,
+	}, &result, WriteHtmlBytes);
 	return result;
 }
 

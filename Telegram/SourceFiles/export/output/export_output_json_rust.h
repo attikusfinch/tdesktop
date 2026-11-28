@@ -662,6 +662,30 @@ struct JsonGeoProximityReached {
 	std::int32_t distance;
 };
 
+enum class JsonProseBlockKind : std::uint8_t {
+	Heading = 0,
+	Paragraph = 1,
+	Footer = 2,
+	Thinking = 3,
+	AuthorDate = 4,
+	Code = 5,
+	Divider = 6,
+	Anchor = 7,
+	Math = 8,
+	Channel = 9,
+	RelatedArticles = 10,
+	ButtonRow = 11,
+	Unsupported = 12,
+	Unknown = 13,
+};
+
+struct JsonProseBlock {
+	JsonBytes first;
+	JsonBytes second;
+	JsonBytes third;
+	JsonProseBlockKind kind;
+};
+
 struct JsonRichNode {
 	JsonBytes text;
 	JsonBytes additional;
@@ -701,12 +725,6 @@ void desktop_export_json_text(
 	std::size_t count,
 	std::size_t depth,
 	std::uint8_t serializeToObjects,
-	JsonWrite write,
-	void *context);
-void desktop_export_json_rich_object(
-	const JsonRichField *fields,
-	std::size_t count,
-	std::size_t depth,
 	JsonWrite write,
 	void *context);
 void desktop_export_json_rich_text(
@@ -1091,6 +1109,11 @@ void desktop_export_json_requested_peer(
 void desktop_export_json_geo_proximity_reached(
 	const JsonGeoProximityReached *input,
 	JsonWriteFields write,
+	void *context);
+void desktop_export_json_prose_block(
+	const JsonProseBlock *block,
+	std::size_t depth,
+	JsonWrite write,
 	void *context);
 void desktop_export_json_item_start(
 	const JsonBytes *key,

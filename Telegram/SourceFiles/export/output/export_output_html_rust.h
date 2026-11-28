@@ -702,6 +702,36 @@ struct StoryEntryRow {
 	bool hasImage;
 };
 
+struct GenericListEntryBody {
+	Bytes info;
+	Bytes name;
+	Bytes subname;
+	const Bytes *details;
+	std::size_t detailCount;
+	std::size_t depth;
+};
+
+struct SummarySection {
+	Bytes label;
+	Bytes sectionType;
+	Bytes link;
+	std::size_t depth;
+	std::int32_t count;
+};
+
+struct RichCaptionMarkup {
+	Bytes text;
+	Bytes credit;
+	std::size_t depth = 0;
+};
+
+struct RichSourceAttribution {
+	Bytes source;
+	Bytes href;
+	std::size_t depth = 0;
+	bool embedPost = false;
+};
+
 using Write = void (*)(void *, const char *, std::size_t);
 
 // All buffers are borrowed for the duration of the call. The sink consumes
@@ -989,6 +1019,26 @@ void tg_export_html_story_entry_row(
 
 void tg_export_html_audio_entry_row(
 	const MediaEntryRow &input,
+	void *context,
+	Write write);
+
+void tg_export_html_generic_list_entry_body(
+	const GenericListEntryBody &input,
+	void *context,
+	Write write);
+
+void tg_export_html_summary_section(
+	const SummarySection &input,
+	void *context,
+	Write write);
+
+void tg_export_html_rich_caption(
+	const RichCaptionMarkup &input,
+	void *context,
+	Write write);
+
+void tg_export_html_source_attribution(
+	const RichSourceAttribution &input,
 	void *context,
 	Write write);
 
