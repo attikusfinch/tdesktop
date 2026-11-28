@@ -138,6 +138,64 @@ struct JsonTodoItem {
 	std::int32_t id;
 };
 
+struct JsonSession {
+	JsonBytes lastActiveDate;
+	JsonBytes ip;
+	JsonBytes country;
+	JsonBytes region;
+	JsonBytes applicationName;
+	JsonBytes applicationVersion;
+	JsonBytes deviceModel;
+	JsonBytes platform;
+	JsonBytes systemVersion;
+	JsonBytes createdDate;
+	std::int64_t lastActive;
+	std::int64_t created;
+};
+
+struct JsonWebSession {
+	JsonBytes lastActiveDate;
+	JsonBytes ip;
+	JsonBytes region;
+	JsonBytes botUsername;
+	JsonBytes domain;
+	JsonBytes browser;
+	JsonBytes platform;
+	JsonBytes createdDate;
+	std::int64_t lastActive;
+	std::int64_t created;
+};
+
+struct JsonSavedContact {
+	JsonBytes userId;
+	JsonBytes firstName;
+	JsonBytes lastName;
+	JsonBytes phoneNumber;
+	JsonBytes date;
+	JsonBytes dateUnixtime;
+	std::uint8_t hasDetails;
+};
+
+struct JsonFrequentContact {
+	JsonBytes id;
+	JsonBytes category;
+	JsonBytes peerType;
+	JsonBytes name;
+	JsonBytes rating;
+};
+
+struct JsonOtherDataToken {
+	JsonBytes key;
+	JsonBytes value;
+	std::uint8_t kind;
+};
+
+struct JsonOtherDataState {
+	std::size_t depth;
+	std::uint8_t started;
+	std::uint8_t hadItem;
+};
+
 struct JsonRichNode {
 	JsonBytes text;
 	JsonBytes additional;
@@ -261,6 +319,38 @@ void desktop_export_json_todo_completion_ids(
 	std::size_t count,
 	JsonWrite write,
 	void *context);
+void desktop_export_json_sessions(
+	const JsonSession *items,
+	std::size_t count,
+	std::size_t depth,
+	JsonWrite write,
+	void *context);
+
+void desktop_export_json_web_sessions(
+	const JsonWebSession *items,
+	std::size_t count,
+	std::size_t depth,
+	JsonWrite write,
+	void *context);
+void desktop_export_json_saved_contacts(
+	const JsonSavedContact *contacts,
+	std::size_t count,
+	std::size_t depth,
+	JsonWrite write,
+	void *context);
+
+void desktop_export_json_frequent_contacts(
+	const JsonFrequentContact *contacts,
+	std::size_t count,
+	std::size_t depth,
+	JsonWrite write,
+	void *context);
+void desktop_export_json_other_data_batch(
+	const JsonOtherDataToken *tokens,
+	std::size_t count,
+	JsonOtherDataState *state,
+	JsonWrite write,
+	void *context) noexcept;
 void desktop_export_json_item_start(
 	const JsonBytes *key,
 	std::size_t depth,
