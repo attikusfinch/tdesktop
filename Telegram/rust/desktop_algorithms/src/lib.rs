@@ -5,6 +5,7 @@ mod audio_waveform;
 mod auto_download;
 mod birthday;
 mod blocked_peers;
+mod bottom_info;
 mod business_hours;
 mod chat_filters;
 mod chat_invite;
