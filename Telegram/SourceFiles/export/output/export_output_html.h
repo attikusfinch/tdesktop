@@ -19,13 +19,16 @@ struct ArticleInput;
 struct ArticlePlan;
 struct ButtonInput;
 struct Bytes;
+struct ChannelReferenceInput;
 struct EmbedCard;
 struct EmbedInput;
 struct EmbedPlan;
 struct EmbedPostInput;
 struct ListInput;
 struct ListItemInput;
+struct MapReferenceInput;
 struct ProseBlock;
+struct ReferencePlan;
 struct RichLinkMarkup;
 struct RichFigure;
 } // namespace HtmlRust
@@ -64,6 +67,17 @@ public:
 		HtmlRust::ArticlePlan &plan,
 		QByteArray &afterCard,
 		QByteArray &status);
+	[[nodiscard]] QByteArray pushChannelReference(
+		const HtmlRust::ChannelReferenceInput &input,
+		HtmlRust::ReferencePlan &plan,
+		QByteArray &status);
+	[[nodiscard]] QByteArray pushMapReference(
+		const HtmlRust::MapReferenceInput &input,
+		const QByteArray &kind,
+		HtmlRust::ReferencePlan &plan,
+		QByteArray &status,
+		QByteArray &target);
+	[[nodiscard]] QByteArray withGiveawayBody(Fn<QByteArray()> callback);
 	[[nodiscard]] QByteArray popTag();
 	[[nodiscard]] QByteArray indent() const;
 	[[nodiscard]] bool empty() const;

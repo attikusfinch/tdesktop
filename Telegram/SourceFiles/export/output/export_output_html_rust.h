@@ -107,13 +107,6 @@ struct PollCard {
 	bool showTotal;
 };
 
-struct GiveawayTags {
-	Bytes title;
-	Bytes titleClose;
-	Bytes body;
-	Bytes bodyClose;
-};
-
 struct GiveawayStartInput {
 	std::uint64_t credits;
 	std::int32_t quantity;
@@ -278,7 +271,6 @@ struct MapReferenceInput {
 };
 
 struct ReferencePlan {
-	Attribute attributes[6];
 	Bytes title;
 	Bytes classes;
 };
@@ -993,13 +985,13 @@ void tg_export_html_poll_card(
 	Write write);
 
 void tg_export_html_giveaway_start(
-	const GiveawayTags &tags,
+	std::size_t depth,
 	const GiveawayStartInput &input,
 	void *context,
 	Write write);
 
 void tg_export_html_giveaway_results(
-	const GiveawayTags &tags,
+	std::size_t depth,
 	const GiveawayResultsInput &input,
 	void *context,
 	Write write);
@@ -1030,18 +1022,23 @@ DocumentMediaPlan tg_export_html_plan_document_media(
 
 CallMediaPlan tg_export_html_plan_call_media(CallMediaInput input);
 
-void tg_export_html_plan_channel_reference(
+void tg_export_html_open_channel_reference(
 	const ChannelReferenceInput &input,
 	ReferencePlan &plan,
+	std::size_t depth,
+	void *markupContext,
 	void *statusContext,
-	void (*write)(void *, const char *, std::size_t));
+	Write write);
 
-void tg_export_html_plan_map_reference(
+void tg_export_html_open_map_reference(
 	const MapReferenceInput &input,
+	Bytes kind,
 	ReferencePlan &plan,
+	std::size_t depth,
+	void *markupContext,
 	void *statusContext,
 	void *targetContext,
-	void (*write)(void *, const char *, std::size_t));
+	Write write);
 
 void tg_export_html_saved_contact_entries(
 	const SavedContactInput *rows,

@@ -1,4 +1,4 @@
-use super::{Attribute, Bytes, Write};
+use super::{append_open_tag, Bytes, Write};
 use std::ffi::c_void;
 
 #[repr(C)]
@@ -29,7 +29,6 @@ pub struct MapReferenceInput {
 
 #[repr(C)]
 pub struct ReferencePlan {
-    attributes: [Attribute; 6],
     title: Bytes,
     classes: Bytes,
 }
@@ -41,11 +40,25 @@ fn bytes(value: &[u8]) -> Bytes {
     }
 }
 
-fn attribute(name: &[u8], value: &[u8]) -> Attribute {
-    Attribute {
-        name: bytes(name),
-        value: bytes(value),
-    }
+fn open_reference<'a>(
+    tag: &[u8],
+    attributes: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
+    depth: usize,
+    context: *mut c_void,
+    write: Write,
+) {
+    let mut output = Vec::new();
+    append_open_tag(
+        &mut output,
+        tag,
+        attributes
+            .into_iter()
+            .filter(|(_, value)| !value.is_empty()),
+        depth,
+        true,
+        false,
+    );
+    unsafe { write(context, output.as_ptr(), output.len()) };
 }
 
 fn flag(value: bool) -> &'static [u8] {
@@ -57,9 +70,11 @@ fn flag(value: bool) -> &'static [u8] {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn tg_export_html_plan_channel_reference(
+pub unsafe extern "C" fn tg_export_html_open_channel_reference(
     input: &ChannelReferenceInput,
     plan: &mut ReferencePlan,
+    depth: usize,
+    markup_context: *mut c_void,
     status_context: *mut c_void,
     write: Write,
 ) {
@@ -75,14 +90,6 @@ pub unsafe extern "C" fn tg_export_html_plan_channel_reference(
     };
     let title = unsafe { input.title.read() };
     *plan = ReferencePlan {
-        attributes: [
-            attribute(b"data-channel-source", source),
-            attribute(b"data-channel-id", unsafe { input.id.read() }),
-            attribute(b"data-broadcast", flag(input.broadcast)),
-            attribute(b"data-megagroup", flag(input.megagroup)),
-            attribute(b"data-monoforum", flag(input.monoforum)),
-            attribute(b"data-access-hash", unsafe { input.access_hash.read() }),
-        ],
         title: bytes(if title.is_empty() { b"Channel" } else { title }),
         classes: bytes(b"media_contact"),
     };
@@ -95,12 +102,34 @@ pub unsafe extern "C" fn tg_export_html_plan_channel_reference(
         joined.as_slice()
     };
     unsafe { write(status_context, status.as_ptr(), status.len()) };
+    open_reference(
+        b"section",
+        [
+            (
+                b"class".as_slice(),
+                b"rich_block rich_reference_block".as_slice(),
+            ),
+            (b"data-access-hash", unsafe { input.access_hash.read() }),
+            (b"data-broadcast", flag(input.broadcast)),
+            (b"data-channel-id", unsafe { input.id.read() }),
+            (b"data-channel-source", source),
+            (b"data-megagroup", flag(input.megagroup)),
+            (b"data-monoforum", flag(input.monoforum)),
+            (b"data-rich-kind", b"channel"),
+        ],
+        depth,
+        markup_context,
+        write,
+    );
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn tg_export_html_plan_map_reference(
+pub unsafe extern "C" fn tg_export_html_open_map_reference(
     input: &MapReferenceInput,
+    kind: Bytes,
     plan: &mut ReferencePlan,
+    depth: usize,
+    markup_context: *mut c_void,
     status_context: *mut c_void,
     target_context: *mut c_void,
     write: Write,
@@ -113,16 +142,6 @@ pub unsafe extern "C" fn tg_export_html_plan_map_reference(
         _ => unreachable!(),
     };
     *plan = ReferencePlan {
-        attributes: [
-            attribute(b"data-point-source", source),
-            attribute(b"data-zoom", unsafe { input.zoom.read() }),
-            attribute(b"data-source-width", unsafe { input.width.read() }),
-            attribute(b"data-source-height", unsafe { input.height.read() }),
-            attribute(b"data-access-hash", unsafe { input.access_hash.read() }),
-            attribute(b"data-accuracy-radius", unsafe {
-                input.accuracy_radius.read()
-            }),
-        ],
         title: bytes(b"Location"),
         classes: bytes(b"media_location"),
     };
@@ -139,4 +158,25 @@ pub unsafe extern "C" fn tg_export_html_plan_map_reference(
             write(target_context, target.as_ptr(), target.len());
         }
     }
+    open_reference(
+        b"figure",
+        [
+            (
+                b"class".as_slice(),
+                b"rich_block rich_reference_block".as_slice(),
+            ),
+            (b"data-access-hash", unsafe { input.access_hash.read() }),
+            (b"data-accuracy-radius", unsafe {
+                input.accuracy_radius.read()
+            }),
+            (b"data-point-source", source),
+            (b"data-rich-kind", unsafe { kind.read() }),
+            (b"data-source-height", unsafe { input.height.read() }),
+            (b"data-source-width", unsafe { input.width.read() }),
+            (b"data-zoom", unsafe { input.zoom.read() }),
+        ],
+        depth,
+        markup_context,
+        write,
+    );
 }

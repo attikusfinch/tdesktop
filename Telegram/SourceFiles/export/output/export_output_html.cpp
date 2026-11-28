@@ -561,6 +561,49 @@ QByteArray HtmlContext::pushRelatedArticle(
 	return result;
 }
 
+QByteArray HtmlContext::pushChannelReference(
+		const HtmlRust::ChannelReferenceInput &input,
+		HtmlRust::ReferencePlan &plan,
+		QByteArray &status) {
+	auto result = QByteArray();
+	HtmlRust::tg_export_html_open_channel_reference(
+		input,
+		plan,
+		_tags.size(),
+		&result,
+		&status,
+		WriteHtmlBytes);
+	_tags.push_back({ "section" });
+	return result;
+}
+
+QByteArray HtmlContext::pushMapReference(
+		const HtmlRust::MapReferenceInput &input,
+		const QByteArray &kind,
+		HtmlRust::ReferencePlan &plan,
+		QByteArray &status,
+		QByteArray &target) {
+	auto result = QByteArray();
+	HtmlRust::tg_export_html_open_map_reference(
+		input,
+		kind,
+		plan,
+		_tags.size(),
+		&result,
+		&status,
+		&target,
+		WriteHtmlBytes);
+	_tags.push_back({ "figure" });
+	return result;
+}
+
+QByteArray HtmlContext::withGiveawayBody(Fn<QByteArray()> callback) {
+	const auto depth = _tags.size();
+	_tags.insert(_tags.end(), 3, Tag{ "div" });
+	const auto guard = gsl::finally([&] { _tags.resize(depth); });
+	return callback();
+}
+
 QByteArray HtmlContext::popTag() {
 	Expects(!_tags.empty());
 
@@ -790,20 +833,6 @@ std::map<QByteArray, QByteArray> RichBlockAttributes(
 		{ "class", QByteArray("rich_block ") + classes },
 		{ "data-rich-kind", kind },
 	};
-}
-
-std::map<QByteArray, QByteArray> RichReferenceAttributes(
-		const QByteArray &kind,
-		const HtmlRust::ReferencePlan &plan) {
-	auto attributes = RichBlockAttributes("rich_reference_block", kind);
-	for (const auto &attribute : plan.attributes) {
-		if (attribute.value.size) {
-			attributes.emplace(
-				QByteArray(attribute.name.data, qsizetype(attribute.name.size)),
-				QByteArray(attribute.value.data, qsizetype(attribute.value.size)));
-		}
-	}
-	return attributes;
 }
 
 QByteArray RichBoolAttribute(bool value) {
@@ -1882,7 +1911,7 @@ QByteArray RichHtmlRenderer::renderChannel(
 		: QByteArray();
 	auto media = MediaData();
 	auto plan = HtmlRust::ReferencePlan();
-	HtmlRust::tg_export_html_plan_channel_reference({
+	auto result = _context.pushChannelReference({
 		.title = channel.title ? HtmlRust::Bytes(*channel.title) : HtmlRust::Bytes(),
 		.username = channel.username
 			? HtmlRust::Bytes(*channel.username)
@@ -1893,10 +1922,7 @@ QByteArray RichHtmlRenderer::renderChannel(
 		.broadcast = channel.broadcast,
 		.megagroup = channel.megagroup,
 		.monoforum = channel.monoforum,
-	}, plan, &media.status, WriteHtmlBytes);
-	auto result = _context.pushTag(
-		"section",
-		RichReferenceAttributes("channel", plan));
+	}, plan, media.status);
 	media.title = QByteArray(plan.title.data, qsizetype(plan.title.size));
 	media.classes = QByteArray(plan.classes.data, qsizetype(plan.classes.size));
 	if (channel.username
@@ -1932,7 +1958,7 @@ QByteArray RichHtmlRenderer::renderMap(
 	auto media = MediaData();
 	auto target = QByteArray();
 	auto plan = HtmlRust::ReferencePlan();
-	HtmlRust::tg_export_html_plan_map_reference({
+	auto result = _context.pushMapReference({
 		.latitudeText = latitude,
 		.longitudeText = longitude,
 		.zoom = zoom,
@@ -1943,10 +1969,7 @@ QByteArray RichHtmlRenderer::renderMap(
 		.latitude = point.latitude,
 		.longitude = point.longitude,
 		.source = static_cast<std::uint8_t>(point.source),
-	}, plan, &media.status, &target, WriteHtmlBytes);
-	auto result = _context.pushTag(
-		"figure",
-		RichReferenceAttributes(kind, plan));
+	}, kind, plan, media.status, target);
 	media.title = QByteArray(plan.title.data, qsizetype(plan.title.size));
 	media.classes = QByteArray(plan.classes.data, qsizetype(plan.classes.size));
 	if (!target.isEmpty()) {
@@ -4678,14 +4701,6 @@ QByteArray HtmlWriter::Wrap::pushTodoList(
 QByteArray HtmlWriter::Wrap::pushGiveaway(
 		const PeersMap &peers,
 		const Data::GiveawayStart &data) {
-	auto result = pushDiv("media_wrap clearfix");
-	result.append(pushDiv("media_giveaway"));
-
-	const auto title = pushDiv("section_title bold");
-	const auto titleClose = popTag();
-	const auto body = pushDiv("section_body");
-	const auto bodyClose = popTag();
-
 	auto anyChannel = false;
 	auto anyGroup = false;
 	for (const auto &channel : data.channels) {
@@ -4710,9 +4725,9 @@ QByteArray HtmlWriter::Wrap::pushGiveaway(
 		countries.begin(), countries.end());
 	const auto additionalPrize = data.additionalPrize.toUtf8();
 	const auto date = Data::FormatDateTime(data.untilDate);
-	auto sections = QByteArray();
+	auto result = QByteArray();
 	HtmlRust::tg_export_html_giveaway_start(
-		{ title, titleClose, body, bodyClose },
+		std::size_t(indent().size()),
 		{
 			data.credits,
 			data.quantity,
@@ -4726,11 +4741,8 @@ QByteArray HtmlWriter::Wrap::pushGiveaway(
 			spans.data(),
 			spans.size(),
 		},
-		&sections,
+		&result,
 		WriteHtmlBytes);
-	result.append(sections);
-	result.append(popTag());
-	result.append(popTag());
 	return result;
 }
 
@@ -4738,14 +4750,10 @@ QByteArray HtmlWriter::Wrap::pushGiveaway(
 		const PeersMap &peers,
 		const Data::GiveawayResults &data,
 		Fn<QByteArray(int messageId, QByteArray text)> wrapMessageLink) {
-	auto result = pushDiv("media_wrap clearfix");
-	result.append(pushDiv("media_giveaway"));
-
-	const auto title = pushDiv("section_title bold");
-	const auto titleClose = popTag();
-	const auto body = pushDiv("section_body");
-	const auto link = wrapMessageLink(data.launchId, "Giveaway");
-	const auto bodyClose = popTag();
+	const auto depth = std::size_t(indent().size());
+	const auto link = _context.withGiveawayBody([&] {
+		return wrapMessageLink(data.launchId, "Giveaway");
+	});
 
 	auto winners = std::vector<QByteArray>();
 	winners.reserve(data.winners.size());
@@ -4754,9 +4762,9 @@ QByteArray HtmlWriter::Wrap::pushGiveaway(
 	}
 	const auto spans = std::vector<HtmlRust::Bytes>(
 		winners.begin(), winners.end());
-	auto sections = QByteArray();
+	auto result = QByteArray();
 	HtmlRust::tg_export_html_giveaway_results(
-		{ title, titleClose, body, bodyClose },
+		depth,
 		{
 			data.credits,
 			data.winnersCount,
@@ -4765,11 +4773,8 @@ QByteArray HtmlWriter::Wrap::pushGiveaway(
 			spans.data(),
 			spans.size(),
 		},
-		&sections,
+		&result,
 		WriteHtmlBytes);
-	result.append(sections);
-	result.append(popTag());
-	result.append(popTag());
 	return result;
 }
 
