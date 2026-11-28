@@ -9,11 +9,16 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "ui/chat/attach/attach_bot_webview.h"
 
+#include <memory>
+
 namespace Main {
 class Session;
 } // namespace Main
 
 namespace InlineBots {
+namespace Rust {
+struct StorageState;
+} // namespace Rust
 
 class Storage final {
 public:
@@ -27,25 +32,17 @@ public:
 	void clear(PeerId botId);
 
 private:
-	struct Entry {
-		QString key;
-		QString value;
+	struct StateDeleter {
+		void operator()(Rust::StorageState *state) const;
 	};
-	struct List {
-		base::flat_map<uint64, std::vector<Entry>> data;
-		int keysCount = 0;
-		int totalSize = 0;
-	};
+	using State = std::unique_ptr<Rust::StorageState, StateDeleter>;
 
 	void saveToDisk(PeerId botId);
 	void readFromDisk(PeerId botId);
 
-	[[nodiscard]] static QByteArray Serialize(const List &list);
-	[[nodiscard]] static List Deserialize(const QByteArray &serialized);
-
 	const not_null<Main::Session*> _session;
 
-	base::flat_map<PeerId, List> _lists;
+	base::flat_map<PeerId, State> _lists;
 
 };
 

@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "inline_bots/inline_bot_downloads.h"
 
+#include "inline_bots/inline_bot_storage_rust.h"
+
 #include "base/weak_qptr.h"
 #include "core/file_utilities.h"
 #include "data/data_document.h"
@@ -15,7 +17,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "lang/lang_keys.h"
 #include "main/main_session.h"
 #include "storage/file_download_web.h"
-#include "storage/serialize_common.h"
 #include "storage/storage_account.h"
 #include "ui/chat/attach/attach_bot_downloads.h"
 #include "ui/layers/generic_box.h"
@@ -24,8 +25,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "styles/style_chat.h"
 
-#include <QtCore/QBuffer>
 #include <QtCore/QDataStream>
+#include <QtCore/QIODevice>
 
 #include "base/call_delayed.h"
 
@@ -194,33 +195,20 @@ void Downloads::applyProgress(
 		int64 ready) {
 	auto &progress = _progressView[botId];
 	auto current = progress.current();
-	auto subtract = int64(0);
-	if (current.ready == current.total) {
-		subtract = current.ready;
-	}
-	if (entry.total != total) {
-		const auto delta = total - entry.total;
-		entry.total = total;
-		current.total += delta;
-	}
-	if (entry.ready != ready) {
-		const auto delta = ready - entry.ready;
-		entry.ready = ready;
-		current.ready += delta;
-	}
-	if (subtract > 0
-		&& current.ready >= subtract
-		&& current.total >= subtract) {
-		current.ready -= subtract;
-		current.total -= subtract;
-	}
-	if (entry.loading || current.ready < current.total) {
-		current.loading = 1;
-	} else {
-		current.loading = 0;
-	}
-
-	if (total > 0 && total == ready) {
+	const auto next = Rust::tdesktop_inline_download_progress(
+		current.total,
+		current.ready,
+		entry.total,
+		entry.ready,
+		uint64(total),
+		uint64(ready),
+		entry.loading);
+	entry.total = total;
+	entry.ready = ready;
+	current.total = next.total;
+	current.ready = next.ready;
+	current.loading = next.loading;
+	if (next.persist) {
 		write();
 	}
 
@@ -342,40 +330,31 @@ void Downloads::read() {
 }
 
 void Downloads::write() {
-	auto size = sizeof(quint32) // version
-		+ sizeof(quint32); // lists count
-
+	auto bots = std::vector<Rust::DownloadBot>();
+	auto entries = std::vector<Rust::Download>();
+	bots.reserve(_lists.size());
 	for (const auto &[botId, list] : _lists) {
-		size += sizeof(quint64) // botId
-			+ sizeof(quint32); // list count
+		bots.push_back({
+			.id = SerializePeerId(botId),
+			.count = list.list.size(),
+		});
 		for (const auto &entry : list.list) {
-			if (entry.total > 0 && entry.ready == entry.total) {
-				size += Serialize::stringSize(entry.url)
-					+ Serialize::stringSize(entry.path)
-					+ sizeof(quint64); // size
-			}
+			entries.push_back({
+				.url = Rust::ToUtf16(entry.url),
+				.path = Rust::ToUtf16(entry.path),
+				.total = entry.total,
+				.ready = entry.ready,
+			});
 		}
 	}
-
 	auto bytes = QByteArray();
-	bytes.reserve(size);
-	auto buffer = QBuffer(&bytes);
-	buffer.open(QIODevice::WriteOnly);
-	auto stream = QDataStream(&buffer);
-	stream.setVersion(QDataStream::Qt_5_1);
-
-	stream << quint32(kDownloadsVersion) << quint32(_lists.size());
-
-	for (const auto &[botId, list] : _lists) {
-		stream << SerializePeerId(botId) << quint32(list.list.size());
-		for (const auto &entry : list.list) {
-			if (entry.total > 0 && entry.ready == entry.total) {
-				stream << entry.url << entry.path << entry.total;
-			}
-		}
-	}
-	buffer.close();
-
+	Rust::tdesktop_inline_downloads_serialize(
+		bots.data(),
+		bots.size(),
+		entries.data(),
+		entries.size(),
+		&bytes,
+		Rust::SaveBytes);
 	_session->local().writeInlineBotsDownloads(bytes);
 }
 

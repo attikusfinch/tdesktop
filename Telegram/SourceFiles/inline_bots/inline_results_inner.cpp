@@ -20,6 +20,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "history/history.h"
 #include "inline_bots/bot_attach_web_view.h"
 #include "inline_bots/inline_bot_layout_item.h"
+#include "inline_bots/inline_bot_layout_rust.h"
 #include "inline_bots/inline_bot_result.h"
 #include "lang/lang_keys.h"
 #include "layout/layout_position.h"
@@ -572,16 +573,24 @@ int Inner::refreshInlineRows(PeerData *queryPeer, UserData *bot, const CacheEntr
 			return item != nullptr;
 		}) | ranges::to<std::vector<not_null<ItemBase*>>>;
 
-		auto pending = std::vector<not_null<ItemBase*>>();
+		auto fullLines = std::vector<std::uint8_t>();
+		fullLines.reserve(resultItems.size());
 		for (const auto &item : resultItems) {
-			if (item->isFullLine()) {
-				_mosaic.addItems(base::take(pending));
-				_mosaic.addItems({ item });
-			} else {
-				pending.push_back(item);
-			}
+			fullLines.push_back(item->isFullLine() ? 1 : 0);
 		}
-		_mosaic.addItems(pending);
+		auto groupEnds = std::vector<std::size_t>(resultItems.size());
+		const auto groups = tdesktop_inline_group_ends(
+			fullLines.data(),
+			fullLines.size(),
+			groupEnds.data());
+		auto pending = std::vector<not_null<ItemBase*>>();
+		auto start = resultItems.begin();
+		for (auto i = std::size_t(0); i != groups; ++i) {
+			const auto end = resultItems.begin() + groupEnds[i];
+			pending.assign(start, end);
+			_mosaic.addItems(pending);
+			start = end;
+		}
 		added = resultItems.size();
 		preloadImages();
 	}

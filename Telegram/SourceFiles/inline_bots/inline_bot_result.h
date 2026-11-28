@@ -94,19 +94,19 @@ private:
 		const MTPstring &mimeType);
 
 	enum class Type {
-		Unknown,
-		Photo,
-		Video,
-		Audio,
-		Sticker,
-		File,
-		Gif,
-		Article,
-		Contact,
-		Geo,
-		Venue,
-		Game,
-		Widget,
+		Unknown = 0,
+		Photo = 1,
+		Video = 2,
+		Audio = 3,
+		Sticker = 4,
+		File = 5,
+		Gif = 6,
+		Article = 7,
+		Contact = 8,
+		Geo = 9,
+		Venue = 10,
+		Game = 11,
+		Widget = 12,
 	};
 
 	friend class internal::SendData;
