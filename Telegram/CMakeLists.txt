@@ -632,6 +632,7 @@ PRIVATE
     chat_helpers/stickers_lottie.h
     chat_helpers/tabbed_panel.cpp
     chat_helpers/tabbed_panel.h
+    chat_helpers/tabbed_panel_bridge.h
     chat_helpers/tabbed_section.cpp
     chat_helpers/tabbed_section.h
     chat_helpers/tabbed_selector.cpp
