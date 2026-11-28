@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/view/reactions/history_view_reactions_button.h"
 
+#include "history/view/reactions/reaction_button_bridge.h"
+
 #include "base/event_filter.h"
 #include "core/click_handler_types.h"
 #include "data/data_changes.h"
@@ -30,16 +32,16 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace HistoryView::Reactions {
 namespace {
 
-constexpr auto kToggleDuration = crl::time(120);
-constexpr auto kActivateDuration = crl::time(150);
-constexpr auto kExpandDuration = crl::time(300);
-constexpr auto kCollapseDuration = crl::time(250);
+namespace Bridge = ButtonBridge;
+
 constexpr auto kButtonShowDelay = crl::time(300);
 constexpr auto kButtonExpandDelay = crl::time(25);
-constexpr auto kButtonHideDelay = crl::time(300);
-constexpr auto kButtonExpandedHideDelay = crl::time(0);
-constexpr auto kMaxReactionsScrollAtOnce = 2;
 constexpr auto kRefreshListDelay = crl::time(100);
+
+static_assert(int(ButtonState::Hidden) == int(Bridge::State::Hidden));
+static_assert(int(ButtonState::Shown) == int(Bridge::State::Shown));
+static_assert(int(ButtonState::Active) == int(Bridge::State::Active));
+static_assert(int(ButtonState::Inside) == int(Bridge::State::Inside));
 
 [[nodiscard]] QPoint LocalPosition(not_null<QWheelEvent*> e) {
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
@@ -98,15 +100,16 @@ int Button::scrollMax() const {
 }
 
 float64 Button::expandAnimationOpacity(float64 expandRatio) const {
-	return (_collapseType == CollapseType::Fade)
-		? expandRatio
-		: 1.;
+	return Bridge::td_reaction_button_expand_opacity(
+		_collapseType == CollapseType::Fade,
+		expandRatio);
 }
 
 int Button::expandAnimationScroll(float64 expandRatio) const {
-	return (_collapseType == CollapseType::Scroll && expandRatio < 1.)
-		? std::clamp(int(base::SafeRound(expandRatio * _scroll)), 0, _scroll)
-		: _scroll;
+	return Bridge::td_reaction_button_expand_scroll(
+		_collapseType == CollapseType::Fade,
+		expandRatio,
+		_scroll);
 }
 
 bool Button::expandUp() const {
@@ -114,25 +117,23 @@ bool Button::expandUp() const {
 }
 
 bool Button::consumeWheelEvent(not_null<QWheelEvent*> e) {
-	const auto scrollMax = (_expandedInnerHeight - _expandedHeight);
-	if (_state != State::Inside
-		|| scrollMax <= 0
+	const auto max = scrollMax();
+	if (!Bridge::td_reaction_button_accepts_wheel(Bridge::State(_state), max)
 		|| !_geometry.contains(LocalPosition(e))) {
 		return false;
 	}
 	const auto delta = e->angleDelta();
-	const auto horizontal = std::abs(delta.x()) > std::abs(delta.y());
-	if (horizontal) {
+	const auto scroll = Bridge::td_reaction_button_wheel(
+		delta.x(),
+		delta.y(),
+		expandUp(),
+		st::reactionCornerSize.height() + st::reactionCornerSkip,
+		_scroll,
+		max);
+	if (scroll < 0) {
 		return false;
 	}
-	const auto between = st::reactionCornerSkip;
-	const auto oneHeight = (st::reactionCornerSize.height() + between);
-	const auto max = oneHeight * kMaxReactionsScrollAtOnce;
-	const auto shift = std::clamp(
-		delta.y() * (expandUp() ? 1 : -1),
-		-max,
-		max);
-	_scroll = std::clamp(_scroll + shift, 0, scrollMax);
+	_scroll = scroll;
 	_update(_geometry);
 	e->accept();
 	return true;
@@ -152,70 +153,66 @@ void Button::applyParameters(
 	const auto active = inner.marginsAdded(
 		st::reactionCornerActiveAreaPadding
 	).contains(parameters.pointer);
-	const auto inside = inner.contains(parameters.pointer)
-		|| (active && (_state == State::Inside));
+	const auto containsPointer = inner.contains(parameters.pointer);
 	if (_state != State::Inside && !_heightAnimation.animating()) {
 		updateExpandDirection(parameters);
 	}
-	const auto delayInside = inside && (_state != State::Inside);
-	if (!delayInside) {
+	const auto hover = Bridge::td_reaction_button_hover(
+		Bridge::State(_state),
+		containsPointer,
+		active,
+		_lastGlobalPosition && (*_lastGlobalPosition != parameters.globalPointer));
+	if (hover.expand == Bridge::Timer::Cancel) {
 		_expandTimer.cancel();
 		_lastGlobalPosition = std::nullopt;
 	} else {
-		const auto globalPositionChanged = _lastGlobalPosition
-			&& (*_lastGlobalPosition != parameters.globalPointer);
-		if (globalPositionChanged || _state == State::Hidden) {
+		if (hover.expand == Bridge::Timer::Start) {
 			_expandTimer.callOnce(kButtonExpandDelay);
 		}
 		_lastGlobalPosition = parameters.globalPointer;
 	}
 	const auto wasInside = (_state == State::Inside);
-	const auto state = (inside && !delayInside)
-		? State::Inside
-		: active
-		? State::Active
-		: State::Shown;
-	applyState(state, update);
-	if (parameters.outside && _state == State::Shown) {
-		_hideTimer.callOnce(wasInside
-			? kButtonExpandedHideDelay
-			: kButtonHideDelay);
+	applyState(State(hover.state), update);
+	const auto delay = Bridge::td_reaction_button_hide_delay(
+		parameters.outside,
+		Bridge::State(_state),
+		wasInside);
+	if (delay >= 0) {
+		_hideTimer.callOnce(delay);
 	} else {
 		_hideTimer.cancel();
 	}
 }
 
 void Button::updateExpandDirection(const ButtonParameters &parameters) {
-	const auto maxAddedHeight = (parameters.reactionsCount - 1)
-		* (st::reactionCornerSize.height() + st::reactionCornerSkip)
-		+ (parameters.reactionsCount > 1 ? 2 * st::reactionExpandedSkip : 0);
-	_expandedInnerHeight = _collapsed.height() + maxAddedHeight;
-	const auto addedHeight = std::min(
-		maxAddedHeight,
-		st::reactionCornerAddedHeightMax);
-	_expandedHeight = _collapsed.height() + addedHeight;
-	_scroll = std::clamp(_scroll, 0, scrollMax());
-	if (parameters.reactionsCount < 2) {
-		return;
-	}
-	const auto up = (_collapsed.y() - addedHeight >= parameters.visibleTop)
-		|| (_collapsed.y() + _collapsed.height() + addedHeight
-			> parameters.visibleBottom);
-	_expandDirection = up ? ExpandDirection::Up : ExpandDirection::Down;
+	const auto expansion = Bridge::td_reaction_button_expansion(
+		parameters.reactionsCount,
+		_collapsed.y(),
+		_collapsed.height(),
+		st::reactionCornerSize.height() + st::reactionCornerSkip,
+		st::reactionExpandedSkip,
+		st::reactionCornerAddedHeightMax,
+		parameters.visibleTop,
+		parameters.visibleBottom,
+		_scroll,
+		expandUp());
+	_expandedInnerHeight = expansion.innerHeight;
+	_expandedHeight = expansion.height;
+	_scroll = expansion.scroll;
+	_expandDirection = expansion.up ? ExpandDirection::Up : ExpandDirection::Down;
 }
 
 void Button::updateGeometry(Fn<void(QRect)> update) {
-	const auto added = int(base::SafeRound(
-		_heightAnimation.value(_finalHeight)
-	)) - _collapsed.height();
-	if (!added && _state != State::Inside) {
+	const auto layout = Bridge::td_reaction_button_geometry(
+		Bridge::State(_state),
+		expandUp(),
+		int(base::SafeRound(_heightAnimation.value(_finalHeight))),
+		_collapsed.height());
+	if (layout.resetScroll) {
 		_scroll = 0;
 	}
 	const auto geometry = _collapsed.marginsAdded({
-		0,
-		(_expandDirection == ExpandDirection::Up) ? added : 0,
-		0,
-		(_expandDirection == ExpandDirection::Down) ? added : 0,
+		0, layout.topMargin, 0, layout.bottomMargin,
 	});
 	if (_geometry != geometry) {
 		if (update) {
@@ -237,72 +234,63 @@ void Button::applyState(State state, Fn<void(QRect)> update) {
 		_expandTimer.cancel();
 		_hideTimer.cancel();
 	}
-	const auto finalHeight = (state == State::Hidden)
-		? _heightAnimation.value(_finalHeight)
-		: (state == State::Inside)
-		? _expandedHeight
-		: _collapsed.height();
-	if (_finalHeight != finalHeight) {
-		if (state == State::Hidden) {
+	const auto height = Bridge::td_reaction_button_height(
+		Bridge::State(state),
+		_finalHeight,
+		(state == State::Hidden) ? _heightAnimation.value(_finalHeight) : 0.,
+		_expandedHeight,
+		_collapsed.height());
+	if (height.action != Bridge::HeightAction::Keep) {
+		if (height.action == Bridge::HeightAction::Stop) {
 			_heightAnimation.stop();
 		} else {
 			if (!_heightAnimation.animating()) {
-				_collapseType = (_scroll < st::reactionCollapseFadeThreshold)
-					? CollapseType::Scroll
-					: CollapseType::Fade;
+				_collapseType = Bridge::td_reaction_button_fade(
+					_scroll,
+					st::reactionCollapseFadeThreshold)
+					? CollapseType::Fade
+					: CollapseType::Scroll;
 			}
 			_heightAnimation.start(
 				[=] { updateGeometry(_update); },
 				_finalHeight,
-				finalHeight,
-				(state == State::Inside
-					? kExpandDuration
-					: kCollapseDuration),
+				height.target,
+				height.duration,
 				anim::easeOutCirc);
 		}
-		_finalHeight = finalHeight;
+		_finalHeight = height.target;
 	}
 	updateGeometry(update);
-	if (_state == state) {
+	const auto appearance = Bridge::td_reaction_button_appearance(
+		Bridge::State(_state),
+		Bridge::State(state));
+	if (!appearance.duration) {
 		return;
 	}
-	const auto duration = (state == State::Hidden || _state == State::Hidden)
-		? kToggleDuration
-		: kActivateDuration;
-	const auto finalScale = ScaleForState(state);
 	_opacityAnimation.start(
 		[=] { _update(_geometry); },
-		OpacityForScale(ScaleForState(_state)),
-		OpacityForScale(ScaleForState(state)),
-		duration,
+		appearance.fromOpacity,
+		appearance.toOpacity,
+		appearance.duration,
 		anim::sineInOut);
-	if (state != State::Hidden && _finalScale != finalScale) {
+	if (state != State::Hidden && _finalScale != appearance.scale) {
 		_scaleAnimation.start(
 			[=] { _update(_geometry); },
 			_finalScale,
-			finalScale,
-			duration,
+			appearance.scale,
+			appearance.duration,
 			anim::sineInOut);
-		_finalScale = finalScale;
+		_finalScale = appearance.scale;
 	}
 	_state = state;
 }
 
 float64 Button::ScaleForState(State state) {
-	switch (state) {
-	case State::Hidden: return 1. / 3;
-	case State::Shown: return 2. / 3;
-	case State::Active:
-	case State::Inside: return 1.;
-	}
-	Unexpected("State in ReactionButton::ScaleForState.");
+	return Bridge::td_reaction_button_scale(Bridge::State(state));
 }
 
 float64 Button::OpacityForScale(float64 scale) {
-	return std::min(
-		((scale - ScaleForState(State::Hidden))
-			/ (ScaleForState(State::Shown) - ScaleForState(State::Hidden))),
-		1.);
+	return Bridge::td_reaction_button_opacity(scale);
 }
 
 float64 Button::currentScale() const {
@@ -365,16 +353,17 @@ ChosenReaction Manager::lookupChosen(const ReactionId &id) const {
 	if (result.icon.isNull()) {
 		return result;
 	}
-	const auto between = st::reactionCornerSkip;
-	const auto oneHeight = (st::reactionCornerSize.height() + between);
-	const auto expanded = (_strip.count() > 1);
-	const auto skip = (expanded ? st::reactionExpandedSkip : 0);
-	const auto scroll = button->scroll();
-	const auto local = skip + index * oneHeight - scroll;
 	const auto geometry = button->geometry();
-	const auto top = button->expandUp()
-		? (geometry.height() - local - _outer.height())
-		: local;
+	const auto top = Bridge::td_reaction_button_chosen_top(
+		button->expandUp(),
+		_strip.count() > 1,
+		index,
+		st::reactionCornerSize.height(),
+		st::reactionCornerSkip,
+		st::reactionExpandedSkip,
+		button->scroll(),
+		geometry.height(),
+		_outer.height());
 	const auto rect = QRect(geometry.topLeft() + QPoint(0, top), _outer);
 	const auto imageSize = _strip.computeOverSize();
 	result.localGeometry = QRect(
@@ -430,8 +419,10 @@ void Manager::updateButton(ButtonParameters parameters) {
 	const auto positionChanged = _scheduledParameters
 		&& (_scheduledParameters->pointer != parameters.pointer);
 	_scheduledParameters = parameters;
-	if ((_buttonShowTimer.isActive() && positionChanged)
-		|| globalPositionChanged) {
+	if (Bridge::td_reaction_button_schedule_show(
+			_buttonShowTimer.isActive(),
+			positionChanged,
+			globalPositionChanged)) {
 		_buttonShowTimer.callOnce(kButtonShowDelay);
 	}
 }
@@ -511,16 +502,15 @@ ClickHandlerPtr Manager::computeButtonLink(QPoint position) const {
 		return nullptr;
 	}
 	const auto inner = buttonInner();
-	const auto top = _button->expandUp()
-		? (inner.y() + inner.height() - position.y())
-		: (position.y() - inner.y());
-	const auto shifted = top + _button->scroll();
-	const auto between = st::reactionCornerSkip;
-	const auto oneHeight = (st::reactionCornerSize.height() + between);
-	const auto index = std::clamp(
-		int(base::SafeRound(shifted + between / 2.)) / oneHeight,
-		0,
-		int(_strip.count() - 1));
+	const auto index = Bridge::td_reaction_button_index(
+		_button->expandUp(),
+		inner.y(),
+		inner.height(),
+		position.y(),
+		_button->scroll(),
+		st::reactionCornerSize.height(),
+		st::reactionCornerSkip,
+		_strip.count());
 	_strip.setSelected(index);
 	const auto selected = _strip.selected();
 	if (selected == Strip::AddedButton::Expand) {
@@ -643,19 +633,15 @@ void Manager::paintButton(
 	}
 
 	const auto current = (button == _button.get());
-	const auto expandRatio = expanded
-		? std::clamp(
-			float64(expanded) / (button->expandedHeight() - _outer.height()),
-			0.,
-			1.)
-		: 0.;
-	const auto expandedSkip = int(base::SafeRound(
-		expandRatio * st::reactionExpandedSkip));
+	const auto layout = Bridge::td_reaction_button_paint_layout(
+		button->expandUp(),
+		expanded,
+		button->expandedHeight() - _outer.height(),
+		st::reactionExpandedSkip);
+	const auto expandRatio = layout.ratio;
 	const auto mainEmojiPosition = _inner.topLeft() + (!expanded
 		? position
-		: button->expandUp()
-		? QPoint(0, expanded - expandedSkip)
-		: QPoint(0, expandedSkip));
+		: QPoint(0, layout.emojiOffset));
 	const auto mainEmoji = _strip.validateEmoji(frameIndex, scale);
 	if (expanded
 		|| (current && !_strip.onlyMainEmojiVisible())
@@ -668,9 +654,8 @@ void Manager::paintButton(
 			expanded ? QPoint() : position,
 			button->geometry().size()
 		).marginsRemoved(innerMargins());
-		const auto between = st::reactionCornerSkip;
-		const auto oneHeight = st::reactionCornerSize.height() + between;
 		const auto expandUp = button->expandUp();
+		const auto oneHeight = st::reactionCornerSize.height() + st::reactionCornerSkip;
 		const auto shift = QPoint(0, oneHeight * (expandUp ? -1 : 1));
 		const auto scroll = button->expandAnimationScroll(expandRatio);
 		const auto startEmojiPosition = mainEmojiPosition

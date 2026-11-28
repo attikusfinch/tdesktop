@@ -1223,6 +1223,7 @@ PRIVATE
     history/view/reactions/history_view_reactions.h
     history/view/reactions/history_view_reactions_button.cpp
     history/view/reactions/history_view_reactions_button.h
+    history/view/reactions/reaction_button_bridge.h
     history/view/reactions/history_view_reactions_list.cpp
     history/view/reactions/history_view_reactions_list.h
     history/view/reactions/history_view_reactions_selector.cpp

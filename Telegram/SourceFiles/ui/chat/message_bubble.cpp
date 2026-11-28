@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "ui/chat/message_bubble.h"
 
+#include "ui/chat/message_bubble_bridge.h"
+
 #include "ui/chat/chat_style.h"
 #include "ui/chat/torn_edge.h"
 #include "ui/image/image_prepare.h"
@@ -19,13 +21,30 @@ namespace Ui {
 namespace {
 
 using Corner = BubbleCornerRounding;
+namespace Bridge = MessageBubbleBridge;
+
+static_assert(static_cast<int>(Corner::None) == 0);
+static_assert(static_cast<int>(Corner::Tail) == 1);
+static_assert(static_cast<int>(Corner::Small) == 2);
+static_assert(static_cast<int>(Corner::Large) == 3);
+static_assert(Images::kTopLeft == 0 && Images::kTopRight == 1
+	&& Images::kBottomLeft == 2 && Images::kBottomRight == 3);
+
+[[nodiscard]] Bridge::Rect ToBridgeRect(QRect rect) {
+	return { rect.x(), rect.y(), rect.width(), rect.height() };
+}
+
+[[nodiscard]] QRect FromBridgeRect(Bridge::Rect rect) {
+	return { rect.x, rect.y, rect.width, rect.height };
+}
 
 [[nodiscard]] bool UsePatternBubble(const SimpleBubble &args) {
-	return !args.selected
-		&& args.outbg
-		&& args.pattern
-		&& !args.patternViewport.isEmpty()
-		&& !args.pattern->pixmap.size().isEmpty();
+	return Bridge::td_message_bubble_pattern(
+		args.selected,
+		args.outbg,
+		args.pattern != nullptr,
+		!args.patternViewport.isEmpty(),
+		args.pattern && !args.pattern->pixmap.size().isEmpty());
 }
 
 [[nodiscard]] float64 PatternBubbleOpacity(
@@ -38,9 +57,11 @@ void PaintBubblePiece(
 		QPainter &p,
 		const SimpleBubble &args,
 		QRect geometry,
+		bool selected,
 		bool fromTop,
 		bool tillBottom) {
 	auto simple = args;
+	simple.selected = selected;
 	simple.geometry = geometry;
 	if (!fromTop) {
 		simple.rounding.topLeft
@@ -56,154 +77,95 @@ void PaintBubblePiece(
 	PaintBubble(p, simple);
 }
 
-void PaintBubblePiece(
-		QPainter &p,
-		const SimpleBubble &args,
-		QRect geometry,
-		bool selected,
-		bool fromTop,
-		bool tillBottom) {
-	auto simple = args;
-	simple.selected = selected;
-	PaintBubblePiece(p, simple, geometry, fromTop, tillBottom);
-}
-
-template <
-	typename FillBg, // fillBg(QRect rect)
-	typename FillSh, // fillSh(QRect rect)
-	typename FillCorner, // fillCorner(int x, int y, int index, Corner size)
-	typename PaintTail> // paintTail(QPoint bottomPosition) -> tailWidth
+template <typename FillBg, typename FillSh, typename FillCorner, typename PaintTail>
 void PaintBubbleGeneric(
 		const SimpleBubble &args,
-		FillBg &&fillBg,
-		FillSh &&fillSh,
-		FillCorner &&fillCorner,
-		PaintTail &&paintTail) {
-	using namespace Images;
+		QPoint tailShift,
+		const FillBg &fillBg,
+		const FillSh &fillSh,
+		const FillCorner &fillCorner,
+		const PaintTail &paintTail) {
+	const auto &rounding = args.rounding;
+	struct Context {
+		const FillBg &fillBg;
+		const FillSh &fillSh;
+		const FillCorner &fillCorner;
+		const PaintTail &paintTail;
+	} context{ fillBg, fillSh, fillCorner, paintTail };
+	Bridge::td_message_bubble_shape({
+		ToBridgeRect(args.geometry),
+		st::msgShadow,
+		tailShift.x(),
+		tailShift.y(),
+		{
+			static_cast<std::uint8_t>(rounding.topLeft),
+			static_cast<std::uint8_t>(rounding.topRight),
+			static_cast<std::uint8_t>(rounding.bottomLeft),
+			static_cast<std::uint8_t>(rounding.bottomRight),
+		},
+		args.shadowed,
+	}, &context, []() -> Bridge::Radii {
+		return { BubbleRadiusSmall(), BubbleRadiusLarge() };
+	}, [](void *opaque, Bridge::Paint operation, Bridge::Rect rect,
+			int index, std::uint8_t corner) -> int {
+		const auto &context = *static_cast<Context*>(opaque);
+		switch (operation) {
+		case Bridge::Paint::Background:
+			context.fillBg(FromBridgeRect(rect));
+			return 0;
+		case Bridge::Paint::Shadow:
+			context.fillSh(FromBridgeRect(rect));
+			return 0;
+		case Bridge::Paint::Corner:
+			context.fillCorner(rect.x, rect.y, index, static_cast<Corner>(corner));
+			return 0;
+		case Bridge::Paint::Tail:
+			return context.paintTail(QPoint(rect.x, rect.y));
+		}
+		Unexpected("Message bubble paint operation.");
+	});
+}
 
-	const auto topLeft = args.rounding.topLeft;
-	const auto topRight = args.rounding.topRight;
-	const auto bottomWithTailLeft = args.rounding.bottomLeft;
-	const auto bottomWithTailRight = args.rounding.bottomRight;
-	if (topLeft == Corner::None
-		&& topRight == Corner::None
-		&& bottomWithTailLeft == Corner::None
-		&& bottomWithTailRight == Corner::None) {
-		fillBg(args.geometry);
-		return;
-	}
-	const auto bottomLeft = (bottomWithTailLeft == Corner::Tail)
-		? Corner::None
-		: bottomWithTailLeft;
-	const auto bottomRight = (bottomWithTailRight == Corner::Tail)
-		? Corner::None
-		: bottomWithTailRight;
-	const auto rect = args.geometry;
-	const auto small = BubbleRadiusSmall();
-	const auto large = BubbleRadiusLarge();
-	const auto cornerSize = [&](Corner corner) {
-		return (corner == Corner::Large)
-			? large
-			: (corner == Corner::Small)
-			? small
-			: 0;
-	};
-	const auto verticalSkip = [&](Corner left, Corner right) {
-		return std::max(cornerSize(left), cornerSize(right));
-	};
-	const auto top = verticalSkip(topLeft, topRight);
-	const auto bottom = verticalSkip(bottomLeft, bottomRight);
-	if (top) {
-		const auto left = cornerSize(topLeft);
-		const auto right = cornerSize(topRight);
-		if (left) {
-			fillCorner(rect.left(), rect.top(), kTopLeft, topLeft);
-			if (const auto add = top - left) {
-				fillBg({ rect.left(), rect.top() + left, left, add });
+template <typename PaintStrip>
+void PaintBubbleParts(
+		QPainter &p,
+		const SimpleBubble &args,
+		const std::vector<BubbleSelectionInterval> &intervals,
+		bool gaps,
+		int stripHeight,
+		const PaintStrip &paintStrip) {
+	struct Context {
+		QPainter &p;
+		const SimpleBubble &args;
+		const std::vector<BubbleSelectionInterval> &intervals;
+		const PaintStrip &paintStrip;
+	} context{ p, args, intervals, paintStrip };
+	Bridge::td_message_bubble_parts(
+		ToBridgeRect(args.geometry),
+		intervals.size(),
+		gaps,
+		args.selected,
+		stripHeight,
+		&context,
+		[](void *opaque, std::size_t index) -> Bridge::Interval {
+			const auto &interval = static_cast<Context*>(opaque)->intervals[index];
+			return { interval.top, interval.height };
+		},
+		[](void *opaque, Bridge::Part part, Bridge::Rect rect,
+				bool selected, bool fromTop, bool tillBottom) {
+			const auto &context = *static_cast<Context*>(opaque);
+			if (part == Bridge::Part::Bubble) {
+				PaintBubblePiece(
+					context.p,
+					context.args,
+					FromBridgeRect(rect),
+					selected,
+					fromTop,
+					tillBottom);
+			} else {
+				context.paintStrip(part, rect);
 			}
-		}
-		if (const auto fill = rect.width() - left - right; fill > 0) {
-			fillBg({ rect.left() + left, rect.top(), fill, top });
-		}
-		if (right) {
-			fillCorner(
-				rect.left() + rect.width() - right,
-				rect.top(),
-				kTopRight,
-				topRight);
-			if (const auto add = top - right) {
-				fillBg({
-					rect.left() + rect.width() - right,
-					rect.top() + right,
-					right,
-					add,
-				});
-			}
-		}
-	}
-	if (const auto fill = rect.height() - top - bottom; fill > 0) {
-		fillBg({ rect.left(), rect.top() + top, rect.width(), fill });
-	}
-	if (bottom) {
-		const auto left = cornerSize(bottomLeft);
-		const auto right = cornerSize(bottomRight);
-		if (left) {
-			fillCorner(
-				rect.left(),
-				rect.top() + rect.height() - left,
-				kBottomLeft,
-				bottomLeft);
-			if (const auto add = bottom - left) {
-				fillBg({
-					rect.left(),
-					rect.top() + rect.height() - bottom,
-					left,
-					add,
-				});
-			}
-		}
-		if (const auto fill = rect.width() - left - right; fill > 0) {
-			fillBg({
-				rect.left() + left,
-				rect.top() + rect.height() - bottom,
-				fill,
-				bottom,
-			});
-		}
-		if (right) {
-			fillCorner(
-				rect.left() + rect.width() - right,
-				rect.top() + rect.height() - right,
-				kBottomRight,
-				bottomRight);
-			if (const auto add = bottom - right) {
-				fillBg({
-					rect.left() + rect.width() - right,
-					rect.top() + rect.height() - bottom,
-					right,
-					add,
-				});
-			}
-		}
-	}
-	const auto leftTail = (bottomWithTailLeft == Corner::Tail)
-		? paintTail({ rect.x(), rect.y() + rect.height() })
-		: 0;
-	const auto rightTail = (bottomWithTailRight == Corner::Tail)
-		? paintTail({ rect.x() + rect.width(), rect.y() + rect.height() })
-		: 0;
-	if (!args.shadowed) {
-		return;
-	}
-	const auto shLeft = rect.x() + cornerSize(bottomLeft) - leftTail;
-	const auto shWidth = rect.x()
-		+ rect.width()
-		- cornerSize(bottomRight)
-		+ rightTail
-		- shLeft;
-	if (shWidth > 0) {
-		fillSh({ shLeft, rect.y() + rect.height(), shWidth, st::msgShadow });
-	}
+		});
 }
 
 void PaintPatternBubble(QPainter &p, const SimpleBubble &args) {
@@ -211,10 +173,12 @@ void PaintPatternBubble(QPainter &p, const SimpleBubble &args) {
 	const auto opacity = PatternBubbleOpacity(args, wasOpacity);
 	const auto shadowOpacity = opacity * args.st->msgOutShadow()->c.alphaF();
 	const auto pattern = args.pattern;
-	const auto &tail = (args.rounding.bottomRight == Corner::Tail)
+	const auto rightTail = Bridge::td_message_bubble_right_tail(
+		static_cast<std::uint8_t>(args.rounding.bottomRight));
+	const auto &tail = rightTail
 		? pattern->tailRight
 		: pattern->tailLeft;
-	const auto tailShift = (args.rounding.bottomRight == Corner::Tail
+	const auto tailShift = (rightTail
 		? QPoint(0, tail.height())
 		: QPoint(tail.width(), tail.height())) / int(tail.devicePixelRatio());
 	const auto fillBg = [&](const QRect &rect) {
@@ -258,14 +222,13 @@ void PaintPatternBubble(QPainter &p, const SimpleBubble &args) {
 				: pattern->cornerBottomSmallCache);
 		fillPattern(x, y, corner, cache);
 	};
-	const auto paintTail = [&](QPoint bottomPosition) {
-		const auto position = bottomPosition - tailShift;
+	const auto paintTail = [&](QPoint position) {
 		fillPattern(position.x(), position.y(), tail, pattern->tailCache);
 		return tail.width() / int(tail.devicePixelRatio());
 	};
 
 	p.setOpacity(opacity);
-	PaintBubbleGeneric(args, fillBg, fillSh, fillCorner, paintTail);
+	PaintBubbleGeneric(args, tailShift, fillBg, fillSh, fillCorner, paintTail);
 	p.setOpacity(wasOpacity);
 }
 
@@ -275,14 +238,16 @@ void PaintSolidBubble(QPainter &p, const SimpleBubble &args) {
 	const auto sh = (args.rounding.bottomRight == Corner::None)
 		? nullptr
 		: &st.msgShadow;
-	const auto &tail = (args.rounding.bottomRight == Corner::Tail)
+	const auto rightTail = Bridge::td_message_bubble_right_tail(
+		static_cast<std::uint8_t>(args.rounding.bottomRight));
+	const auto &tail = rightTail
 		? st.tailRight
 		: st.tailLeft;
-	const auto tailShift = (args.rounding.bottomRight == Corner::Tail)
+	const auto tailShift = rightTail
 		? QPoint(0, tail.height())
 		: QPoint(tail.width(), tail.height());
 
-	PaintBubbleGeneric(args, [&](const QRect &rect) {
+	PaintBubbleGeneric(args, tailShift, [&](const QRect &rect) {
 		p.fillRect(rect, bg);
 	}, [&](const QRect &rect) {
 		p.fillRect(rect, *sh);
@@ -291,8 +256,8 @@ void PaintSolidBubble(QPainter &p, const SimpleBubble &args) {
 			? st.msgBgCornersLarge
 			: st.msgBgCornersSmall;
 		p.drawPixmap(x, y, corners.p[index]);
-	}, [&](const QPoint &bottomPosition) {
-		tail.paint(p, bottomPosition - tailShift, args.outerWidth);
+	}, [&](const QPoint &position) {
+		tail.paint(p, position, args.outerWidth);
 		return tail.width();
 	});
 }
@@ -359,40 +324,8 @@ void PaintBubble(QPainter &p, const ComplexBubble &args) {
 		PaintBubble(p, args.simple);
 		return;
 	}
-	const auto rect = args.simple.geometry;
-	const auto left = rect.x();
-	const auto width = rect.width();
-	const auto top = rect.y();
-	const auto bottom = top + rect.height();
-	auto from = top;
-	for (const auto &selected : args.selection) {
-		if (selected.top > from) {
-			PaintBubblePiece(
-				p,
-				args.simple,
-				QRect(left, from, width, selected.top - from),
-				false,
-				(from <= top),
-				false);
-		}
-		PaintBubblePiece(
-			p,
-			args.simple,
-			QRect(left, selected.top, width, selected.height),
-			true,
-			(selected.top <= top),
-			(selected.top + selected.height >= bottom));
-		from = selected.top + selected.height;
-	}
-	if (from < bottom) {
-		PaintBubblePiece(
-			p,
-			args.simple,
-			QRect(left, from, width, bottom - from),
-			false,
-			false,
-			true);
-	}
+	PaintBubbleParts(p, args.simple, args.selection, false, 0,
+		[](Bridge::Part, Bridge::Rect) {});
 }
 
 void PaintBubble(QPainter &p, const BubbleWithGaps &args) {
@@ -400,22 +333,17 @@ void PaintBubble(QPainter &p, const BubbleWithGaps &args) {
 		PaintBubble(p, args.simple);
 		return;
 	}
-	const auto rect = args.simple.geometry;
-	const auto left = rect.x();
-	const auto width = rect.width();
-	const auto top = rect.y();
-	const auto bottom = top + rect.height();
 	const auto pattern = UsePatternBubble(args.simple);
 	const auto paintStrip = [&](
 			const QImage &mask,
 			QImage &patternCache,
 			QImage &solidCache,
 			QColor &solidColor,
-			int y) {
+			Bridge::Rect rect) {
 		const auto target = QRect(
-			left,
-			y,
-			width,
+			rect.x,
+			rect.y,
+			rect.width,
 			mask.height() / int(mask.devicePixelRatio()));
 		if (pattern) {
 			const auto wasOpacity = p.opacity();
@@ -449,42 +377,24 @@ void PaintBubble(QPainter &p, const BubbleWithGaps &args) {
 	const auto torn = args.torn;
 	const auto stripHeight = torn->maskTop.height()
 		/ int(torn->maskTop.devicePixelRatio());
-	auto from = top;
-	for (const auto &gap : args.gaps) {
-		const auto gapTop = gap.top;
-		const auto gapBottom = gap.top + gap.height;
-		if (gapTop > from) {
-			PaintBubblePiece(
-				p,
-				args.simple,
-				QRect(left, from, width, gapTop - from),
-				(from <= top),
-				false);
-			paintStrip(
-				torn->maskBottom,
-				torn->patternCacheBottom,
-				torn->solidCacheBottom,
-				torn->solidColorBottom,
-				gapTop);
-		}
-		if (gapBottom < bottom) {
-			paintStrip(
-				torn->maskTop,
-				torn->patternCacheTop,
-				torn->solidCacheTop,
-				torn->solidColorTop,
-				gapBottom - stripHeight);
-		}
-		from = gapBottom;
-	}
-	if (from < bottom) {
-		PaintBubblePiece(
-			p,
-			args.simple,
-			QRect(left, from, width, bottom - from),
-			false,
-			true);
-	}
+	PaintBubbleParts(p, args.simple, args.gaps, true, stripHeight,
+		[&](Bridge::Part part, Bridge::Rect rect) {
+			if (part == Bridge::Part::BottomStrip) {
+				paintStrip(
+					torn->maskBottom,
+					torn->patternCacheBottom,
+					torn->solidCacheBottom,
+					torn->solidColorBottom,
+					rect);
+			} else {
+				paintStrip(
+					torn->maskTop,
+					torn->patternCacheTop,
+					torn->solidCacheTop,
+					torn->solidColorTop,
+					rect);
+			}
+		});
 }
 
 void PaintPatternBubblePart(
