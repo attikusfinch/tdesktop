@@ -701,6 +701,7 @@ PRIVATE
     data/business/data_business_chatbots.h
     data/business/data_business_common.cpp
     data/business/data_business_common.h
+    data/business/data_business_hours_ffi.h
     data/business/data_business_info.cpp
     data/business/data_business_info.h
     data/business/data_shortcut_messages.cpp
