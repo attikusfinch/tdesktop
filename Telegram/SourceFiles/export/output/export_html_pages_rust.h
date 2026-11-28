@@ -11,19 +11,15 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 namespace Export::Output::HtmlPagesRust {
 
-struct MessagePlacement {
-	std::uint32_t offset;
+struct PageWindow {
 	std::int32_t page;
-	std::uint32_t startsNextPage;
+	std::int32_t remaining;
+	bool startsNextPage;
 };
 
 extern "C" {
 
-std::uint32_t tg_export_html_plan_slice(
-	const std::uint8_t *included,
-	std::uint32_t count,
-	std::int32_t written,
-	MessagePlacement *placements);
+PageWindow tg_export_html_page_window(std::int32_t written);
 
 std::int32_t tg_export_html_link_page(
 	const std::int32_t *lastIds,

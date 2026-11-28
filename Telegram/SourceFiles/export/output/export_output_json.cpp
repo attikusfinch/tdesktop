@@ -404,18 +404,28 @@ QByteArray SerializeRichArray(
 	if (data.empty()) {
 		return "[]";
 	}
-	auto values = std::vector<QByteArray>();
-	values.reserve(data.size());
-	{
-		context.nesting.push_back(Context::kArray);
-		const auto guard = gsl::finally([&] {
-			context.nesting.pop_back();
-		});
-		for (const auto &value : data) {
-			values.push_back(serializer(value));
+	auto parts = std::array<QByteArray, 3>();
+	auto next = parts.data();
+	details::desktop_export_json_array_parts(
+		context.nesting.size(),
+		[](void *opaque, const char *bytes, std::size_t size) noexcept {
+			auto &part = *static_cast<QByteArray**>(opaque);
+			WriteExportJson(part++, bytes, size);
+		},
+		&next);
+	auto &[result, separator, closing] = parts;
+	context.nesting.push_back(Context::kArray);
+	const auto guard = gsl::finally([&] {
+		context.nesting.pop_back();
+	});
+	for (auto i = data.begin(); i != data.end(); ++i) {
+		if (i != data.begin()) {
+			result.append(separator);
 		}
+		result.append(serializer(*i));
 	}
-	return SerializeArray(context, values);
+	result.append(closing);
+	return std::move(result);
 }
 
 details::JsonRichKind JsonRichTextKind(Data::RichText::Type type) {

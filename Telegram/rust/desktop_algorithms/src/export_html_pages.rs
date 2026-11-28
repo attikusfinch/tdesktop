@@ -3,40 +3,20 @@ use std::slice;
 const MESSAGES_PER_PAGE: i32 = 1000;
 
 #[repr(C)]
-pub struct MessagePlacement {
-    offset: u32,
+pub struct PageWindow {
     page: i32,
-    starts_next_page: u32,
+    remaining: i32,
+    starts_next_page: bool,
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tg_export_html_plan_slice(
-    included: *const u8,
-    count: u32,
-    written: i32,
-    placements: *mut MessagePlacement,
-) -> u32 {
-    if count == 0 {
-        return 0;
+pub extern "C" fn tg_export_html_page_window(written: i32) -> PageWindow {
+    let offset = written % MESSAGES_PER_PAGE;
+    PageWindow {
+        page: written / MESSAGES_PER_PAGE,
+        remaining: MESSAGES_PER_PAGE - offset,
+        starts_next_page: written > 0 && offset == 0,
     }
-    let included = unsafe { slice::from_raw_parts(included, count as usize) };
-    let mut page = written.saturating_sub(1).max(0) / MESSAGES_PER_PAGE;
-    let mut written = written;
-    let mut size = 0;
-    for (offset, _) in included.iter().enumerate().filter(|(_, flag)| **flag != 0) {
-        let next_page = written / MESSAGES_PER_PAGE;
-        unsafe {
-            placements.add(size).write(MessagePlacement {
-                offset: offset as u32,
-                page: next_page,
-                starts_next_page: u32::from(page != next_page),
-            });
-        }
-        page = next_page;
-        written += 1;
-        size += 1;
-    }
-    size as u32
 }
 
 #[unsafe(no_mangle)]
