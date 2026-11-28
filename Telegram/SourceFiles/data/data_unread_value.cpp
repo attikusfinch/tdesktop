@@ -12,8 +12,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_chat_filters.h"
 #include "data/data_folder.h"
 #include "data/data_session.h"
+#include "data/data_unread_value_ffi.h"
 #include "main/main_session.h"
 #include "window/notifications_manager.h"
+
+#include <cstddef>
+#include <type_traits>
 
 namespace Data {
 namespace {
@@ -75,50 +79,42 @@ std::optional<int> ComputeUnreadCountLocally(
 		std::optional<int> currentUnreadCountAfter,
 		MsgId wasReadTillId) {
 	Expects(afterId >= wasReadTillId);
-
-	const auto startingMarkingAsRead = (currentUnreadCountAfter == 0)
-		&& (wasReadTillId == 1)
-		&& (afterId > 1);
-	const auto wasUnreadCountAfter = startingMarkingAsRead
-		? fullCount.value_or(0)
-		: currentUnreadCountAfter;
-	const auto readTillId = std::max(afterId, minReadTillId);
-	const auto backLoaded = (skippedBefore == 0);
-	const auto frontLoaded = (skippedAfter == 0);
-	const auto fullLoaded = backLoaded && frontLoaded;
-	const auto allUnread = (readTillId == minReadTillId)
-		|| (fullLoaded && list.empty());
-	if (allUnread && fullLoaded) {
-		// Should not happen too often unless the list is empty.
-		return int(list.size());
-	} else if (frontLoaded && !list.empty() && readTillId >= list.front()) {
-		// Always "count by local data" if read till the end.
-		return 0;
-	} else if (wasReadTillId == readTillId) {
-		// Otherwise don't recount the same value over and over.
-		return wasUnreadCountAfter;
-	} else if (frontLoaded && !list.empty() && readTillId >= list.back()) {
-		// And count by local data if it is available and read-till changed.
-		return int(ranges::lower_bound(list, readTillId, std::greater<>())
-			- begin(list));
-	} else if (list.empty()) {
-		return std::nullopt;
-	} else if (wasUnreadCountAfter.has_value()
-		&& (frontLoaded || readTillId <= list.front())
-		&& (backLoaded || wasReadTillId >= list.back())) {
-		// Count how many were read since previous value.
-		const auto from = ranges::lower_bound(
-			list,
-			readTillId,
-			std::greater<>());
-		const auto till = ranges::lower_bound(
-			from,
-			end(list),
-			wasReadTillId,
-			std::greater<>());
-		return std::max(*wasUnreadCountAfter - int(till - from), 0);
+	static_assert(std::is_standard_layout_v<MsgId>
+		&& std::is_trivially_copyable_v<MsgId>);
+	static_assert(sizeof(MsgId) == sizeof(int64_t)
+		&& alignof(MsgId) == alignof(int64_t));
+	static_assert(offsetof(MsgId, bare) == 0
+		&& sizeof(MsgId::bare) == sizeof(int64_t)
+		&& std::is_signed_v<decltype(MsgId::bare)>);
+	TgUnreadComputeInput input{};
+	input.after_id = afterId.bare;
+	input.min_read_till_id = minReadTillId.bare;
+	// Rust borrows the native MsgId array for this call.
+	input.ids = list.data();
+	input.length = list.size();
+	input.was_read_till_id = wasReadTillId.bare;
+	if (skippedBefore) {
+		input.skipped_before = *skippedBefore;
+		input.flags |= 1;
 	}
-	return std::nullopt;
+	if (skippedAfter) {
+		input.skipped_after = *skippedAfter;
+		input.flags |= 2;
+	}
+	if (fullCount) {
+		input.full_count = *fullCount;
+		input.flags |= 4;
+	}
+	if (currentUnreadCountAfter) {
+		input.current_unread_count_after = *currentUnreadCountAfter;
+		input.flags |= 8;
+	}
+	TgUnreadOptional output{};
+	const auto status = tg_unread_compute(&input, &output);
+	Assert(status == TG_UNREAD_OK);
+	return output.present
+		? std::optional<int>(output.value)
+		: std::nullopt;
 }
 
 int ReconcileSkippedCounts(
@@ -128,29 +124,30 @@ int ReconcileSkippedCounts(
 		int wasSize,
 		int nowSize,
 		int fullCount) {
-	auto &decrementFrom = toFront ? skippedAfter : skippedBefore;
-	if (decrementFrom.has_value()) {
-		*decrementFrom = std::max(
-			*decrementFrom - (nowSize - wasSize),
-			0);
+	TgUnreadReconcileInput input{};
+	if (skippedBefore) {
+		input.skipped_before = *skippedBefore;
+		input.flags |= 1;
 	}
-
-	const auto checkedCount = std::max(fullCount, nowSize);
-	if (skippedBefore && skippedAfter) {
-		auto &correct = toFront ? skippedBefore : skippedAfter;
-		*correct = std::max(
-			checkedCount - *decrementFrom - nowSize,
-			0);
-		*decrementFrom = checkedCount - *correct - nowSize;
-		Assert(*decrementFrom >= 0);
-	} else if (skippedBefore) {
-		*skippedBefore = std::min(*skippedBefore, checkedCount - nowSize);
-		skippedAfter = checkedCount - *skippedBefore - nowSize;
-	} else if (skippedAfter) {
-		*skippedAfter = std::min(*skippedAfter, checkedCount - nowSize);
-		skippedBefore = checkedCount - *skippedAfter - nowSize;
+	if (skippedAfter) {
+		input.skipped_after = *skippedAfter;
+		input.flags |= 2;
 	}
-	return checkedCount;
+	input.was_size = wasSize;
+	input.now_size = nowSize;
+	input.full_count = fullCount;
+	input.to_front = toFront;
+	input.aliased = (&skippedBefore == &skippedAfter);
+	TgUnreadReconciled output{};
+	const auto status = tg_unread_reconcile(&input, &output);
+	Assert(status == TG_UNREAD_OK);
+	skippedBefore = (output.flags & 1)
+		? std::optional<int>(output.skipped_before)
+		: std::nullopt;
+	skippedAfter = (output.flags & 2)
+		? std::optional<int>(output.skipped_after)
+		: std::nullopt;
+	return output.full_count;
 }
 
 } // namespace Data

@@ -823,6 +823,7 @@ PUBLIC
 
 target_link_libraries(td_ui
 PUBLIC
+    tdesktop::desktop_algorithms
     tdesktop::td_lang
     desktop-app::lib_ui
     desktop-app::lib_lottie

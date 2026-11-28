@@ -7,6 +7,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "data/data_user_photos.h"
 
+#include "data/user_photos_builder_ffi.h"
+
+#include <memory>
+
 #include "api/api_peer_photo.h"
 #include "apiwrap.h"
 #include "data/data_session.h"
@@ -14,6 +18,50 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "main/main_session.h"
 #include "storage/storage_facade.h"
 #include "storage/storage_user_photos.h"
+
+namespace {
+
+class UserPhotosBuilderState {
+public:
+	UserPhotosBuilderState(
+			Storage::UserPhotosKey key,
+			int limitBefore,
+			int limitAfter)
+	: _value(Create(key, limitBefore, limitAfter), &tg_photo_builder_free) {
+		Assert(_value != nullptr);
+	}
+
+	UserPhotosBuilderState(UserPhotosBuilderState &&other)
+	: _value(tg_photo_builder_take(other.get()), &tg_photo_builder_free) {
+		Assert(_value != nullptr);
+	}
+
+	UserPhotosBuilderState &operator=(UserPhotosBuilderState &&other) {
+		const auto status = tg_photo_builder_move_into(get(), other.get());
+		Assert(status == TG_PHOTO_BUILDER_OK);
+		return *this;
+	}
+
+	TgPhotoBuilder *get() const {
+		return _value.get();
+	}
+
+private:
+	static TgPhotoBuilder *Create(
+			Storage::UserPhotosKey key,
+			int limitBefore,
+			int limitAfter) {
+		auto input = TgPhotoBuilderKey();
+		input.user = key.userId.bare;
+		input.photo = key.photoId;
+		input.back = key.back;
+		return tg_photo_builder_new(&input, limitBefore, limitAfter);
+	}
+
+	std::unique_ptr<TgPhotoBuilder, decltype(&tg_photo_builder_free)> _value;
+};
+
+} // namespace
 
 class UserPhotosSliceBuilder {
 public:
@@ -31,20 +79,9 @@ public:
 	UserPhotosSlice snapshot() const;
 
 private:
-	void mergeSliceData(
-		std::optional<int> count,
-		const std::deque<PhotoId> &photoIds,
-		std::optional<int> skippedBefore,
-		int skippedAfter);
-	void sliceToLimits();
+	bool applyTransition(TgPhotoBuilderTransition transition);
 
-	Key _key;
-	std::deque<PhotoId> _ids;
-	std::optional<int> _fullCount;
-	std::optional<int> _skippedBefore;
-	int _skippedAfter = 0;
-	int _limitBefore = 0;
-	int _limitAfter = 0;
+	UserPhotosBuilderState _state;
 
 	rpl::event_stream<Api::PeerPhoto::UserPhotoId> _insufficientPhotosAround;
 
@@ -92,92 +129,91 @@ UserPhotosSliceBuilder::UserPhotosSliceBuilder(
 	Key key,
 	int limitBefore,
 	int limitAfter)
-: _key(key)
-, _limitBefore(limitBefore)
-, _limitAfter(limitAfter) {
+: _state(key, limitBefore, limitAfter) {
 }
 
-bool UserPhotosSliceBuilder::applyUpdate(const Storage::UserPhotosResult &update) {
-	mergeSliceData(
-		update.count,
-		update.photoIds,
-		update.skippedBefore,
-		update.skippedAfter);
-	return true;
+bool UserPhotosSliceBuilder::applyTransition(
+		TgPhotoBuilderTransition transition) {
+	if (transition.has_request) {
+		_insufficientPhotosAround.fire(transition.request);
+	}
+	return transition.applied != 0;
 }
 
-bool UserPhotosSliceBuilder::applyUpdate(const Storage::UserPhotosSliceUpdate &update) {
-	if (update.userId != _key.userId) {
+bool UserPhotosSliceBuilder::applyUpdate(
+		const Storage::UserPhotosResult &update) {
+	auto input = TgPhotoBuilderResult();
+	if (update.count) {
+		input.flags |= TG_PHOTO_BUILDER_HAS_FULL;
+		input.count = *update.count;
+	}
+	// The native merge ignores skippedBefore, even when it is present.
+	input.after = update.skippedAfter;
+	const auto ids = std::vector<uint64_t>(
+		update.photoIds.begin(), update.photoIds.end());
+	auto transition = TgPhotoBuilderTransition();
+	const auto status = tg_photo_builder_result(
+		_state.get(), &input, ids.data(), ids.size(), &transition);
+	Assert(status == TG_PHOTO_BUILDER_OK);
+	return applyTransition(transition);
+}
+
+bool UserPhotosSliceBuilder::applyUpdate(
+		const Storage::UserPhotosSliceUpdate &update) {
+	auto input = TgPhotoBuilderSlice();
+	input.user = update.userId.bare;
+	auto matches = uint8_t(0);
+	const auto matchStatus = tg_photo_builder_matches_user(
+		_state.get(), input.user, &matches);
+	Assert(matchStatus == TG_PHOTO_BUILDER_OK);
+	if (!matches) {
 		return false;
 	}
-	const auto idsCount = update.photoIds ? int(update.photoIds->size()) : 0;
-	mergeSliceData(
-		update.count,
-		update.photoIds ? *update.photoIds : std::deque<PhotoId> {},
-		update.count | func::add(-idsCount),
-		0);
-	return true;
+
+	if (update.count) {
+		input.has_count = 1;
+		input.count = *update.count;
+	}
+	auto ids = std::vector<uint64_t>();
+	if (update.photoIds) {
+		input.has_ids = 1;
+		ids.assign(update.photoIds->begin(), update.photoIds->end());
+	}
+	auto transition = TgPhotoBuilderTransition();
+	const auto status = tg_photo_builder_slice(
+		_state.get(), &input, ids.data(), ids.size(), &transition);
+	Assert(status == TG_PHOTO_BUILDER_OK);
+	return applyTransition(transition);
 }
 
 void UserPhotosSliceBuilder::checkInsufficientPhotos() {
-	sliceToLimits();
-}
-
-void UserPhotosSliceBuilder::mergeSliceData(
-		std::optional<int> count,
-		const std::deque<PhotoId> &photoIds,
-		std::optional<int> skippedBefore,
-		int skippedAfter) {
-	if (photoIds.empty()) {
-		if (_fullCount != count) {
-			_fullCount = count;
-			if (_fullCount && *_fullCount <= _ids.size()) {
-				_fullCount = _ids.size();
-				_skippedBefore = _skippedAfter = 0;
-			}
-		}
-	} else {
-		if (count) {
-			_fullCount = count;
-		}
-		_skippedAfter = skippedAfter;
-		_ids = photoIds;
-
-		if (_fullCount) {
-			_skippedBefore = *_fullCount
-				- _skippedAfter
-				- int(_ids.size());
-		}
-	}
-	sliceToLimits();
-}
-
-void UserPhotosSliceBuilder::sliceToLimits() {
-	const auto aroundIt = ranges::find(_ids, _key.photoId);
-	const auto removeFromBegin = (aroundIt - _ids.begin() - _limitBefore);
-	const auto removeFromEnd = (_ids.end() - aroundIt - _limitAfter - 1);
-	if (removeFromEnd > 0) {
-		_ids.erase(_ids.end() - removeFromEnd, _ids.end());
-		_skippedAfter += removeFromEnd;
-	}
-	if (removeFromBegin > 0) {
-		_ids.erase(_ids.begin(), _ids.begin() + removeFromBegin);
-		if (_skippedBefore) {
-			*_skippedBefore += removeFromBegin;
-		}
-	} else if (removeFromBegin < 0
-		&& (!_skippedBefore || *_skippedBefore > 0)) {
-		_insufficientPhotosAround.fire(_ids.empty() ? 0 : _ids.front());
-	}
+	auto transition = TgPhotoBuilderTransition();
+	const auto status = tg_photo_builder_check(_state.get(), &transition);
+	Assert(status == TG_PHOTO_BUILDER_OK);
+	applyTransition(transition);
 }
 
 UserPhotosSlice UserPhotosSliceBuilder::snapshot() const {
+	auto info = TgPhotoBuilderInfo();
+	const auto status = tg_photo_builder_info(_state.get(), &info);
+	Assert(status == TG_PHOTO_BUILDER_OK);
+	auto ids = std::vector<uint64_t>(info.length);
+	auto written = size_t(0);
+	const auto copyStatus = tg_photo_builder_copy_ids(
+		_state.get(), ids.data(), ids.size(), &written);
+	Assert(copyStatus == TG_PHOTO_BUILDER_OK && written == ids.size());
+	auto key = Key(UserId(info.user), PhotoId(info.photo));
+	key.back = info.back != 0;
 	return UserPhotosSlice(
-		_key,
-		base::duplicate(_ids),
-		_fullCount,
-		_skippedBefore,
-		_skippedAfter);
+		key,
+		std::deque<PhotoId>(ids.begin(), ids.end()),
+		(info.flags & TG_PHOTO_BUILDER_HAS_FULL)
+			? std::optional<int>(info.full)
+			: std::nullopt,
+		(info.flags & TG_PHOTO_BUILDER_HAS_BEFORE)
+			? std::optional<int>(info.before)
+			: std::nullopt,
+		info.after);
 }
 
 rpl::producer<UserPhotosSlice> UserPhotosViewer(

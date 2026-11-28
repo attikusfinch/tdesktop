@@ -19,6 +19,8 @@ namespace Data {
 class Thread;
 } // namespace Data
 
+#include "dialogs/dialogs_main_list_rust.h"
+
 namespace Dialogs {
 
 class MainList final {
@@ -28,6 +30,8 @@ public:
 		FilterId filterId,
 		rpl::producer<int> pinnedLimit);
 
+	MainList(MainList &&other);
+	MainList &operator=(MainList &&other);
 	bool empty() const;
 	bool loaded() const;
 	void setLoaded(bool loaded = true);
@@ -55,7 +59,6 @@ public:
 	[[nodiscard]] const rpl::variable<int> &fullSize() const;
 
 private:
-	void finalizeCloudUnread();
 	void recomputeFullListSize();
 
 	inline auto unreadStateChangeNotifier(bool notify);
@@ -63,14 +66,11 @@ private:
 	FilterId _filterId = 0;
 	IndexedList _all;
 	PinnedList _pinned;
-	UnreadState _unreadState;
-	UnreadState _cloudUnreadState;
+	details::MainListUnread _unread;
 	rpl::event_stream<UnreadState> _unreadStateChanges;
 	rpl::variable<int> _fullListSize = 0;
-	int _cloudListSize = 0;
 
-	bool _loaded = false;
-	bool _allAreMuted = false;
+
 
 	rpl::lifetime _lifetime;
 

@@ -7,217 +7,242 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "api/api_unread_things.h"
 
-#include "apiwrap.h"
+#include "data/data_peer.h"
 #include "data/data_channel.h"
 #include "data/data_forum_topic.h"
-#include "data/data_peer.h"
 #include "data/data_saved_sublist.h"
 #include "data/data_session.h"
+#include "main/main_session.h"
 #include "history/history.h"
 #include "history/history_item.h"
 #include "history/history_unread_things.h"
-#include "main/main_session.h"
+#include "apiwrap.h"
 
 namespace Api {
+UnreadThings::UnreadThings(not_null<ApiWrap *> api) : _api(api) {}
+
 namespace {
-
-constexpr auto kPreloadIfLess = 5;
-constexpr auto kFirstRequestLimit = 10;
-constexpr auto kNextRequestLimit = 100;
-
+uint8_t PeerBits(Data::Thread *thread) {
+	const auto peer = thread ? thread->peer().get() : nullptr;
+	if (!peer)
+		return 0;
+	return static_cast<uint8_t>(TG_API_UNREAD_PEER_EXISTS |
+	                            (peer->isUser() ? TG_API_UNREAD_PEER_USER : 0) |
+	                            (peer->isChat() ? TG_API_UNREAD_PEER_CHAT : 0) |
+	                            (peer->isMegagroup() ? TG_API_UNREAD_PEER_MEGAGROUP : 0) |
+	                            (peer->isMonoforum() ? TG_API_UNREAD_PEER_MONOFORUM : 0));
+}
+bool Tracks(uint8_t kind, Data::Thread *thread) {
+	uint8_t result = 0;
+	tgApiUnreadCheck(tg_api_unread_tracks(kind, PeerBits(thread), &result) ==
+	                 TG_API_UNREAD_OK);
+	return result != 0;
+}
+auto Proxy(Data::Thread *thread, uint8_t kind) {
+	switch (kind) {
+	case TG_API_UNREAD_MENTIONS:
+		return thread->unreadMentions();
+	case TG_API_UNREAD_REACTIONS:
+		return thread->unreadReactions();
+	case TG_API_UNREAD_POLLS:
+		return thread->unreadPollVotes();
+	default:
+		std::abort();
+	}
+}
+TgApiUnreadCommand Command(uint8_t command, Data::Thread *thread = nullptr,
+                           uint8_t kind = 0, int loaded = 0, bool success = false) {
+	TgApiUnreadCommand c{};
+	c.command = command;
+	c.thread = reinterpret_cast<uintptr_t>(thread);
+	c.kind = kind;
+	c.loaded = loaded;
+	c.success = success;
+	return c;
+}
 } // namespace
 
-UnreadThings::UnreadThings(not_null<ApiWrap*> api) : _api(api) {
+bool UnreadThings::trackMentions(Data::Thread *t) const {
+	return Tracks(TG_API_UNREAD_MENTIONS, t);
+}
+bool UnreadThings::trackReactions(Data::Thread *t) const {
+	return Tracks(TG_API_UNREAD_REACTIONS, t);
+}
+bool UnreadThings::trackPollVotes(Data::Thread *t) const {
+	return Tracks(TG_API_UNREAD_POLLS, t);
+}
+void UnreadThings::preloadEnough(Data::Thread *t) {
+	if (t)
+		drive(Command(TG_API_UNREAD_PRELOAD_ALL, t), t);
+}
+void UnreadThings::cancelRequests(not_null<Data::Thread *> t) {
+	drive(Command(TG_API_UNREAD_CANCEL, t.get()), t.get());
+}
+void UnreadThings::mediaAndMentionsRead(const base::flat_set<MsgId> &ids,
+                                        ChannelData *channel) {
+	drive(Command(TG_API_UNREAD_MEDIA_READ), nullptr, nullptr, &ids, channel);
+}
+void UnreadThings::preloadEnoughMentions(not_null<Data::Thread *> t) {
+	drive(Command(TG_API_UNREAD_PRELOAD_KIND, t.get(), TG_API_UNREAD_MENTIONS), t.get());
+}
+void UnreadThings::requestMentions(not_null<Data::Thread *> t, int loaded) {
+	drive(Command(TG_API_UNREAD_REQUEST, t.get(), TG_API_UNREAD_MENTIONS, loaded),
+	      t.get());
+}
+void UnreadThings::preloadEnoughReactions(not_null<Data::Thread *> t) {
+	drive(Command(TG_API_UNREAD_PRELOAD_KIND, t.get(), TG_API_UNREAD_REACTIONS), t.get());
+}
+void UnreadThings::requestReactions(not_null<Data::Thread *> t, int loaded) {
+	drive(Command(TG_API_UNREAD_REQUEST, t.get(), TG_API_UNREAD_REACTIONS, loaded),
+	      t.get());
+}
+void UnreadThings::preloadEnoughPollVotes(not_null<Data::Thread *> t) {
+	drive(Command(TG_API_UNREAD_PRELOAD_KIND, t.get(), TG_API_UNREAD_POLLS), t.get());
+}
+void UnreadThings::requestPollVotes(not_null<Data::Thread *> t, int loaded) {
+	drive(Command(TG_API_UNREAD_REQUEST, t.get(), TG_API_UNREAD_POLLS, loaded), t.get());
 }
 
-bool UnreadThings::trackMentions(Data::Thread *thread) const {
-	const auto peer = thread ? thread->peer().get() : nullptr;
-	return peer
-		&& (peer->isChat() || peer->isMegagroup())
-		&& !peer->isMonoforum();
-}
-
-bool UnreadThings::trackReactions(Data::Thread *thread) const {
-	const auto peer = thread ? thread->peer().get() : nullptr;
-	return peer && (peer->isUser() || peer->isChat() || peer->isMegagroup());
-}
-
-bool UnreadThings::trackPollVotes(Data::Thread *thread) const {
-	const auto peer = thread ? thread->peer().get() : nullptr;
-	return peer
-		&& (peer->isChat() || peer->isMegagroup())
-		&& !peer->isMonoforum();
-}
-
-void UnreadThings::preloadEnough(Data::Thread *thread) {
-	if (trackMentions(thread)) {
-		preloadEnoughMentions(thread);
-	}
-	if (trackReactions(thread)) {
-		preloadEnoughReactions(thread);
-	}
-	if (trackPollVotes(thread)) {
-		preloadEnoughPollVotes(thread);
-	}
-}
-
-void UnreadThings::mediaAndMentionsRead(
-		const base::flat_set<MsgId> &readIds,
-		ChannelData *channel) {
-	for (const auto &msgId : readIds) {
-		_api->requestMessageData(channel, msgId, [=] {
-			const auto item = channel
-				? _api->session().data().message(channel->id, msgId)
-				: _api->session().data().nonChannelMessage(msgId);
-			if (item && item->mentionsMe()) {
-				item->markMediaAndMentionRead();
+void UnreadThings::drive(TgApiUnreadCommand command, Data::Thread *thread,
+                         const void *result, const base::flat_set<MsgId> *ids,
+                         ChannelData *channel) {
+	TgApiUnreadScope scope(_owner, command);
+	auto it = ids ? ids->begin() : base::flat_set<MsgId>::const_iterator();
+	bool first = true;
+	HistoryItem *item = nullptr;
+	for (;;) {
+		const auto a = scope.next();
+		if (a.action == TG_API_UNREAD_COMPLETE)
+			return;
+		TgApiUnreadResponse r{};
+		r.response = TG_API_UNREAD_UNIT;
+		switch (a.action) {
+		case TG_API_UNREAD_READ_PEER:
+			r.response = TG_API_UNREAD_PEER_REPLY;
+			r.peer_bits = PeerBits(thread);
+			break;
+		case TG_API_UNREAD_READ_COUNTS: {
+			auto proxy = Proxy(thread, a.kind);
+			r.response = TG_API_UNREAD_COUNTS_REPLY;
+			r.count = proxy.count();
+			r.loaded = proxy.loadedCount();
+			break;
+		}
+		case TG_API_UNREAD_READ_SUBLIST:
+			r.response = TG_API_UNREAD_SUBLIST_REPLY;
+			r.flag = (thread->asSublist() != nullptr);
+			break;
+		case TG_API_UNREAD_READ_MAX:
+			r.response = TG_API_UNREAD_MAX_REPLY;
+			r.value = Proxy(thread, a.kind).maxLoaded().bare;
+			break;
+		case TG_API_UNREAD_SEND: {
+			const auto loaded = a.loaded;
+			const auto offsetId = MsgId(a.offset);
+			const auto limit = a.limit, addOffset = a.add_offset;
+			const auto maxId = 0, minId = 0;
+			const auto history = thread->owningHistory();
+			const auto sublist =
+			    (a.kind == TG_API_UNREAD_REACTIONS) ? thread->asSublist() : nullptr;
+			const auto topic = thread->asTopic();
+			const auto done = [=](const MTPmessages_Messages &value) {
+				drive(Command(TG_API_UNREAD_COMPLETION, thread, a.kind, loaded, true),
+				      thread, &value);
+			};
+			const auto fail = [=] {
+				drive(Command(TG_API_UNREAD_COMPLETION, thread, a.kind, loaded, false),
+				      thread);
+			};
+			mtpRequestId id = 0;
+			if (a.kind == TG_API_UNREAD_MENTIONS) {
+				using Flag = MTPmessages_GetUnreadMentions::Flag;
+				id = _api
+				         ->request(MTPmessages_GetUnreadMentions(
+				             MTP_flags(topic ? Flag::f_top_msg_id : Flag()),
+				             history->peer->input(), MTP_int(topic ? topic->rootId() : 0),
+				             MTP_int(offsetId), MTP_int(addOffset), MTP_int(limit),
+				             MTP_int(maxId), MTP_int(minId)))
+				         .done(done)
+				         .fail(fail)
+				         .send();
+			} else if (a.kind == TG_API_UNREAD_REACTIONS) {
+				using Flag = MTPmessages_GetUnreadReactions::Flag;
+				id = _api
+				         ->request(MTPmessages_GetUnreadReactions(
+				             MTP_flags((topic ? Flag::f_top_msg_id : Flag()) |
+				                       (sublist ? Flag::f_saved_peer_id : Flag())),
+				             history->peer->input(), MTP_int(topic ? topic->rootId() : 0),
+				             (sublist ? sublist->sublistPeer()->input() : MTPInputPeer()),
+				             MTP_int(offsetId), MTP_int(addOffset), MTP_int(limit),
+				             MTP_int(maxId), MTP_int(minId)))
+				         .done(done)
+				         .fail(fail)
+				         .send();
+			} else {
+				tgApiUnreadCheck(a.kind == TG_API_UNREAD_POLLS);
+				using Flag = MTPmessages_GetUnreadPollVotes::Flag;
+				id = _api
+				         ->request(MTPmessages_GetUnreadPollVotes(
+				             MTP_flags(topic ? Flag::f_top_msg_id : Flag()),
+				             history->peer->input(), MTP_int(topic ? topic->rootId() : 0),
+				             MTP_int(offsetId), MTP_int(addOffset), MTP_int(limit),
+				             MTP_int(maxId), MTP_int(minId)))
+				         .done(done)
+				         .fail(fail)
+				         .send();
 			}
-		});
+			r.response = TG_API_UNREAD_SENT_REPLY;
+			r.value = id;
+			break;
+		}
+		case TG_API_UNREAD_APPLY_SLICE:
+			tgApiUnreadCheck(result != nullptr);
+			Proxy(thread, a.kind)
+			    .addSlice(*static_cast<const MTPmessages_Messages *>(result), a.loaded);
+			break;
+		case TG_API_UNREAD_CANCEL_REQUEST:
+			_api->request(mtpRequestId(a.value)).cancel();
+			break;
+		case TG_API_UNREAD_NEXT_MEDIA_ID:
+			tgApiUnreadCheck(ids != nullptr);
+			if (!first)
+				++it;
+			first = false;
+			r.response = TG_API_UNREAD_MEDIA_ID_REPLY;
+			r.flag = (it != ids->end());
+			if (r.flag)
+				r.value = it->bare;
+			break;
+		case TG_API_UNREAD_REQUEST_DATA: {
+			const auto msgId = MsgId(a.value);
+			_api->requestMessageData(channel, msgId, [=] {
+				auto c = Command(TG_API_UNREAD_MEDIA_COMPLETION);
+				c.message_id = msgId.bare;
+				drive(c, nullptr, nullptr, nullptr, channel);
+			});
+			break;
+		}
+		case TG_API_UNREAD_LOOKUP_MESSAGE: {
+			const auto msgId = MsgId(a.value);
+			item = channel ? _api->session().data().message(channel->id, msgId)
+			               : _api->session().data().nonChannelMessage(msgId);
+			r.response = TG_API_UNREAD_FOUND_REPLY;
+			r.flag = (item != nullptr);
+			break;
+		}
+		case TG_API_UNREAD_READ_MENTIONS_ME:
+			tgApiUnreadCheck(item != nullptr);
+			r.response = TG_API_UNREAD_MENTIONS_ME_REPLY;
+			r.flag = item->mentionsMe();
+			break;
+		case TG_API_UNREAD_MARK_MEDIA:
+			tgApiUnreadCheck(item != nullptr);
+			item->markMediaAndMentionRead();
+			break;
+		default:
+			std::abort();
+		}
+		scope.resume(r);
 	}
 }
-
-void UnreadThings::preloadEnoughMentions(not_null<Data::Thread*> thread) {
-	const auto fullCount = thread->unreadMentions().count();
-	const auto loadedCount = thread->unreadMentions().loadedCount();
-	const auto allLoaded = (fullCount >= 0) && (loadedCount >= fullCount);
-	if (fullCount >= 0 && loadedCount < kPreloadIfLess && !allLoaded) {
-		requestMentions(thread, loadedCount);
-	}
-}
-
-void UnreadThings::preloadEnoughReactions(not_null<Data::Thread*> thread) {
-	const auto fullCount = thread->unreadReactions().count();
-	const auto loadedCount = thread->unreadReactions().loadedCount();
-	const auto allLoaded = (fullCount >= 0) && (loadedCount >= fullCount);
-	if (fullCount >= 0 && loadedCount < kPreloadIfLess && !allLoaded) {
-		requestReactions(thread, loadedCount);
-	}
-}
-
-void UnreadThings::preloadEnoughPollVotes(not_null<Data::Thread*> thread) {
-	const auto fullCount = thread->unreadPollVotes().count();
-	const auto loadedCount = thread->unreadPollVotes().loadedCount();
-	const auto allLoaded = (fullCount >= 0) && (loadedCount >= fullCount);
-	if (fullCount >= 0 && loadedCount < kPreloadIfLess && !allLoaded) {
-		requestPollVotes(thread, loadedCount);
-	}
-}
-
-void UnreadThings::cancelRequests(not_null<Data::Thread*> thread) {
-	if (const auto requestId = _mentionsRequests.take(thread)) {
-		_api->request(*requestId).cancel();
-	}
-	if (const auto requestId = _reactionsRequests.take(thread)) {
-		_api->request(*requestId).cancel();
-	}
-	if (const auto requestId = _pollVotesRequests.take(thread)) {
-		_api->request(*requestId).cancel();
-	}
-}
-
-void UnreadThings::requestMentions(
-		not_null<Data::Thread*> thread,
-		int loaded) {
-	if (_mentionsRequests.contains(thread) || thread->asSublist()) {
-		return;
-	}
-	const auto offsetId = std::max(
-		thread->unreadMentions().maxLoaded(),
-		MsgId(1));
-	const auto limit = loaded ? kNextRequestLimit : kFirstRequestLimit;
-	const auto addOffset = loaded ? -(limit + 1) : -limit;
-	const auto maxId = 0;
-	const auto minId = 0;
-	const auto history = thread->owningHistory();
-	const auto topic = thread->asTopic();
-	using Flag = MTPmessages_GetUnreadMentions::Flag;
-	const auto requestId = _api->request(MTPmessages_GetUnreadMentions(
-		MTP_flags(topic ? Flag::f_top_msg_id : Flag()),
-		history->peer->input(),
-		MTP_int(topic ? topic->rootId() : 0),
-		MTP_int(offsetId),
-		MTP_int(addOffset),
-		MTP_int(limit),
-		MTP_int(maxId),
-		MTP_int(minId)
-	)).done([=](const MTPmessages_Messages &result) {
-		_mentionsRequests.remove(thread);
-		thread->unreadMentions().addSlice(result, loaded);
-	}).fail([=] {
-		_mentionsRequests.remove(thread);
-	}).send();
-	_mentionsRequests.emplace(thread, requestId);
-}
-
-void UnreadThings::requestReactions(
-		not_null<Data::Thread*> thread,
-		int loaded) {
-	if (_reactionsRequests.contains(thread)) {
-		return;
-	}
-	const auto offsetId = loaded
-		? std::max(thread->unreadReactions().maxLoaded(), MsgId(1))
-		: MsgId(1);
-	const auto limit = loaded ? kNextRequestLimit : kFirstRequestLimit;
-	const auto addOffset = loaded ? -(limit + 1) : -limit;
-	const auto maxId = 0;
-	const auto minId = 0;
-	const auto history = thread->owningHistory();
-	const auto sublist = thread->asSublist();
-	const auto topic = thread->asTopic();
-	using Flag = MTPmessages_GetUnreadReactions::Flag;
-	const auto requestId = _api->request(MTPmessages_GetUnreadReactions(
-		MTP_flags((topic ? Flag::f_top_msg_id : Flag())
-			| (sublist ? Flag::f_saved_peer_id : Flag())),
-		history->peer->input(),
-		MTP_int(topic ? topic->rootId() : 0),
-		(sublist ? sublist->sublistPeer()->input() : MTPInputPeer()),
-		MTP_int(offsetId),
-		MTP_int(addOffset),
-		MTP_int(limit),
-		MTP_int(maxId),
-		MTP_int(minId)
-	)).done([=](const MTPmessages_Messages &result) {
-		_reactionsRequests.remove(thread);
-		thread->unreadReactions().addSlice(result, loaded);
-	}).fail([=] {
-		_reactionsRequests.remove(thread);
-	}).send();
-	_reactionsRequests.emplace(thread, requestId);
-}
-
-void UnreadThings::requestPollVotes(
-		not_null<Data::Thread*> thread,
-		int loaded) {
-	if (_pollVotesRequests.contains(thread) || thread->asSublist()) {
-		return;
-	}
-	const auto offsetId = loaded
-		? std::max(thread->unreadPollVotes().maxLoaded(), MsgId(1))
-		: MsgId(1);
-	const auto limit = loaded ? kNextRequestLimit : kFirstRequestLimit;
-	const auto addOffset = loaded ? -(limit + 1) : -limit;
-	const auto maxId = 0;
-	const auto minId = 0;
-	const auto history = thread->owningHistory();
-	const auto topic = thread->asTopic();
-	using Flag = MTPmessages_GetUnreadPollVotes::Flag;
-	const auto requestId = _api->request(MTPmessages_GetUnreadPollVotes(
-		MTP_flags(topic ? Flag::f_top_msg_id : Flag()),
-		history->peer->input(),
-		MTP_int(topic ? topic->rootId() : 0),
-		MTP_int(offsetId),
-		MTP_int(addOffset),
-		MTP_int(limit),
-		MTP_int(maxId),
-		MTP_int(minId)
-	)).done([=](const MTPmessages_Messages &result) {
-		_pollVotesRequests.remove(thread);
-		thread->unreadPollVotes().addSlice(result, loaded);
-	}).fail([=] {
-		_pollVotesRequests.remove(thread);
-	}).send();
-	_pollVotesRequests.emplace(thread, requestId);
-}
-
-} // namespace UnreadThings
+} // namespace Api

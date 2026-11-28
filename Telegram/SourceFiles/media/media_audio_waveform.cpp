@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "media/media_audio_waveform.h"
+#include "media/media_audio_waveform_ffi.h"
 
 #include "ffmpeg/ffmpeg_bytes_io_wrap.h"
 #include "ffmpeg/ffmpeg_utility.h"
@@ -14,12 +15,6 @@ namespace Media::Audio {
 namespace {
 
 using namespace FFmpeg;
-
-constexpr auto kMinimalPeak = 2500;
-constexpr auto kMaxPeak = int64(std::numeric_limits<uint16>::max());
-constexpr auto kPeakAverageRatio = 1.8;
-constexpr auto kFineSpansPerSecond = 50;
-constexpr auto kMaxFineSpans = 100'000;
 
 using SamplesCallback = Fn<void(const int16 *samples, int count, int rate)>;
 
@@ -198,63 +193,25 @@ Waveform LoadWaveform(
 	if (!decoder.open(path, bytes)) {
 		return result;
 	}
-	auto fine = std::vector<uint16>();
-	auto current = uint16(0);
-	auto inSpan = int64(0);
-	auto spanSize = int64(0);
+	using namespace WaveformFfi;
+	const auto state = std::unique_ptr<LoadedWaveform, decltype(&tg_waveform_load_free)>(
+		tg_waveform_load_new(),
+		&tg_waveform_load_free);
 	const auto read = decoder.read([&](
 			const int16 *samples,
 			int available,
 			int rate) {
-		if (!spanSize) {
-			spanSize = std::max(int64(rate / kFineSpansPerSecond), int64(1));
-		}
-		for (const auto value : gsl::make_span(samples, available)) {
-			accumulate_max(current, uint16(std::abs(int(value))));
-			if (++inSpan < spanSize) {
-				continue;
-			} else if (fine.size() < kMaxFineSpans) {
-				fine.push_back(current);
-				current = 0;
-				inSpan = 0;
-				continue;
-			}
-			for (auto i = 0; i != kMaxFineSpans / 2; ++i) {
-				fine[i] = std::max(fine[2 * i], fine[2 * i + 1]);
-			}
-			fine.resize(kMaxFineSpans / 2);
-			spanSize *= 2;
-		}
+		tg_waveform_load_push(state.get(), samples, available, rate);
 	}, cancel.get());
 	if (cancel && cancel->load()) {
 		return result;
-	} else if (inSpan && fine.size() < kMaxFineSpans) {
-		fine.push_back(current);
 	}
-	if (fine.empty() || (!read && fine.size() < kFineSpansPerSecond)) {
-		return result;
-	}
-	result.bars.resize(count);
-	const auto total = int64(fine.size());
-	for (auto i = 0; i != count; ++i) {
-		const auto from = int64(i) * total / count;
-		const auto till = std::max(int64(i + 1) * total / count, from + 1);
-		auto peak = uint16(0);
-		for (auto j = from; j < till && j < total; ++j) {
-			accumulate_max(peak, fine[j]);
-		}
-		result.bars[i] = peak;
-	}
-	auto sum = int64(0);
-	for (const auto bar : result.bars) {
-		sum += bar;
-	}
-	const auto peak = std::max(
-		int64(kMinimalPeak),
-		int64(sum * kPeakAverageRatio / count));
-	result.peak = uint16(std::min(peak, kMaxPeak));
-	for (auto &bar : result.bars) {
-		bar = std::min(bar, result.peak);
+	if (tg_waveform_load_prepare(state.get(), read)) {
+		result.bars.resize(count);
+		result.peak = tg_waveform_load_finish(
+			state.get(),
+			result.bars.data(),
+			result.bars.size());
 	}
 	return result;
 }

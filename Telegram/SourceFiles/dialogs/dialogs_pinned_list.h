@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
+#include "dialogs/dialogs_pinned_list_rust.h"
+
 class History;
 
 namespace Data {
@@ -22,6 +24,10 @@ class Key;
 class PinnedList final {
 public:
 	PinnedList(FilterId filterId, int limit);
+ PinnedList(const PinnedList &other);
+ PinnedList &operator=(const PinnedList &other);
+ PinnedList(PinnedList &&other) noexcept;
+ PinnedList &operator=(PinnedList &&other) noexcept;
 
 	void setLimit(int limit);
 
@@ -52,10 +58,9 @@ public:
 
 private:
 	int addPinnedGetPosition(Key key);
-	void applyLimit(int limit);
+	int drivePinned(const TgPinnedCommand &command, std::function<TgPinnedResponse(const TgPinnedAction&)> external = {});
 
-	FilterId _filterId = 0;
-	int _limit = 0;
+	details::PinnedOwner _state;
 	std::vector<Key> _data;
 
 };

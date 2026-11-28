@@ -1991,6 +1991,7 @@ win_mac:
 # flushes a cache whose generated source the CI prune had already deleted.
 # The wallet-engine patch rewrites those sources, so it is a dependency here.
 ivTableGridPath = os.path.normpath(os.path.join(scriptPath, '../../rust/iv_table_grid'))
+desktopAlgorithmsPath = os.path.join(os.path.dirname(ivTableGridPath), 'desktop_algorithms')
 stage('tdesktop_rust', """
 version: 3.""" + tlottieRevision + '.' + walletEngineRevision + """
 depends:patches/wallet-engine.patch
@@ -1998,6 +1999,9 @@ win:
 depends:""" + os.path.join(ivTableGridPath, 'Cargo.toml') + """
 depends:""" + os.path.join(ivTableGridPath, 'Cargo.lock') + """
 depends:""" + os.path.join(ivTableGridPath, 'src', '*.rs') + """
+depends:""" + os.path.join(desktopAlgorithmsPath, 'Cargo.toml') + """
+depends:""" + os.path.join(desktopAlgorithmsPath, 'Cargo.lock') + """
+depends:""" + os.path.join(desktopAlgorithmsPath, 'src', '*.rs') + """
     SET "RUSTUP_HOME=%THIRDPARTY_DIR%\\rust\\rustup"
     SET "CARGO_HOME=%THIRDPARTY_DIR%\\rust\\cargo"
     SET RUSTUP_TOOLCHAIN=""" + rustToolchain + """
@@ -2018,10 +2022,10 @@ win:
     cd tdesktop_rust
     echo pub use ::tlottie;> src\\lib.rs
     echo pub use ::wallet_engine;>> src\\lib.rs
-    echo pub use ::iv_table_grid;>> src\\lib.rs
+    echo pub use ::desktop_algorithms;>> src\\lib.rs
     cargo add --path ..\\tlottie --features c-api
     cargo add --path ..\\wallet-engine
-    cargo add --path """ + '"' + ivTableGridPath + '"' + """
+    cargo add --path """ + '"' + desktopAlgorithmsPath + '"' + """
     cargo rustc --lib --release ^
         --crate-type staticlib --crate-type cdylib ^
         %RUST_BUILD_STD% ^

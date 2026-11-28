@@ -79,6 +79,7 @@ PRIVATE
 
 target_link_libraries(test_export_formats
 PRIVATE
+    tdesktop::desktop_algorithms
     tdesktop::td_lang
     tdesktop::td_scheme
     desktop-app::lib_ui

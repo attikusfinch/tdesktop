@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
+#include "history/history_unread_things_rust.h"
+
 class History;
 
 namespace Data {
@@ -28,44 +30,52 @@ enum class Type {
 
 class List final {
 public:
+	List() noexcept;
+	List(const List &);
+	List(List &&) noexcept;
+	List &operator=(const List &);
+	List &operator=(List &&) noexcept;
 	[[nodiscard]] int loadedCount() const {
-		return _messages.size();
+		return _state.query().loaded;
 	}
 	[[nodiscard]] MsgId minLoaded() const {
-		return _messages.empty() ? 0 : _messages.front();
+		return tgUnreadId<MsgId>(_state.query().min);
 	}
 	[[nodiscard]] MsgId maxLoaded() const {
-		return _messages.empty() ? 0 : _messages.back();
+		return tgUnreadId<MsgId>(_state.query().max);
 	}
-	[[nodiscard]] int count(int notKnownValue = -1) const {
-		return _count.value_or(notKnownValue);
+	[[nodiscard]] int count(int fallback = -1) const {
+		return _state.query(fallback).count;
 	}
 	[[nodiscard]] bool has() const {
-		return (count() > 0);
+		return _state.query().has != 0;
 	}
-	[[nodiscard]] bool contains(MsgId msgId) const {
-		return _messages.contains(msgId);
+	[[nodiscard]] bool contains(MsgId id) const {
+		return _state.contains(tgUnreadWord(id));
 	}
 	[[nodiscard]] const base::flat_set<MsgId> &ids() const {
 		return _messages;
 	}
 	void setCount(int count) {
-		_count = count;
+		_state.setCount(count);
 	}
-	void insert(MsgId msgId) {
-		_messages.insert(msgId);
+	void insert(MsgId id) {
+		_state.insert(tgUnreadWord(id));
+		_messages.insert(id);
 	}
-	void erase(MsgId msgId) {
-		_messages.remove(msgId);
+	void erase(MsgId id) {
+		_state.erase(tgUnreadWord(id));
+		_messages.remove(id);
 	}
 	void clear() {
+		_state.clear();
 		_messages.clear();
 	}
-
 private:
-	std::optional<int> _count;
+	friend class ConstProxy;
+	TgUnreadListOwner _state;
+	// Keep the native borrowed ID view synchronized before returning.
 	base::flat_set<MsgId> _messages;
-
 };
 
 struct All {
@@ -82,26 +92,28 @@ public:
 	ConstProxy &operator=(const ConstProxy &) = delete;
 
 	[[nodiscard]] int loadedCount() const {
-		return _list ? _list->loadedCount() : 0;
+		return view().loaded;
 	}
 	[[nodiscard]] MsgId minLoaded() const {
-		return _list ? _list->minLoaded() : 0;
+		return tgUnreadId<MsgId>(view().min);
 	}
 	[[nodiscard]] MsgId maxLoaded() const {
-		return _list ? _list->maxLoaded() : 0;
+		return tgUnreadId<MsgId>(view().max);
 	}
 	[[nodiscard]] int count(int notKnownValue = -1) const {
-		return _list
-			? _list->count(notKnownValue)
-			: _known
-			? 0
-			: notKnownValue;
+		return view(notKnownValue).count;
 	}
 	[[nodiscard]] bool has() const {
-		return _list && _list->has();
+		return view().has != 0;
 	}
 
 private:
+	TgUnreadThingsView view(int fallback = -1) const {
+		return TgUnreadListOwner::query(
+			_list ? _list->_state.handle() : nullptr,
+			_known,
+			fallback);
+	}
 	const List *_list = nullptr;
 	const bool _known = false;
 
@@ -139,6 +151,9 @@ public:
 	void checkAdd(MsgId msgId, bool resolved = false);
 
 private:
+	bool driveUnread(
+		TgUnreadFlowCommand command,
+		std::function<TgUnreadFlowResponse(const TgUnreadFlowAction &)> external = {});
 	void createData();
 	void notifyUpdated();
 	[[nodiscard]] List &resolveList();

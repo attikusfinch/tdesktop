@@ -12,11 +12,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "media/audio/media_audio_capture_common.h"
 #include "media/audio/media_audio_ffmpeg_loader.h"
 #include "media/audio/media_audio_track.h"
+#include "media/media_audio_waveform_ffi.h"
 
 #include <al.h>
 #include <alc.h>
 
-#include <numeric>
+#include <array>
 
 namespace Media {
 namespace Capture {
@@ -39,43 +40,14 @@ bool ErrorHappened(ALCdevice *device) {
 	return false;
 }
 
-[[nodiscard]] VoiceWaveform CollectWaveform(
-		const QVector<uchar> &waveformVector) {
-	if (waveformVector.isEmpty()) {
+using namespace Audio::WaveformFfi;
+
+[[nodiscard]] VoiceWaveform CollectWaveform(const CaptureWaveform *state) {
+	auto bars = std::array<signed char, Player::kWaveformSamplesCount>();
+	if (!tg_waveform_capture_finish(state, bars.data(), bars.size())) {
 		return {};
 	}
-	auto waveform = VoiceWaveform();
-	auto count = int64(waveformVector.size());
-	auto sum = int64(0);
-	if (count >= Player::kWaveformSamplesCount) {
-		auto peaks = QVector<uint16>();
-		peaks.reserve(Player::kWaveformSamplesCount);
-
-		auto peak = uint16(0);
-		for (auto i = int32(0); i < count; ++i) {
-			auto sample = uint16(waveformVector.at(i)) * 256;
-			if (peak < sample) {
-				peak = sample;
-			}
-			sum += Player::kWaveformSamplesCount;
-			if (sum >= count) {
-				sum -= count;
-				peaks.push_back(peak);
-				peak = 0;
-			}
-		}
-
-		auto sum = std::accumulate(peaks.cbegin(), peaks.cend(), 0LL);
-		peak = std::max(int32(sum * 1.8 / peaks.size()), 2500);
-
-		waveform.resize(peaks.size());
-		for (int32 i = 0, l = peaks.size(); i != l; ++i) {
-			waveform[i] = char(std::min(
-				31U,
-				uint32(std::min(peaks.at(i), peak)) * 31 / peak));
-		}
-	}
-	return waveform;
+	return VoiceWaveform(bars.begin(), bars.end());
 }
 
 } // namespace
@@ -236,10 +208,8 @@ struct Instance::Inner::Private {
 	QByteArray data;
 	int32 dataPos = 0;
 
-	int64 waveformMod = 0;
-	int64 waveformEach = (kCaptureFrequency / 100);
-	uint16 waveformPeak = 0;
-	QVector<uchar> waveform;
+	const std::unique_ptr<CaptureWaveform, decltype(&tg_waveform_capture_free)>
+		waveform{ tg_waveform_capture_new(), &tg_waveform_capture_free };
 
 	static int ReadData(void *opaque, uint8_t *buf, int buf_size) {
 		auto l = reinterpret_cast<Private*>(opaque);
@@ -470,7 +440,7 @@ void Instance::Inner::pause(bool value, Fn<void(Result&&)> callback) {
 		callback({
 			.bytes = d->fullSamples ? d->data : QByteArray(),
 			.waveform = (d->fullSamples
-				? CollectWaveform(d->waveform)
+				? CollectWaveform(d->waveform.get())
 				: VoiceWaveform()),
 			.duration = ((d->fullSamples * crl::time(1000))
 				/ int64(kCaptureFrequency)),
@@ -506,15 +476,12 @@ void Instance::Inner::stop(Fn<void(Result&&)> callback) {
 			d->fullSamples = 0;
 			d->dataPos = 0;
 			d->data.clear();
-			d->waveformMod = 0;
-			d->waveformPeak = 0;
-			d->waveform.clear();
+			tg_waveform_capture_reset(d->waveform.get());
 		} else {
-			float64 coef = 1. / fadeSamples, fadedFrom = 0;
-			for (short *ptr = ((short*)_captured.data()) + capturedSamples, *end = ptr - fadeSamples; ptr != end; ++fadedFrom) {
-				--ptr;
-				*ptr = int(base::SafeRound(fadedFrom * coef * *ptr));
-			}
+			tg_waveform_capture_fade_out(
+				reinterpret_cast<int16*>(_captured.data())
+					+ capturedSamples - fadeSamples,
+				fadeSamples);
 			if (capturedSamples % d->srcSamples) {
 				int32 s = _captured.size();
 				_captured.resize(s + (d->srcSamples - (capturedSamples % d->srcSamples)) * sizeof(short));
@@ -533,9 +500,7 @@ void Instance::Inner::stop(Fn<void(Result&&)> callback) {
 				d->fullSamples = 0;
 				d->dataPos = 0;
 				d->data.clear();
-				d->waveformMod = 0;
-				d->waveformPeak = 0;
-				d->waveform.clear();
+				tg_waveform_capture_reset(d->waveform.get());
 			}
 		}
 	}
@@ -554,8 +519,8 @@ void Instance::Inner::stop(Fn<void(Result&&)> callback) {
 	QByteArray result = d->fullSamples ? d->data : QByteArray();
 	VoiceWaveform waveform;
 	qint32 samples = d->fullSamples;
-	if (needResult && samples && !d->waveform.isEmpty()) {
-		waveform = CollectWaveform(d->waveform);
+	if (needResult && samples) {
+		waveform = CollectWaveform(d->waveform.get());
 	}
 	if (hadDevice) {
 		if (d->codecContext) {
@@ -604,9 +569,7 @@ void Instance::Inner::stop(Fn<void(Result&&)> callback) {
 		d->dataPos = 0;
 		d->data.clear();
 
-		d->waveformMod = 0;
-		d->waveformPeak = 0;
-		d->waveform.clear();
+		tg_waveform_capture_reset(d->waveform.get());
 	}
 
 	if (needResult) {
@@ -663,20 +626,13 @@ void Instance::Inner::process() {
 		auto skipSamples = kCaptureSkipDuration * kCaptureFrequency / 1000;
 		auto fadeSamples = kCaptureFadeInDuration * kCaptureFrequency / 1000;
 		auto levelindex = d->fullSamples + static_cast<int>(s / sizeof(short));
-		for (auto ptr = (const short*)(_captured.constData() + s), end = (const short*)(_captured.constData() + news); ptr < end; ++ptr, ++levelindex) {
-			if (levelindex > skipSamples) {
-				uint16 value = std::abs(int(*ptr));
-				if (levelindex < skipSamples + fadeSamples) {
-					const auto faded = value
-						* float64(levelindex - skipSamples)
-						/ fadeSamples;
-					value = int(base::SafeRound(faded));
-				}
-				if (d->levelMax < value) {
-					d->levelMax = value;
-				}
-			}
-		}
+		d->levelMax = tg_waveform_capture_level(
+			reinterpret_cast<const int16*>(_captured.constData() + s),
+			samples,
+			levelindex,
+			skipSamples,
+			fadeSamples,
+			d->levelMax);
 		qint32 samplesFull = d->fullSamples + _captured.size() / sizeof(short), samplesSinceUpdate = samplesFull - d->lastUpdate;
 		if (samplesSinceUpdate > kCaptureUpdateDelta * kCaptureFrequency / 1000) {
 			_updated(Update{ .samples = samplesFull, .level = d->levelMax });
@@ -722,36 +678,14 @@ bool Instance::Inner::processFrame(int32 offset, int32 framesize) {
 	//	memcpy(d->srcSamplesData[0], _captured.constData() + offset, framesize);
 	auto skipSamples = static_cast<int>(kCaptureSkipDuration * kCaptureFrequency / 1000);
 	auto fadeSamples = static_cast<int>(kCaptureFadeInDuration * kCaptureFrequency / 1000);
-	if (d->fullSamples < skipSamples + fadeSamples) {
-		int32 fadedCnt = std::min(
-			samplesCnt,
-			skipSamples + fadeSamples - d->fullSamples);
-		float64 coef = 1. / fadeSamples, fadedFrom = d->fullSamples - skipSamples;
-		short *ptr = srcSamplesDataChannel, *zeroEnd = ptr
-			+ std::min(
-				samplesCnt,
-				std::max(0, skipSamples - d->fullSamples)), *end = ptr
-			+ fadedCnt;
-		for (; ptr != zeroEnd; ++ptr, ++fadedFrom) {
-			*ptr = 0;
-		}
-		for (; ptr != end; ++ptr, ++fadedFrom) {
-			*ptr = int(base::SafeRound(fadedFrom * coef * *ptr));
-		}
-	}
-
-	d->waveform.reserve(d->waveform.size() + (samplesCnt / d->waveformEach) + 1);
-	for (short *ptr = srcSamplesDataChannel, *end = ptr + samplesCnt; ptr != end; ++ptr) {
-		uint16 value = std::abs(int(*ptr));
-		if (d->waveformPeak < value) {
-			d->waveformPeak = value;
-		}
-		if (++d->waveformMod == d->waveformEach) {
-			d->waveformMod -= d->waveformEach;
-			d->waveform.push_back(uchar(d->waveformPeak / 256));
-			d->waveformPeak = 0;
-		}
-	}
+	tg_waveform_capture_push(
+		d->waveform.get(),
+		srcSamplesDataChannel,
+		samplesCnt,
+		d->fullSamples,
+		skipSamples,
+		fadeSamples,
+		kCaptureFrequency / 100);
 
 	// Convert to final format
 
