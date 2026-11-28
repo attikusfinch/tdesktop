@@ -18,6 +18,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_peer.h"
 #include "data/data_session.h"
 #include "history/view/reactions/history_view_reactions_tabs.h"
+#include "history/view/reactions/reaction_participants_bridge.h"
 #include "history/history.h"
 #include "history/history_item.h"
 #include "info/profile/info_profile_widget.h"
@@ -39,8 +40,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace HistoryView::Reactions {
 namespace {
 
-constexpr auto kPerPageFirst = 20;
-constexpr auto kPerPage = 100;
+using namespace ParticipantsBridge;
 
 using ::Data::ReactionId;
 
@@ -100,21 +100,17 @@ public:
 	void restoreState(std::unique_ptr<PeerListState> state) override;
 
 private:
-	using AllEntry = std::pair<not_null<PeerData*>, Data::ReactionId>;
-
 	struct SavedState : SavedStateBase {
-		ReactionId shownReaction;
-		base::flat_map<std::pair<PeerId, ReactionId>, uint64> idsMap;
-		uint64 idsCounter = 0;
-		std::vector<AllEntry> all;
+		Pointer participants;
+		std::vector<ReactionId> reactions;
 		QString allOffset;
-		std::vector<not_null<PeerData*>> filtered;
 		QString filteredOffset;
 		bool wasLoading = false;
 	};
 
+	[[nodiscard]] std::size_t reactionToken(const ReactionId &reaction) const;
 	void fillWhoRead();
-	void loadMore(const ReactionId &reaction);
+	void loadMore(bool more = false);
 	bool appendRow(not_null<PeerData*> peer, ReactionId reaction);
 	std::unique_ptr<PeerListRow> createRow(
 		not_null<PeerData*> peer,
@@ -134,15 +130,12 @@ private:
 	const std::vector<not_null<PeerData*>> _whoRead;
 	MTP::Sender _api;
 
-	ReactionId _shownReaction;
-
-	mutable base::flat_map<std::pair<PeerId, ReactionId>, uint64> _idsMap;
-	mutable uint64 _idsCounter = 0;
-
-	std::vector<AllEntry> _all;
+	mutable std::vector<ReactionId> _reactions = {
+		ReactionId(),
+		ReactionId{ u"read"_q },
+	};
+	Pointer _participants;
 	QString _allOffset;
-
-	std::vector<not_null<PeerData*>> _filtered;
 	QString _filteredOffset;
 
 	mtpRequestId _loadRequestId = 0;
@@ -243,11 +236,12 @@ Controller::Controller(
 , _whoReadIds(whoReadIds)
 , _whoRead(ResolveWhoRead(window, _whoReadIds))
 , _api(&window->session().mtp())
-, _shownReaction(selected) {
+, _participants(td_reaction_participants_new(reactionToken(selected))) {
 	std::move(
 		switches
 	) | rpl::filter([=](const ReactionId &reaction) {
-		return (_shownReaction != reaction);
+		const auto shown = td_reaction_participants_shown(_participants.get());
+		return (_reactions[shown] != reaction);
 	}) | rpl::on_next([=](const ReactionId &reaction) {
 		showReaction(reaction);
 	}, lifetime());
@@ -265,18 +259,19 @@ Main::Session &Controller::session() const {
 }
 
 void Controller::prepare() {
-	if (_shownReaction.emoji() == u"read"_q) {
+	if (td_reaction_participants_shown(_participants.get()) == kRead) {
 		fillWhoRead();
 		setDescriptionText(QString());
 	} else {
 		setDescriptionText(tr::lng_contacts_loading(tr::now));
 	}
 	delegate()->peerListRefreshRows();
-	loadMore(_shownReaction);
+	loadMore();
 }
 
 void Controller::showReaction(const ReactionId &reaction) {
-	if (_shownReaction == reaction) {
+	const auto state = _participants.get();
+	if (_reactions[td_reaction_participants_shown(state)] == reaction) {
 		return;
 	}
 
@@ -285,26 +280,23 @@ void Controller::showReaction(const ReactionId &reaction) {
 		delegate()->peerListRemoveRow(delegate()->peerListRowAt(count - 1));
 	}
 
-	_shownReaction = reaction;
-	if (_shownReaction.emoji() == u"read"_q) {
+	const auto token = reactionToken(reaction);
+	const auto resetOffset = td_reaction_participants_select(state, token);
+	if (token == kRead) {
 		fillWhoRead();
-	} else if (_shownReaction.empty()) {
-		_filtered.clear();
-		for (const auto &[peer, reaction] : _all) {
-			appendRow(peer, reaction);
-		}
 	} else {
-		_filtered = _all | ranges::views::filter([&](const AllEntry &entry) {
-			return (entry.second == reaction);
-		}) | ranges::views::transform(
-			&AllEntry::first
-		) | ranges::to_vector;
-		for (const auto &peer : _filtered) {
-			appendRow(peer, _shownReaction);
+		const auto count = td_reaction_participants_cached_count(state);
+		for (auto i = std::size_t(0); i != count; ++i) {
+			const auto entry = td_reaction_participants_cached_row(state, i);
+			appendRow(
+				session().data().peer(PeerIdHelper{ entry.peer }),
+				_reactions[entry.reaction]);
 		}
-		_filteredOffset = QString();
+		if (resetOffset) {
+			_filteredOffset = QString();
+		}
 	}
-	loadMore(_shownReaction);
+	loadMore();
 	setDescriptionText(delegate()->peerListFullRowsCount()
 		? QString()
 		: tr::lng_contacts_loading(tr::now));
@@ -315,22 +307,9 @@ void Controller::applyReactionsRemoved(
 		const Data::ReactionsRemoved &update) {
 	const auto participantId = update.participant->id;
 
-	const auto allWas = _all.size();
-	_all.erase(
-		ranges::remove_if(_all, [&](const AllEntry &entry) {
-			return entry.first->id == participantId;
-		}),
-		end(_all));
-
-	const auto filteredWas = _filtered.size();
-	_filtered.erase(
-		ranges::remove_if(_filtered, [&](not_null<PeerData*> peer) {
-			return peer->id == participantId;
-		}),
-		end(_filtered));
-
-	auto removed = (allWas != _all.size())
-		|| (filteredWas != _filtered.size());
+	auto removed = td_reaction_participants_remove(
+		_participants.get(),
+		participantId.value);
 	for (auto i = delegate()->peerListFullRowsCount(); i != 0;) {
 		const auto row = delegate()->peerListRowAt(--i);
 		if (row->peer()->id == participantId
@@ -348,11 +327,19 @@ void Controller::applyReactionsRemoved(
 uint64 Controller::id(
 		not_null<PeerData*> peer,
 		const ReactionId &reaction) const {
-	const auto key = std::pair{ peer->id, reaction };
-	const auto i = _idsMap.find(key);
-	return (i != end(_idsMap)
-		? i
-		: _idsMap.emplace(key, ++_idsCounter).first)->second;
+	return td_reaction_participants_id(
+		_participants.get(),
+		peer->id.value,
+		reactionToken(reaction));
+}
+
+std::size_t Controller::reactionToken(const ReactionId &reaction) const {
+	const auto i = ranges::find(_reactions, reaction);
+	if (i != end(_reactions)) {
+		return i - begin(_reactions);
+	}
+	_reactions.push_back(reaction);
+	return _reactions.size() - 1;
 }
 
 void Controller::fillWhoRead() {
@@ -362,37 +349,24 @@ void Controller::fillWhoRead() {
 }
 
 void Controller::loadMoreRows() {
-	const auto &offset = _shownReaction.empty()
-		? _allOffset
-		: _filteredOffset;
-	if (_loadRequestId || offset.isEmpty()) {
-		return;
-	}
-	loadMore(_shownReaction);
+	loadMore(true);
 }
 
 std::unique_ptr<PeerListRow> Controller::createRestoredRow(
 		not_null<PeerData*> peer) {
-	if (_shownReaction.emoji() == u"read"_q) {
-		return createRow(peer, Data::ReactionId());
-	} else if (_shownReaction.empty()) {
-		const auto i = ranges::find(_all, peer, &AllEntry::first);
-		const auto reaction = (i != end(_all)) ? i->second : _shownReaction;
-		return createRow(peer, reaction);
-	}
-	return createRow(peer, _shownReaction);
+	const auto token = td_reaction_participants_restore_reaction(
+		_participants.get(),
+		peer->id.value);
+	return createRow(peer, _reactions[token]);
 }
 
 std::unique_ptr<PeerListState> Controller::saveState() const {
 	auto result = PeerListController::saveState();
 
 	auto my = std::make_unique<SavedState>();
-	my->shownReaction = _shownReaction;
-	my->idsMap = _idsMap;
-	my->idsCounter = _idsCounter;
-	my->all = _all;
+	my->participants.reset(td_reaction_participants_clone(_participants.get()));
+	my->reactions = _reactions;
 	my->allOffset = _allOffset;
-	my->filtered = _filtered;
 	my->filteredOffset = _filteredOffset;
 	my->wasLoading = (_loadRequestId != 0);
 	result->controllerState = std::move(my);
@@ -407,12 +381,9 @@ void Controller::restoreState(std::unique_ptr<PeerListState> state) {
 		if (const auto requestId = base::take(_loadRequestId)) {
 			_api.request(requestId).cancel();
 		}
-		_shownReaction = my->shownReaction;
-		_idsMap = std::move(my->idsMap);
-		_idsCounter = my->idsCounter;
-		_all = std::move(my->all);
+		_participants = std::move(my->participants);
+		_reactions = std::move(my->reactions);
 		_allOffset = std::move(my->allOffset);
-		_filtered = std::move(my->filtered);
 		_filteredOffset = std::move(my->filteredOffset);
 		if (my->wasLoading) {
 			loadMoreRows();
@@ -425,34 +396,37 @@ void Controller::restoreState(std::unique_ptr<PeerListState> state) {
 	}
 }
 
-void Controller::loadMore(const ReactionId &reaction) {
-	if (reaction.emoji() == u"read"_q) {
-		loadMore(ReactionId());
-		return;
-	} else if (reaction.empty() && _allOffset.isEmpty() && !_all.empty()) {
+void Controller::loadMore(bool more) {
+	const auto page = td_reaction_participants_page(
+		_participants.get(),
+		more,
+		_loadRequestId != 0,
+		!_allOffset.isEmpty(),
+		!_filteredOffset.isEmpty());
+	if (!page.limit) {
 		return;
 	}
 	_api.request(_loadRequestId).cancel();
 
-	const auto &offset = reaction.empty()
-		? _allOffset
-		: _filteredOffset;
+	const auto filtered = (page.reaction != kAll);
+	const auto &reaction = _reactions[page.reaction];
+	const auto &offset = filtered ? _filteredOffset : _allOffset;
 
 	using Flag = MTPmessages_GetMessageReactionsList::Flag;
 	const auto flags = Flag(0)
 		| (offset.isEmpty() ? Flag(0) : Flag::f_offset)
-		| (reaction.empty() ? Flag(0) : Flag::f_reaction);
+		| (filtered ? Flag::f_reaction : Flag(0));
 	_loadRequestId = _api.request(MTPmessages_GetMessageReactionsList(
 		MTP_flags(flags),
 		_peer->input(),
 		MTP_int(_itemId.msg),
 		Data::ReactionToMTP(reaction),
 		MTP_string(offset),
-		MTP_int(offset.isEmpty() ? kPerPageFirst : kPerPage)
+		MTP_int(page.limit)
 	)).done([=](const MTPmessages_MessageReactionsList &result) {
 		_loadRequestId = 0;
-		const auto filtered = !reaction.empty();
-		const auto shown = (reaction == _shownReaction);
+		const auto shown = (page.reaction
+			== td_reaction_participants_shown(_participants.get()));
 		result.match([&](const MTPDmessages_messageReactionsList &data) {
 			const auto sessionData = &session().data();
 			sessionData->processUsers(data.vusers());
@@ -468,13 +442,13 @@ void Controller::loadMore(const ReactionId &reaction) {
 					}
 					const auto reaction = Data::ReactionFromMTP(
 						data.vreaction());
-					if (!shown || appendRow(peer, reaction)) {
-						if (filtered) {
-							_filtered.emplace_back(peer);
-						} else {
-							_all.emplace_back(peer, reaction);
-						}
-					}
+					const auto appended = shown && appendRow(peer, reaction);
+					td_reaction_participants_apply(
+						_participants.get(),
+						page.reaction,
+						{ peer->id.value, reactionToken(reaction) },
+						shown,
+						appended);
 				});
 			}
 		});
@@ -632,12 +606,14 @@ Data::ReactionId DefaultSelectedTab(
 		Data::ReactionId selected,
 		std::shared_ptr<Api::WhoReadList> whoReadIds) {
 	const auto proj = &Data::MessageReaction::id;
-	if (!ranges::contains(item->reactions(), selected, proj)) {
-		selected = {};
+	const auto tab = td_reaction_participants_default(
+		ranges::contains(item->reactions(), selected, proj),
+		selected.empty(),
+		whoReadIds && !whoReadIds->list.empty());
+	if (tab == kRead) {
+		return ReactionId{ u"read"_q };
 	}
-	return (selected.empty() && whoReadIds && !whoReadIds->list.empty())
-		? Data::ReactionId{ u"read"_q }
-		: selected;
+	return (tab == kAll) ? ReactionId() : selected;
 }
 
 not_null<Tabs*> CreateReactionsTabs(

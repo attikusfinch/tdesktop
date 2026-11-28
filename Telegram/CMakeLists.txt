@@ -1228,6 +1228,7 @@ PRIVATE
     history/view/reactions/history_view_reactions_strip.h
     history/view/reactions/history_view_reactions_tabs.cpp
     history/view/reactions/history_view_reactions_tabs.h
+    history/view/reactions/reaction_participants_bridge.h
     history/view/history_view_top_peers_selector.cpp
     history/view/history_view_top_peers_selector.h
     history/view/history_view_about_view.cpp

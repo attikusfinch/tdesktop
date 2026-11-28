@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/view/reactions/history_view_reactions_tabs.h"
 
+#include "history/view/reactions/reaction_participants_bridge.h"
+
 #include "data/data_message_reaction_id.h"
 #include "lang/lang_tag.h"
 #include "ui/controls/who_reacted_context_action.h"
@@ -160,23 +162,43 @@ not_null<Tabs*> CreateTabs(
 		});
 		state->tabs.push_back(tab);
 	};
-	auto sorted = std::vector<Entry>();
-	for (const auto &reaction : items) {
-		if (reaction.id.emoji() == u"read"_q) {
-			append(reaction.id, reaction.count);
-		} else {
-			sorted.emplace_back(reaction.count, reaction.id);
-		}
+	auto counts = std::vector<std::int32_t>();
+	auto read = std::vector<std::uint8_t>();
+	counts.reserve(items.size());
+	read.reserve(items.size());
+	for (const auto &item : items) {
+		counts.push_back(item.count);
+		read.push_back(item.id.emoji() == u"read"_q);
 	}
-	ranges::sort(sorted, std::greater<>(), &Entry::first);
-	const auto count = ranges::accumulate(
-		sorted,
-		0,
-		std::plus<>(),
-		&Entry::first);
-	append(ReactionId(), count);
-	for (const auto &[count, reaction] : sorted) {
-		append(reaction, count);
+	auto order = std::vector<std::size_t>(items.size());
+	auto total = std::int32_t();
+	const auto ties = ParticipantsBridge::td_reaction_participants_tabs(
+		counts.data(),
+		read.data(),
+		items.size(),
+		order.data(),
+		&total);
+	auto firstReaction = order.begin();
+	while (firstReaction != order.end() && read[*firstReaction]) {
+		const auto &item = items[*firstReaction++];
+		append(item.id, item.count);
+	}
+	append(ReactionId(), total);
+	if (ties) {
+		auto sorted = std::vector<Entry>();
+		for (auto i = firstReaction; i != order.end(); ++i) {
+			const auto &item = items[*i];
+			sorted.emplace_back(item.count, item.id);
+		}
+		ranges::sort(sorted, std::greater<>(), &Entry::first);
+		for (const auto &[count, reaction] : sorted) {
+			append(reaction, count);
+		}
+	} else {
+		for (auto i = firstReaction; i != order.end(); ++i) {
+			const auto &item = items[*i];
+			append(item.id, item.count);
+		}
 	}
 	result->move = [=](int x, int y) {
 		tabs->moveToLeft(x, y);
