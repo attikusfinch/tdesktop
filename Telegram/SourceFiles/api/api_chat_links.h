@@ -50,6 +50,8 @@ public:
 	[[nodiscard]] rpl::producer<Update> updates() const;
 
 private:
+	void publishLoaded();
+
 	const not_null<ApiWrap*> _api;
 
 	std::vector<Link> _list;

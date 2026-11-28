@@ -7,6 +7,7 @@ mod auto_download;
 mod birthday;
 mod blocked_peers;
 mod bottom_info;
+mod business_chat_links;
 mod business_hours;
 mod call_volume_item;
 mod chat_filters;

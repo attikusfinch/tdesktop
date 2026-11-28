@@ -163,6 +163,7 @@ PRIVATE
     api/api_chat_invite_bridge.h
     api/api_chat_links.cpp
     api/api_chat_links.h
+    api/api_chat_links_bridge.h
     api/api_chat_participants.cpp
     api/api_chat_participants.h
     api/api_chat_participants_bridge.h
