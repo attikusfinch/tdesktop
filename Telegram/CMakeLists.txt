@@ -271,6 +271,7 @@ PRIVATE
     api/api_user_privacy_bridge.h
     api/api_views.cpp
     api/api_views.h
+    api/api_views_ffi.h
     api/api_websites.cpp
     api/api_websites.h
     api/api_who_reacted.cpp

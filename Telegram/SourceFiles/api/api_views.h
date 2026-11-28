@@ -10,8 +10,13 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "base/timer.h"
 #include "mtproto/sender.h"
 
+#include <cstdint>
+#include <memory>
+#include <vector>
+
 class ApiWrap;
 class PeerData;
+struct ViewsQueues;
 
 namespace Main {
 class Session;
@@ -29,41 +34,26 @@ public:
 	void pollExtendedMedia(not_null<HistoryItem*> item, bool force = false);
 
 private:
-	struct PollExtendedMediaRequest {
-		crl::time when = 0;
-		mtpRequestId id = 0;
-		base::flat_set<MsgId> ids;
-		base::flat_set<MsgId> sent;
-		bool forced = false;
-	};
-
-	void viewsIncrement();
-	void sendPollRequests();
-	void sendPollRequests(
-		const base::flat_map<
-			not_null<PeerData*>,
-			QVector<MTPint>> &prepared);
-
+	void sendRequests(bool polling);
+	void finishPoll(
+		not_null<PeerData*> peer,
+		const std::vector<std::int64_t> &ids,
+		mtpRequestId requestId);
 	void done(
-		QVector<MTPint> ids,
+		not_null<PeerData*> peer,
+		const QVector<MTPint> &ids,
 		const MTPmessages_MessageViews &result,
 		mtpRequestId requestId);
-	void fail(const MTP::Error &error, mtpRequestId requestId);
+	void finishIncrement(
+		not_null<PeerData*> peer,
+		mtpRequestId requestId,
+		bool release);
 
 	const not_null<Main::Session*> _session;
+	std::unique_ptr<ViewsQueues, void(*)(ViewsQueues*)> _queues;
 	MTP::Sender _api;
-
-	base::flat_map<not_null<PeerData*>, base::flat_set<MsgId>> _incremented;
-	base::flat_map<not_null<PeerData*>, base::flat_set<MsgId>> _toIncrement;
-	base::flat_map<not_null<PeerData*>, mtpRequestId> _incrementRequests;
-	base::flat_map<mtpRequestId, not_null<PeerData*>> _incrementByRequest;
 	base::Timer _incrementTimer;
-
-	base::flat_map<
-		not_null<PeerData*>,
-		PollExtendedMediaRequest> _pollRequests;
 	base::Timer _pollTimer;
-
 };
 
 } // namespace Api
