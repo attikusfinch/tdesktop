@@ -37,6 +37,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace ChatHelpers {
 namespace {
 
+namespace Footer = StickersListFooterBridge;
+
 constexpr auto kEmojiSectionSetIdBase = uint64(0x77FF'FFFF'FFFF'FFF0ULL);
 constexpr auto kEmojiSearchLimit = 32;
 
@@ -370,68 +372,57 @@ int StickersListFooter::IconFrameSize() {
 
 void StickersListFooter::enumerateVisibleIcons(
 		Fn<void(const IconInfo &)> callback) const {
-	enumerateIcons([&](const IconInfo &info) {
-		if (info.visible) {
-			callback(info);
-		} else if (info.adjustedLeft > 0) {
-			return false;
-		}
+	const auto visit = Fn<bool(const IconInfo &)>([&](const IconInfo &info) {
+		callback(info);
 		return true;
 	});
+	Footer::td_stickers_footer_enumerate(
+		iconsStrip(), this, ReadIconWidth, &visit, VisitIcon, true);
+}
+
+auto StickersListFooter::iconsStrip() const -> Footer::Strip {
+	return {
+		int(_icons.size()),
+		_iconsLeft - int(base::SafeRound(_iconState.x.current())),
+		width(),
+		_singleWidth,
+	};
+}
+
+auto StickersListFooter::subiconsStrip() const -> Footer::Strip {
+	return {
+		int(EmojiSection::Symbols) - int(EmojiSection::People) + 1,
+		-int(base::SafeRound(_subiconState.x.current())),
+		_subiconsWidth,
+		_singleWidth,
+	};
+}
+
+double StickersListFooter::ReadIconWidth(const void *context, int index) {
+	const auto &self = *static_cast<const StickersListFooter*>(context);
+	return (self._icons[index].setId == AllEmojiSectionSetId())
+		? self._subiconsWidthAnimation.value(self._subiconsExpanded
+			? self._subiconsWidth
+			: self._singleWidth)
+		: self._singleWidth;
+}
+
+bool StickersListFooter::VisitIcon(const void *context, Footer::Icon icon) {
+	const auto &callback = *static_cast<const Fn<bool(const IconInfo &)>*>(
+		context);
+	return callback(icon);
 }
 
 void StickersListFooter::enumerateIcons(
 		Fn<bool(const IconInfo &)> callback) const {
-	auto left = 0;
-	const auto iconsX = int(base::SafeRound(_iconState.x.current()));
-	const auto shift = _iconsLeft - iconsX;
-	const auto emojiId = AllEmojiSectionSetId();
-	const auto right = width();
-	for (auto i = 0, count = int(_icons.size()); i != count; ++i) {
-		const auto &icon = _icons[i];
-		const auto width = (icon.setId == emojiId)
-			? _subiconsWidthAnimation.value(_subiconsExpanded
-				? _subiconsWidth
-				: _singleWidth)
-			: _singleWidth;
-		const auto shifted = shift + left;
-		const auto visible = (shifted + width > 0 && shifted < right);
-		const auto result = callback({
-			.index = i,
-			.left = left,
-			.adjustedLeft = shifted,
-			.width = int(base::SafeRound(width)),
-			.visible = visible,
-		});
-		if (!result) {
-			break;
-		}
-		left += width;
-	}
+	Footer::td_stickers_footer_enumerate(
+		iconsStrip(), this, ReadIconWidth, &callback, VisitIcon, false);
 }
 
 void StickersListFooter::enumerateSubicons(
 		Fn<bool(const IconInfo &)> callback) const {
-	auto left = 0;
-	const auto iconsX = int(base::SafeRound(_subiconState.x.current()));
-	const auto shift = -iconsX;
-	const auto right = _subiconsWidth;
-	using Section = Ui::Emoji::Section;
-	for (auto i = int(Section::People); i <= int(Section::Symbols); ++i) {
-		const auto shifted = shift + left;
-		const auto visible = (shifted + _singleWidth > 0 && shifted < right);
-		const auto result = callback({
-			.index = i - int(Section::People),
-			.left = left,
-			.adjustedLeft = shifted,
-			.width = _singleWidth,
-			.visible = visible,
-		});
-		if (!result) {
-			break;
-		}
-		left += _singleWidth;
-	}
+	Footer::td_stickers_footer_enumerate(
+		subiconsStrip(), nullptr, nullptr, &callback, VisitIcon, false);
 }
 
 auto StickersListFooter::iconInfo(int index) const -> IconInfo {
@@ -445,27 +436,13 @@ auto StickersListFooter::iconInfo(int index) const -> IconInfo {
 			.visible = false,
 		};
 	}
-	auto result = IconInfo();
-	enumerateIcons([&](const IconInfo &info) {
-		if (info.index == index) {
-			result = info;
-			return false;
-		}
-		return true;
-	});
-	return result;
+	return Footer::td_stickers_footer_icon(
+		iconsStrip(), this, ReadIconWidth, index);
 }
 
 auto StickersListFooter::subiconInfo(int index) const -> IconInfo {
-	auto result = IconInfo();
-	enumerateSubicons([&](const IconInfo &info) {
-		if (info.index == index) {
-			result = info;
-			return false;
-		}
-		return true;
-	});
-	return result;
+	return Footer::td_stickers_footer_icon(
+		subiconsStrip(), nullptr, nullptr, index);
 }
 
 void StickersListFooter::preloadImages() {
@@ -487,38 +464,24 @@ void StickersListFooter::validateSelectedIcon(
 		ValidateIconAnimations animations) {
 	_activeByScrollId = setId;
 
-	using EmojiSection = Ui::Emoji::Section;
-	auto favedIconIndex = -1;
-	auto newSelected = -1;
-	auto newSubSelected = -1;
-	const auto emojiSection = SetIdEmojiSection(setId);
-	const auto isEmojiSection = emojiSection.has_value()
-		&& (emojiSection != EmojiSection::Recent);
-	const auto allEmojiSetId = AllEmojiSectionSetId();
-	for (auto i = 0, l = int(_icons.size()); i != l; ++i) {
-		if (_icons[i].setId == setId
-			|| (_icons[i].setId == Data::Stickers::FavedSetId
-				&& setId == Data::Stickers::RecentSetId)) {
-			newSelected = i;
-			break;
-		} else if (_icons[i].setId == Data::Stickers::FavedSetId
-			&& setId != SearchEmojiSectionSetId()) {
-			favedIconIndex = i;
-		} else if (isEmojiSection && _icons[i].setId == allEmojiSetId) {
-			newSelected = i;
-			newSubSelected = setId - EmojiSectionSetId(EmojiSection::People);
-		}
-	}
-	setSelectedIcon(
-		(newSelected >= 0
-			? newSelected
-			: (favedIconIndex >= 0)
-			? favedIconIndex
-			: -1),
-		animations);
-	setSelectedSubicon(
-		(newSubSelected >= 0 ? newSubSelected : 0),
-		animations);
+	const auto section = SetIdEmojiSection(setId);
+	const auto selected = Footer::td_stickers_footer_select(
+		int(_icons.size()),
+		setId,
+		Data::Stickers::FavedSetId,
+		Data::Stickers::RecentSetId,
+		SearchEmojiSectionSetId(),
+		AllEmojiSectionSetId(),
+		(section && section != EmojiSection::Recent)
+			? int(setId - EmojiSectionSetId(EmojiSection::People))
+			: -1,
+		&_icons,
+		[](const void *context, int index) -> std::uint64_t {
+			return (*static_cast<const std::vector<StickerIcon>*>(context)
+				)[index].setId;
+		});
+	setSelectedIcon(selected.icon, animations);
+	setSelectedSubicon(selected.subicon, animations);
 }
 
 void StickersListFooter::updateEmojiSectionWidth() {
@@ -561,11 +524,8 @@ void StickersListFooter::setSelectedIcon(
 	const auto info = iconInfo(_iconState.selected);
 	UpdateAnimated(_iconState.selectionX, info.left, animations);
 	UpdateAnimated(_iconState.selectionWidth, info.width, animations);
-	const auto relativeLeft = info.left - _iconsLeft;
-	const auto iconsWidthForCentering = 2 * relativeLeft + info.width;
-	const auto iconsXFinal = std::clamp(
-		(_iconsLeft + iconsWidthForCentering + _iconsRight - width()) / 2,
-		0,
+	const auto iconsXFinal = Footer::td_stickers_footer_center(
+		info.left, info.width, _iconsRight - _iconsLeft, width(),
 		_iconState.max);
 	if (animations == ValidateIconAnimations::None) {
 		_iconState.x = anim::value(iconsXFinal, iconsXFinal);
@@ -587,12 +547,8 @@ void StickersListFooter::setSelectedSubicon(
 	}
 	_subiconState.selected = newSelected;
 	const auto info = subiconInfo(_subiconState.selected);
-	const auto relativeLeft = info.left;
-	const auto subiconsWidthForCentering = 2 * relativeLeft + info.width;
-	const auto subiconsXFinal = std::clamp(
-		(subiconsWidthForCentering - _subiconsWidth) / 2,
-		0,
-		_subiconState.max);
+	const auto subiconsXFinal = Footer::td_stickers_footer_center(
+		info.left, info.width, 0, _subiconsWidth, _subiconState.max);
 	if (animations == ValidateIconAnimations::None) {
 		_subiconState.x = anim::value(subiconsXFinal, subiconsXFinal);
 		_subiconState.animation.stop();
@@ -880,11 +836,9 @@ void StickersListFooter::mouseMoveEvent(QMouseEvent *e) {
 
 void StickersListFooter::checkDragging(ScrollState &state) {
 	if (state.dragging) {
-		const auto newX = std::clamp(
-			(rtl() ? -1 : 1) * (_iconsMouseDown.x() - _iconsMousePos.x())
-				+ state.draggingStartX,
-			0,
-			state.max);
+		const auto newX = Footer::td_stickers_footer_drag(
+			state.draggingStartX, _iconsMouseDown.x(), _iconsMousePos.x(),
+			state.max, rtl());
 		if (newX != int(base::SafeRound(state.x.current()))) {
 			state.x = anim::value(newX, newX);
 			state.animationStart = 0;
@@ -931,10 +885,9 @@ bool StickersListFooter::finishDragging(ScrollState &state) {
 	if (!state.dragging) {
 		return false;
 	}
-	const auto newX = std::clamp(
-		state.draggingStartX + _iconsMouseDown.x() - _iconsMousePos.x(),
-		0,
-		state.max);
+	const auto newX = Footer::td_stickers_footer_drag(
+		state.draggingStartX, _iconsMouseDown.x(), _iconsMousePos.x(),
+		state.max, false);
 	if (newX != int(base::SafeRound(state.x.current()))) {
 		state.x = anim::value(newX, newX);
 		state.animationStart = 0;
@@ -960,37 +913,25 @@ bool StickersListFooter::eventHook(QEvent *e) {
 
 void StickersListFooter::scrollByWheelEvent(
 		not_null<QWheelEvent*> e) {
-	auto horizontal = (e->angleDelta().x() != 0);
-	auto vertical = (e->angleDelta().y() != 0);
-	if (!horizontal && !vertical) {
+	const auto angle = e->angleDelta();
+	if (angle.isNull()) {
 		return;
 	}
-	auto delta = horizontal
-		? ((rtl() ? -1 : 1) * (e->pixelDelta().x()
-			? e->pixelDelta().x()
-			: e->angleDelta().x()))
-		: (e->pixelDelta().y()
-			? e->pixelDelta().y()
-			: e->angleDelta().y());
-	const auto use = [&](ScrollState &state) {
-		const auto now = int(base::SafeRound(state.x.current()));
-		const auto used = now - delta;
-		const auto next = std::clamp(used, 0, state.max);
-		delta = next - used;
-		if (next != now) {
-			state.x = anim::value(next, next);
-			state.animationStart = 0;
-			state.animation.stop();
-			updateSelected();
-			update();
-		}
-	};
 	const auto index = v::get<IconId>(_selected).index;
-	if (_subiconsExpanded
-		&& _icons[index].setId == AllEmojiSectionSetId()) {
-		use(_subiconState);
-	} else {
-		use(_iconState);
+	auto &state = (_subiconsExpanded
+		&& _icons[index].setId == AllEmojiSectionSetId())
+		? _subiconState
+		: _iconState;
+	const auto pixel = e->pixelDelta();
+	const auto now = int(base::SafeRound(state.x.current()));
+	const auto next = Footer::td_stickers_footer_wheel(
+		angle.x(), angle.y(), pixel.x(), pixel.y(), rtl(), now, state.max);
+	if (next != now) {
+		state.x = anim::value(next, next);
+		state.animationStart = 0;
+		state.animation.stop();
+		updateSelected();
+		update();
 	}
 }
 
@@ -1030,45 +971,29 @@ void StickersListFooter::updateSelected() {
 		return;
 	}
 
-	auto p = mapFromGlobal(_iconsMousePos);
-	auto x = p.x(), y = p.y();
-	if (rtl()) x = width() - x;
-	const auto settingsLeft = _iconsLeft - _singleWidth;
-	auto newOver = OverState(SpecialOver::None);
-	if (_features.stickersSettings
-		&& x >= settingsLeft
-		&& x < settingsLeft + _singleWidth
-		&& y >= _iconsTop
-		&& y < _iconsTop + st().footer) {
-		if (!_icons.empty()) {
-			newOver = SpecialOver::Settings;
-		}
-	} else if (!_icons.empty()) {
-		if (y >= _iconsTop
-			&& y < _iconsTop + st().footer
-			&& x >= _iconsLeft
-			&& x < width() - _iconsRight) {
-			enumerateIcons([&](const IconInfo &info) {
-				if (x >= info.adjustedLeft
-					&& x < info.adjustedLeft + info.width) {
-					newOver = IconId{ .index = info.index };
-					if (_icons[info.index].setId == AllEmojiSectionSetId()) {
-						const auto subx = (x - info.adjustedLeft);
-						enumerateSubicons([&](const IconInfo &info) {
-							if (subx >= info.adjustedLeft
-								&& subx < info.adjustedLeft + info.width) {
-								v::get<IconId>(newOver).subindex = info.index;
-								return false;
-							}
-							return true;
-						});
-					}
-					return false;
-				}
-				return true;
-			});
-		}
-	}
+	const auto position = mapFromGlobal(_iconsMousePos);
+	const auto hover = Footer::td_stickers_footer_hover(
+		{
+			.x = rtl() ? width() - position.x() : position.x(),
+			.y = position.y(),
+			.top = _iconsTop,
+			.height = st().footer,
+			.left = _iconsLeft,
+			.right = width() - _iconsRight,
+			.settings = _features.stickersSettings,
+		},
+		iconsStrip(),
+		subiconsStrip(),
+		this,
+		ReadIconWidth,
+		[](const void *context, int index) {
+			const auto &self = *static_cast<const StickersListFooter*>(
+				context);
+			return self._icons[index].setId == AllEmojiSectionSetId();
+		});
+	const auto newOver = (hover.icon >= 0)
+		? OverState(IconId{ .index = hover.icon, .subindex = hover.subicon })
+		: OverState(hover.icon == -2 ? SpecialOver::Settings : SpecialOver::None);
 	if (newOver != _selected) {
 		if (newOver == SpecialOver::None) {
 			setCursor(style::cur_default);
@@ -1163,19 +1088,10 @@ void StickersListFooter::refreshSubiconsGeometry() {
 	_subiconState.x.finish();
 	_subiconState.animationStart = 0;
 	_subiconState.animation.stop();
-	const auto half = _singleWidth / 2;
 	const auto count = int(Section::Symbols) - int(Section::Recent);
 	const auto widthMax = count * _singleWidth;
-	const auto widthMin = 5 * _singleWidth + half;
-	const auto collapsedWidth = int(_icons.size()) * _singleWidth;
-	_subiconsWidth = std::clamp(
-		width() + _singleWidth - collapsedWidth,
-		widthMin,
-		widthMax);
-	if (_subiconsWidth < widthMax) {
-		_subiconsWidth = half
-		+ (((_subiconsWidth - half) / _singleWidth) * _singleWidth);
-	}
+	_subiconsWidth = Footer::td_stickers_footer_subicons_width(
+		width(), _singleWidth, int(_icons.size()), count);
 	_subiconState.max = std::max(
 		widthMax - _subiconsWidth,
 		0);

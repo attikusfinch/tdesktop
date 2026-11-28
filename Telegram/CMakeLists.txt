@@ -626,6 +626,7 @@ PRIVATE
     chat_helpers/stickers_gift_box_pack.h
     chat_helpers/stickers_list_footer.cpp
     chat_helpers/stickers_list_footer.h
+    chat_helpers/stickers_list_footer_bridge.h
     chat_helpers/stickers_list_widget.cpp
     chat_helpers/stickers_list_widget.h
     chat_helpers/stickers_lottie.cpp
@@ -1279,6 +1280,7 @@ PRIVATE
     history/view/history_view_item_preview.h
     history/view/history_view_keyboard_text_selection.cpp
     history/view/history_view_keyboard_text_selection.h
+    history/view/keyboard_selection_bridge.h
     history/view/history_view_list_widget.cpp
     history/view/history_view_list_widget.h
     history/view/history_view_message.cpp
