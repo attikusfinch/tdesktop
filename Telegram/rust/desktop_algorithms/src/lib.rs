@@ -35,6 +35,7 @@ mod export_json;
 mod export_media_paths;
 mod format_values;
 mod global_privacy;
+mod history_emoji_effects;
 mod image_locations;
 mod inline_bot_attach;
 mod inline_bot_layout;

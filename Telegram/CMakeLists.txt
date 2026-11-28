@@ -1259,6 +1259,7 @@ PRIVATE
     history/view/history_view_element.h
     history/view/history_view_emoji_interactions.cpp
     history/view/history_view_emoji_interactions.h
+    history/view/history_view_emoji_effects_bridge.h
     history/view/history_view_empty_list_bubble.cpp
     history/view/history_view_empty_list_bubble.h
     history/view/history_view_fake_items.cpp
