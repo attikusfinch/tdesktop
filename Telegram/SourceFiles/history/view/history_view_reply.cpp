@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/view/history_view_reply.h"
 
+#include "history/view/reply_preview_bridge.h"
+
 #include "core/click_handler_types.h"
 #include "core/ui_integration.h"
 #include "data/stickers/data_custom_emoji.h"
@@ -44,7 +46,17 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace HistoryView {
 namespace {
 
-constexpr auto kNonExpandedLinesLimit = 5;
+using namespace ReplyPreviewBridge;
+
+[[nodiscard]] int PreviewSkip(bool visible) {
+	return tdesktop_reply_preview_skip(
+		visible,
+		st::messageQuoteStyle.outline,
+		st::historyReplyPreviewMargin.left(),
+		st::historyReplyPreview,
+		st::historyReplyPreviewMargin.right(),
+		st::historyReplyPadding.left());
+}
 
 [[nodiscard]] QImage MakeTaskImage() {
 	const auto diameter = st::normalFont->ascent;
@@ -492,7 +504,7 @@ void Reply::update(
 }
 
 bool Reply::expand() {
-	if (!_expandable || _expanded) {
+	if (!tdesktop_reply_can_expand(_expandable, _expanded)) {
 		return false;
 	}
 	_expanded = true;
@@ -663,13 +675,7 @@ void Reply::updateName(
 	const auto name = sender
 		? senderName(sender, shorten)
 		: senderName(view, data, shorten);
-	const auto previewSkip = _hasPreview
-		? (st::messageQuoteStyle.outline
-			+ st::historyReplyPreviewMargin.left()
-			+ st::historyReplyPreview
-			+ st::historyReplyPreviewMargin.right()
-			- st::historyReplyPadding.left())
-		: 0;
+	const auto previewSkip = PreviewSkip(_hasPreview);
 	auto nameFull = TextWithEntities();
 	if (displayAsExternal && !groupNameAdded && !fields.storyId) {
 		nameFull.append(PeerEmoji(sender));
@@ -700,16 +706,26 @@ void Reply::updateName(
 	if (sender) {
 		_nameVersion = sender->nameVersion();
 	}
-	const auto nameMaxWidth = previewSkip
-		+ _name.maxWidth()
-		+ nameIconsSkip();
-	const auto optimalTextSize = _multiline
-		? countMultilineOptimalSize(previewSkip)
-		: QSize(
-			(previewSkip
-				+ std::min(_text.maxWidth(), st::maxSignatureSize)),
-			st::normalFont->height);
-	_maxWidth = std::max(nameMaxWidth, optimalTextSize.width());
+	const auto nameWidth = _name.maxWidth();
+	const auto icons = nameIconsSkip();
+	const auto optimalTextSize = [&] {
+		if (_multiline) {
+			return countMultilineOptimalSize(previewSkip);
+		}
+		const auto size = tdesktop_reply_text_size(
+			_text.maxWidth(),
+			0,
+			previewSkip,
+			st::maxSignatureSize,
+			st::normalFont->height,
+			false);
+		return QSize(size.width, size.height);
+	}();
+	_maxWidth = tdesktop_reply_max_width(
+		nameWidth,
+		optimalTextSize.width(),
+		previewSkip,
+		icons);
 	if (!data->displaying()) {
 		const auto unavailable = data->unavailable();
 		_stateText = ((fields.messageId || fields.storyId) && !unavailable)
@@ -718,19 +734,20 @@ void Reply::updateName(
 			? tr::lng_deleted_story(tr::now)
 			: tr::lng_deleted_message(tr::now);
 		const auto phraseWidth = st::msgDateFont->width(_stateText);
-		_maxWidth = unavailable
-			? phraseWidth
-			: std::max(_maxWidth, phraseWidth);
+		_maxWidth = tdesktop_reply_state_width(
+			_maxWidth, phraseWidth, unavailable);
 	} else {
 		_stateText = QString();
 	}
 	_maxWidth = st::historyReplyPadding.left()
 		+ _maxWidth
 		+ st::historyReplyPadding.right();
-	_minHeight = st::historyReplyPadding.top()
-		+ st::msgServiceNameFont->height
-		+ optimalTextSize.height()
-		+ st::historyReplyPadding.bottom();
+	_minHeight = tdesktop_reply_height(
+		st::historyReplyPadding.top(),
+		st::historyReplyPadding.bottom(),
+		st::msgServiceNameFont->height,
+		optimalTextSize.height(),
+		false);
 }
 
 bool Reply::hasBackgroundEmoji() const {
@@ -745,44 +762,44 @@ int Reply::nameIconsSkip() const {
 }
 
 int Reply::previewSkip() const {
-	return (_hasPreview && !_previewHidden)
-		? (st::messageQuoteStyle.outline
-			+ st::historyReplyPreviewMargin.left()
-			+ st::historyReplyPreview
-			+ st::historyReplyPreviewMargin.right()
-			- st::historyReplyPadding.left())
-		: 0;
+	return PreviewSkip(_hasPreview && !_previewHidden);
 }
 
 int Reply::resizeToWidth(int width) const {
 	_ripple.animation = nullptr;
 
-	const auto innerw = width
-		- st::historyReplyPadding.left()
-		- st::historyReplyPadding.right();
-	_previewHidden = 0;
-	_previewHidden = (width < _maxWidth
-		&& (innerw - previewSkip() < _text.minResizeWidth())) ? 1 : 0;
-	if (width >= _maxWidth || !_multiline) {
+	const auto widths = tdesktop_reply_widths(
+		width,
+		_maxWidth,
+		st::historyReplyPadding.left(),
+		st::historyReplyPadding.right(),
+		PreviewSkip(_hasPreview),
+		nameIconsSkip(),
+		(width < _maxWidth) ? _text.minResizeWidth() : 0,
+		_multiline);
+	_previewHidden = widths.hidden;
+	if (!widths.measure) {
 		_nameTwoLines = 0;
 		_expandable = _minHeightExpandable;
 		_height = _minHeight;
 		return height();
 	}
-	const auto previewSkip = Reply::previewSkip();
-	const auto namew = innerw - previewSkip - nameIconsSkip();
-	const auto desiredNameHeight = _name.countHeight(namew);
-	_nameTwoLines = (desiredNameHeight > st::semiboldFont->height) ? 1 : 0;
-	const auto nameh = (_nameTwoLines ? 2 : 1) * st::semiboldFont->height;
-	const auto firstLineSkip = _nameTwoLines ? 0 : previewSkip;
+	const auto desiredNameHeight = _name.countHeight(widths.name);
+	_nameTwoLines = tdesktop_reply_name_wrap(
+		desiredNameHeight, st::semiboldFont->height);
+	const auto firstLineSkip = tdesktop_reply_first_skip(
+		_nameTwoLines, widths.skip);
 	auto elided = false;
 	const auto texth = _text.countDimensions(
-		textGeometry(innerw, firstLineSkip, &elided)).height;
+		textGeometry(widths.inner, firstLineSkip, &elided)).height;
 	_expandable = elided ? 1 : 0;
-	_height = st::historyReplyPadding.top()
-		+ nameh
-		+ std::max(texth, st::normalFont->height)
-		+ st::historyReplyPadding.bottom();
+	_height = tdesktop_reply_height(
+		st::historyReplyPadding.top(),
+		st::historyReplyPadding.bottom(),
+		st::semiboldFont->height,
+		tdesktop_reply_text_size(
+			0, texth, 0, 0, st::normalFont->height, true).height,
+		_nameTwoLines);
 	return height();
 }
 
@@ -791,13 +808,12 @@ Ui::Text::GeometryDescriptor Reply::textGeometry(
 		int firstLineSkip,
 		bool *outElided) const {
 	return { .layout = [=](int line) {
-		const auto skip = (line ? 0 : firstLineSkip);
-		const auto elided = !_multiline
-			|| (!_expanded && (line + 1 >= kNonExpandedLinesLimit));
+		const auto geometry = tdesktop_reply_line(
+			available, firstLineSkip, line, _multiline, _expanded);
 		return Ui::Text::LineGeometry{
-			.left = skip,
-			.width = available - skip,
-			.elided = elided,
+			.left = geometry.left,
+			.width = geometry.width,
+			.elided = geometry.elided,
 		};
 	}, .outElided = outElided };
 }
@@ -817,10 +833,14 @@ QSize Reply::countMultilineOptimalSize(
 	const auto result = _text.countDimensions(
 		textGeometry(max, previewSkip, &elided));
 	_minHeightExpandable = elided ? 1 : 0;
-	return {
-		result.width + st::historyReplyPadding.right(),
-		std::max(result.height, st::normalFont->height),
-	};
+	const auto size = tdesktop_reply_text_size(
+		result.width,
+		result.height,
+		st::historyReplyPadding.right(),
+		0,
+		st::normalFont->height,
+		true);
+	return { size.width, size.height };
 }
 
 void Reply::paint(
@@ -919,21 +939,26 @@ void Reply::paint(
 		}
 	}
 
-	auto previewSkip = Reply::previewSkip();
-	if (w <= st::historyReplyPadding.left() + previewSkip) {
-		previewSkip = 0;
-	}
-	const auto hasPreview = (previewSkip > 0);
-
 	const auto pausedSpoiler = context.paused
 		|| On(PowerSaving::kChatSpoiler);
-	auto textLeft = x + st::historyReplyPadding.left();
-	auto textTop = y
-		+ st::historyReplyPadding.top()
-		+ (st::msgServiceNameFont->height * (_nameTwoLines ? 2 : 1));
-	if (w > st::historyReplyPadding.left()) {
+	const auto geometry = tdesktop_reply_paint(
+		x,
+		y,
+		w,
+		st::historyReplyPadding.left(),
+		st::historyReplyPadding.top(),
+		st::historyReplyPreviewMargin.left(),
+		st::historyReplyPreviewMargin.top(),
+		st::historyReplyPreview,
+		Reply::previewSkip(),
+		st::msgServiceNameFont->height,
+		st::msgDateFont->height,
+		_nameTwoLines,
+		style::RightToLeft());
+	const auto previewSkip = geometry.skip;
+	if (geometry.drawContent) {
 		if (_displaying) {
-			if (hasPreview) {
+			if (previewSkip > 0) {
 				const auto data = view->data()->Get<HistoryMessageReply>();
 				const auto message = data
 					? data->resolvedMessage.get()
@@ -976,12 +1001,11 @@ void Reply::paint(
 					return nullptr;
 				}();
 				if (image) {
-					auto to = style::rtlrect(
-						x + st::historyReplyPreviewMargin.left(),
-						y + st::historyReplyPreviewMargin.top(),
+					const auto to = QRect(
+						geometry.previewX,
+						geometry.previewY,
 						st::historyReplyPreview,
-						st::historyReplyPreview,
-						w + 2 * x);
+						st::historyReplyPreview);
 					const auto preview = image->pixSingle(
 						image->size() / style::DevicePixelRatio(),
 						{
@@ -1008,11 +1032,18 @@ void Reply::paint(
 					}
 				}
 			}
-			const auto textw = w
-				- st::historyReplyPadding.left()
-				- st::historyReplyPadding.right();
-			const auto namew = textw - previewSkip - nameIconsSkip();
-			auto firstLineSkip = _nameTwoLines ? 0 : previewSkip;
+			const auto widths = tdesktop_reply_widths(
+				w,
+				w,
+				st::historyReplyPadding.left(),
+				st::historyReplyPadding.right(),
+				previewSkip,
+				nameIconsSkip(),
+				0,
+				false);
+			const auto namew = widths.name;
+			const auto firstLineSkip = tdesktop_reply_first_skip(
+				_nameTwoLines, previewSkip);
 			if (namew > 0) {
 				p.setPen(!inBubble
 					? st->msgImgReplyBarColor()->c
@@ -1024,11 +1055,11 @@ void Reply::paint(
 					: stm->msgServiceFg->c);
 				_name.drawLeftElided(
 					p,
-					x + st::historyReplyPadding.left() + previewSkip,
-					y + st::historyReplyPadding.top(),
+					geometry.nameX,
+					geometry.nameY,
 					namew,
-					w + 2 * x,
-					_nameTwoLines ? 2 : 1);
+					geometry.outerWidth,
+					geometry.lines);
 
 				p.setPen(inBubble
 					? stm->historyTextFg
@@ -1050,8 +1081,8 @@ void Reply::paint(
 					replyToTextPalette = &*copy;
 				}
 				_text.draw(p, {
-					.position = { textLeft, textTop },
-					.geometry = textGeometry(textw, firstLineSkip),
+					.position = { geometry.textX, geometry.textY },
+					.geometry = textGeometry(widths.inner, firstLineSkip),
 					.palette = replyToTextPalette,
 					.spoiler = Ui::Text::DefaultSpoilerCache(),
 					.now = context.now,
@@ -1066,14 +1097,12 @@ void Reply::paint(
 			p.setFont(st::msgDateFont);
 			p.setPen(cache->icon);
 			p.drawTextLeft(
-				textLeft,
-				(y
-					+ st::historyReplyPadding.top()
-					+ (st::msgDateFont->height / 2)),
-				w + 2 * x,
+				geometry.textX,
+				geometry.stateY,
+				geometry.outerWidth,
 				st::msgDateFont->elided(
 					_stateText,
-					x + w - textLeft - st::historyReplyPadding.right()));
+					x + w - geometry.textX - st::historyReplyPadding.right()));
 		}
 	}
 }
