@@ -9,6 +9,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "base/event_filter.h"
 #include "data/data_birthday.h"
+#include "data/data_birthday_bridge.h"
 #include "lang/lang_keys.h"
 #include "ui/layers/generic_box.h"
 #include "ui/widgets/vertical_drum_picker.h"
@@ -146,13 +147,7 @@ void EditBirthdayBox(
 			: minYear + yearsIndex;
 		const auto daysCount = (year == maxYear && month == max.month())
 			? max.day()
-			: (month == 2)
-			? ((!year || (!(year % 4) && ((year % 100) || !(year % 400))))
-				? 29
-				: 28)
-			: ((month == 4) || (month == 6) || (month == 9) || (month == 11))
-			? 30
-			: 31;
+			: tdesktop_birthday_month_days(year, month);
 		const auto daysStartIndex = std::clamp(
 			(state->days.current()
 				? state->days.current()->index()

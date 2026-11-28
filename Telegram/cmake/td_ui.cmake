@@ -158,6 +158,7 @@ PRIVATE
     data/data_authorization.h
     data/data_birthday.cpp
     data/data_birthday.h
+    data/data_birthday_bridge.h
     data/data_bot_info_draft.cpp
     data/data_bot_info_draft.h
     data/data_bot_info_localization.cpp
