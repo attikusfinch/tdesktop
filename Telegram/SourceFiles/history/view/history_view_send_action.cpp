@@ -24,20 +24,15 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace HistoryView {
 namespace {
 
-constexpr auto kStatusShowClientsideTyping = 6 * crl::time(1000);
-constexpr auto kStatusShowClientsideRecordVideo = 6 * crl::time(1000);
-constexpr auto kStatusShowClientsideUploadVideo = 6 * crl::time(1000);
-constexpr auto kStatusShowClientsideRecordVoice = 6 * crl::time(1000);
-constexpr auto kStatusShowClientsideUploadVoice = 6 * crl::time(1000);
-constexpr auto kStatusShowClientsideRecordRound = 6 * crl::time(1000);
-constexpr auto kStatusShowClientsideUploadRound = 6 * crl::time(1000);
-constexpr auto kStatusShowClientsideUploadPhoto = 6 * crl::time(1000);
-constexpr auto kStatusShowClientsideUploadFile = 6 * crl::time(1000);
-constexpr auto kStatusShowClientsideChooseLocation = 6 * crl::time(1000);
-constexpr auto kStatusShowClientsideChooseContact = 6 * crl::time(1000);
-constexpr auto kStatusShowClientsideChooseSticker = 6 * crl::time(1000);
-constexpr auto kStatusShowClientsidePlayGame = 10 * crl::time(1000);
-constexpr auto kStatusShowClientsideSpeaking = 6 * crl::time(1000);
+using namespace SendActionBridge;
+
+User UserKey(UserData *user) {
+	return reinterpret_cast<User>(user);
+}
+
+UserData *UserFromKey(User user) {
+	return reinterpret_cast<UserData*>(user);
+}
 
 } // namespace
 
@@ -48,6 +43,7 @@ SendActionPainter::SendActionPainter(
 , _rootId(rootId)
 , _weak(&_history->session())
 , _st(st::dialogsTextStyle)
+, _activity(tdesktop_send_action_create())
 , _sendActionText(st::dialogsTextWidthMin) {
 }
 
@@ -58,76 +54,49 @@ void SendActionPainter::setTopic(Data::ForumTopic *topic) {
 bool SendActionPainter::updateNeedsAnimating(
 		not_null<UserData*> user,
 		const MTPSendMessageAction &action) {
-	using Type = Api::SendProgressType;
 	if (action.type() == mtpc_sendMessageCancelAction) {
 		clear(user);
 		return false;
 	}
 
 	const auto now = crl::now();
-	const auto emplaceAction = [&](
-			Type type,
-			crl::time duration,
-			int progress = 0) {
-		_sendActions.emplace_or_assign(user, type, now + duration, progress);
+	const auto record = [&](Type type, int progress = 0) {
+		tdesktop_send_action_record(
+			_activity.get(),
+			UserKey(user.get()),
+			now,
+			type,
+			progress);
 	};
 	action.match([&](const MTPDsendMessageTypingAction &) {
-		_typing.emplace_or_assign(user, now + kStatusShowClientsideTyping);
+		record(Type::Typing);
 	}, [&](const MTPDsendMessageRecordVideoAction &) {
-		emplaceAction(Type::RecordVideo, kStatusShowClientsideRecordVideo);
+		record(Type::RecordVideo);
 	}, [&](const MTPDsendMessageRecordAudioAction &) {
-		emplaceAction(Type::RecordVoice, kStatusShowClientsideRecordVoice);
+		record(Type::RecordVoice);
 	}, [&](const MTPDsendMessageRecordRoundAction &) {
-		emplaceAction(Type::RecordRound, kStatusShowClientsideRecordRound);
+		record(Type::RecordRound);
 	}, [&](const MTPDsendMessageGeoLocationAction &) {
-		emplaceAction(
-			Type::ChooseLocation,
-			kStatusShowClientsideChooseLocation);
+		record(Type::ChooseLocation);
 	}, [&](const MTPDsendMessageChooseContactAction &) {
-		emplaceAction(
-			Type::ChooseContact,
-			kStatusShowClientsideChooseContact);
+		record(Type::ChooseContact);
 	}, [&](const MTPDsendMessageUploadVideoAction &data) {
-		emplaceAction(
-			Type::UploadVideo,
-			kStatusShowClientsideUploadVideo,
-			data.vprogress().v);
+		record(Type::UploadVideo, data.vprogress().v);
 	}, [&](const MTPDsendMessageUploadAudioAction &data) {
-		emplaceAction(
-			Type::UploadVoice,
-			kStatusShowClientsideUploadVoice,
-			data.vprogress().v);
+		record(Type::UploadVoice, data.vprogress().v);
 	}, [&](const MTPDsendMessageUploadRoundAction &data) {
-		emplaceAction(
-			Type::UploadRound,
-			kStatusShowClientsideUploadRound,
-			data.vprogress().v);
+		record(Type::UploadRound, data.vprogress().v);
 	}, [&](const MTPDsendMessageUploadPhotoAction &data) {
-		emplaceAction(
-			Type::UploadPhoto,
-			kStatusShowClientsideUploadPhoto,
-			data.vprogress().v);
+		record(Type::UploadPhoto, data.vprogress().v);
 	}, [&](const MTPDsendMessageUploadDocumentAction &data) {
-		emplaceAction(
-			Type::UploadFile,
-			kStatusShowClientsideUploadFile,
-			data.vprogress().v);
+		record(Type::UploadFile, data.vprogress().v);
 	}, [&](const MTPDsendMessageGamePlayAction &) {
-		const auto i = _sendActions.find(user);
-		if ((i == end(_sendActions))
-			|| (i->second.type == Type::PlayGame)
-			|| (i->second.until <= now)) {
-			emplaceAction(Type::PlayGame, kStatusShowClientsidePlayGame);
-		}
+		record(Type::PlayGame);
 	}, [&](const MTPDspeakingInGroupCallAction &) {
-		_speaking.emplace_or_assign(
-			user,
-			now + kStatusShowClientsideSpeaking);
+		record(Type::Speaking);
 	}, [&](const MTPDsendMessageHistoryImportAction &) {
 	}, [&](const MTPDsendMessageChooseStickerAction &) {
-		emplaceAction(
-			Type::ChooseSticker,
-			kStatusShowClientsideChooseSticker);
+		record(Type::ChooseSticker);
 	}, [&](const MTPDsendMessageEmojiInteraction &) {
 		Unexpected("EmojiInteraction here.");
 	}, [&](const MTPDsendMessageEmojiInteractionSeen &) {
@@ -151,30 +120,19 @@ bool SendActionPainter::paint(
 		crl::time ms) {
 	if (_sendActionAnimation) {
 		const auto animationWidth = _sendActionAnimation.width();
-		const auto extraAnimationWidth = _animationLeft
-			? animationWidth * 2
-			: 0;
-		const auto left
-			= (availableWidth < _animationLeft + extraAnimationWidth)
-				? 0
-				: _animationLeft;
+		const auto layout = tdesktop_send_action_paint(
+			availableWidth,
+			_animationLeft,
+			animationWidth);
 		_sendActionAnimation.paint(
 			p,
 			color,
-			left + x,
+			layout.animationLeft + x,
 			y + st::normalFont->ascent,
 			outerWidth,
 			ms);
-		// availableWidth should be the same
-		// if an animation is in the middle of text.
-		if (!left) {
-			x += animationWidth;
-			availableWidth -= _animationLeft
-				? extraAnimationWidth
-				: animationWidth;
-		}
 		p.setPen(color);
-		_sendActionText.drawElided(p, x, y, availableWidth);
+		_sendActionText.drawElided(p, x + layout.textOffset, y, layout.textWidth);
 		return true;
 	}
 	return false;
@@ -209,56 +167,23 @@ bool SendActionPainter::updateNeedsAnimating(crl::time now, bool force) {
 	if (!_weak) {
 		return false;
 	}
-	auto sendActionChanged = false;
-	auto speakingChanged = false;
-	for (auto i = begin(_typing); i != end(_typing);) {
-		if (now >= i->second) {
-			i = _typing.erase(i);
-			sendActionChanged = true;
-		} else {
-			++i;
-		}
-	}
-	for (auto i = begin(_speaking); i != end(_speaking);) {
-		if (now >= i->second) {
-			i = _speaking.erase(i);
-			speakingChanged = true;
-		} else {
-			++i;
-		}
-	}
-	for (auto i = begin(_sendActions); i != end(_sendActions);) {
-		if (now >= i->second.until) {
-			i = _sendActions.erase(i);
-			sendActionChanged = true;
-		} else {
-			++i;
-		}
-	}
-	const auto wasSpeakingAnimation = !!_speakingAnimation;
-	if (force || sendActionChanged || speakingChanged) {
-		QString newTypingString;
-		auto animationLeft = 0;
-		auto typingCount = _typing.size();
-		if (typingCount > 2) {
-			newTypingString = tr::lng_many_typing(tr::now, lt_count, typingCount);
-		} else if (typingCount > 1) {
-			newTypingString = tr::lng_users_typing(
-				tr::now,
-				lt_user,
-				begin(_typing)->first->firstName,
-				lt_second_user,
-				(end(_typing) - 1)->first->firstName);
-		} else if (typingCount) {
-			newTypingString = _history->peer->isUser()
-				? tr::lng_typing(tr::now)
-				: tr::lng_user_typing(
-					tr::now,
-					lt_user,
-					begin(_typing)->first->firstName);
-		} else if (!_sendActions.empty()) {
-			// Handles all actions except game playing.
-			using Type = Api::SendProgressType;
+	struct Context {
+		SendActionPainter *self;
+		QString text;
+		int animationLeft = 0;
+	} context{ this, QString() };
+	const auto update = tdesktop_send_action_update(
+		_activity.get(),
+		now,
+		force,
+		&context,
+		[](void *opaque) {
+			return !!static_cast<Context*>(opaque)->self->_speakingAnimation;
+		},
+		[](void *opaque, User user, Type type) {
+			auto &context = *static_cast<Context*>(opaque);
+			const auto self = context.self;
+			auto &newTypingString = context.text;
 			const auto sendActionString = [](
 					Type type,
 					const QString &name) -> QString {
@@ -298,127 +223,137 @@ bool SendActionPainter::updateNeedsAnimating(crl::time now, bool force) {
 				};
 				return QString();
 			};
-			for (const auto &[user, action] : _sendActions) {
-				const auto isNamed = !_history->peer->isUser();
-				newTypingString = sendActionString(
-					action.type,
-					isNamed ? user->firstName : QString());
-				if (!newTypingString.isEmpty()) {
-					_sendActionAnimation.start(action.type);
-
-					// Add an animation to the middle of text.
-					const auto &lang = Lang::GetInstance();
-					if (lang.supportChoosingStickerReplacement()
-							&& (action.type == Type::ChooseSticker)) {
-						const auto index = newTypingString.size()
-							- lang.rightIndexChoosingStickerReplacement(
-								isNamed);
-						animationLeft = Ui::Text::String(
-							_st,
-							newTypingString.mid(0, index)).maxWidth();
-
-						if (!_spacesCount) {
-							// We have to use QFontMetricsF instead of
-							// FontData::spacew for more precise calculation.
-							const auto mf = QFontMetricsF(_st.font->f);
-							_spacesCount = base::SafeRound(
-								_sendActionAnimation.widthNoMargins()
-									/ mf.horizontalAdvance(' '));
-						}
-						newTypingString = newTypingString.replace(
-							index,
-							Lang::kChoosingStickerReplacement.utf8().size(),
-							QString().fill(' ', _spacesCount).constData(),
-							_spacesCount);
-					}
-
-					break;
-				}
-			}
-
-			// Everyone in sendActions are playing a game.
+			const auto isNamed = !self->_history->peer->isUser();
+			newTypingString = sendActionString(
+				type,
+				isNamed ? UserFromKey(user)->firstName : QString());
 			if (newTypingString.isEmpty()) {
-				int playingCount = _sendActions.size();
-				if (playingCount > 2) {
-					newTypingString = tr::lng_many_playing_game(
-						tr::now,
-						lt_count,
-						playingCount);
-				} else if (playingCount > 1) {
-					newTypingString = tr::lng_users_playing_game(
+				return Candidate::Skip;
+			}
+			self->_sendActionAnimation.start(type);
+
+			// Add an animation to the middle of text.
+			const auto &lang = Lang::GetInstance();
+			if (lang.supportChoosingStickerReplacement()
+					&& (type == Type::ChooseSticker)) {
+				const auto index = newTypingString.size()
+					- lang.rightIndexChoosingStickerReplacement(
+						isNamed);
+				context.animationLeft = Ui::Text::String(
+					self->_st,
+					newTypingString.mid(0, index)).maxWidth();
+
+				if (!self->_spacesCount) {
+					// We have to use QFontMetricsF instead of
+					// FontData::spacew for more precise calculation.
+					const auto mf = QFontMetricsF(self->_st.font->f);
+					self->_spacesCount = base::SafeRound(
+						self->_sendActionAnimation.widthNoMargins()
+							/ mf.horizontalAdvance(' '));
+				}
+				newTypingString = newTypingString.replace(
+					index,
+					Lang::kChoosingStickerReplacement.utf8().size(),
+					QString().fill(' ', self->_spacesCount).constData(),
+					self->_spacesCount);
+			}
+			return newTypingString.isEmpty()
+				? Candidate::EmptyAfterReplacement
+				: Candidate::Shown;
+		});
+	using Status = Update::Status;
+	using Speaking = Update::Speaking;
+	using Size = Group::Size;
+	if (update.status != Status::Keep) {
+		auto &text = context.text;
+		const auto &group = update.group;
+		if (update.status == Status::Typing) {
+			if (group.size == Size::Many) {
+				text = tr::lng_many_typing(tr::now, lt_count, group.count);
+			} else if (group.size == Size::Two) {
+				text = tr::lng_users_typing(
+					tr::now,
+					lt_user,
+					UserFromKey(group.first)->firstName,
+					lt_second_user,
+					UserFromKey(group.last)->firstName);
+			} else {
+				text = _history->peer->isUser()
+					? tr::lng_typing(tr::now)
+					: tr::lng_user_typing(
 						tr::now,
 						lt_user,
-						begin(_sendActions)->first->firstName,
-						lt_second_user,
-						(end(_sendActions) - 1)->first->firstName);
-				} else {
-					newTypingString = _history->peer->isUser()
-						? tr::lng_playing_game(tr::now)
-						: tr::lng_user_playing_game(
-							tr::now,
-							lt_user,
-							begin(_sendActions)->first->firstName);
-				}
-				_sendActionAnimation.start(Type::PlayGame);
+						UserFromKey(group.first)->firstName);
 			}
-		}
-		if (typingCount > 0) {
-			_sendActionAnimation.start(Api::SendProgressType::Typing);
-		} else if (newTypingString.isEmpty()) {
+			_sendActionAnimation.start(Type::Typing);
+		} else if (update.status == Status::Game) {
+			if (group.size == Size::Many) {
+				text = tr::lng_many_playing_game(tr::now, lt_count, group.count);
+			} else if (group.size == Size::Two) {
+				text = tr::lng_users_playing_game(
+					tr::now,
+					lt_user,
+					UserFromKey(group.first)->firstName,
+					lt_second_user,
+					UserFromKey(group.last)->firstName);
+			} else {
+				text = _history->peer->isUser()
+					? tr::lng_playing_game(tr::now)
+					: tr::lng_user_playing_game(
+						tr::now,
+						lt_user,
+						UserFromKey(group.first)->firstName);
+			}
+			_sendActionAnimation.start(Type::PlayGame);
+			if (text.isEmpty()) {
+				_sendActionAnimation.tryToFinish();
+			}
+		} else if (update.status == Status::Finish) {
 			_sendActionAnimation.tryToFinish();
 		}
-		if (_sendActionString != newTypingString) {
-			_sendActionString = newTypingString;
+		if (_sendActionString != text) {
+			_sendActionString = text;
 			_sendActionText.setText(
 				st::dialogsTextStyle,
 				_sendActionString,
 				Ui::NameTextOptions());
 		}
-		if (_animationLeft != animationLeft) {
-			_animationLeft = animationLeft;
+		if (_animationLeft != context.animationLeft) {
+			_animationLeft = context.animationLeft;
 		}
-		if (_speaking.empty()) {
-			_speakingAnimation.tryToFinish();
-		} else {
-			_speakingAnimation.start(Api::SendProgressType::Speaking);
-		}
-	} else if (_speaking.empty() && _speakingAnimation) {
+	}
+	if (update.speaking == Speaking::Start) {
+		_speakingAnimation.start(Type::Speaking);
+	} else if (update.speaking == Speaking::Finish
+		|| (update.speaking == Speaking::FinishIfAnimating
+			&& _speakingAnimation)) {
 		_speakingAnimation.tryToFinish();
 	}
-	const auto sendActionResult = !_typing.empty() || !_sendActions.empty();
-	const auto speakingResult = !_speaking.empty() || wasSpeakingAnimation;
-	if (force
-		|| sendActionChanged
-		|| (sendActionResult && !anim::Disabled())) {
+	const auto shouldNotify = [](Notify notify) {
+		return notify == Notify::Always
+			|| (notify == Notify::IfAnimationsEnabled && !anim::Disabled());
+	};
+	if (shouldNotify(update.actionNotify)) {
 		const auto width = _sendActionAnimation.width() + _animationLeft;
 		_history->peer->owner().sendActionManager().updateAnimation({
 			_topic ? ((Data::Thread*)_topic) : _history,
 			{ 0, 0, width, st::normalFont->height },
-			(force || sendActionChanged)
+			update.actionNotify == Notify::Always
 		});
 	}
-	if (force
-		|| speakingChanged
-		|| (speakingResult && !anim::Disabled())) {
+	if (shouldNotify(update.speakingNotify)) {
 		_history->peer->owner().sendActionManager().updateSpeakingAnimation({
 			_history
 		});
 	}
-	return sendActionResult || speakingResult;
+	return update.actionActive || update.speakingActive;
 }
 
 void SendActionPainter::clear(not_null<UserData*> from) {
-	auto updateAtMs = crl::time(0);
-	auto i = _typing.find(from);
-	if (i != _typing.cend()) {
-		updateAtMs = crl::now();
-		i->second = updateAtMs;
-	}
-	auto j = _sendActions.find(from);
-	if (j != _sendActions.cend()) {
-		if (!updateAtMs) updateAtMs = crl::now();
-		j->second.until = updateAtMs;
-	}
+	const auto updateAtMs = tdesktop_send_action_clear(
+		_activity.get(),
+		UserKey(from.get()),
+		[]() -> Time { return crl::now(); });
 	if (updateAtMs) {
 		updateNeedsAnimating(updateAtMs, true);
 	}
