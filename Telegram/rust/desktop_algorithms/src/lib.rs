@@ -26,6 +26,7 @@ mod editor_snapping;
 mod editor_strokes;
 mod editor_trim;
 mod editor_zoom;
+mod emoji_grid;
 mod emoji_interactions;
 mod emoji_keywords;
 mod emoji_statuses;
