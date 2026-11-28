@@ -737,6 +737,7 @@ PRIVATE
     data/components/welcome_messages.h
     data/notify/data_notify_settings.cpp
     data/notify/data_notify_settings.h
+    data/notify/data_notify_settings_rust.h
     data/notify/data_peer_notify_settings.cpp
     data/notify/data_peer_notify_settings.h
     data/notify/data_peer_notify_volume.cpp

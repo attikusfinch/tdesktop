@@ -15,6 +15,10 @@ class ChannelData;
 
 namespace Data {
 
+namespace NotifySettingsRust {
+struct Resolution;
+} // namespace NotifySettingsRust
+
 class DocumentMedia;
 class Session;
 class Thread;
@@ -133,6 +137,13 @@ private:
 	[[nodiscard]] bool settingsUnknown(not_null<const PeerData*> peer) const;
 	[[nodiscard]] bool settingsUnknown(
 		not_null<const Thread*> thread) const;
+
+	[[nodiscard]] NotifySettingsRust::Resolution resolve(
+		not_null<const PeerData*> peer,
+		const ForumTopic *topic = nullptr) const;
+	[[nodiscard]] NotifySound resolveSound(
+		not_null<const PeerData*> peer,
+		const ForumTopic *topic = nullptr) const;
 
 	void unmuteByFinished();
 	void unmuteByFinishedDelayed(crl::time delay);

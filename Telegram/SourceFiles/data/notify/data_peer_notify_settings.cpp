@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/notify/data_peer_notify_settings.h"
 
 #include "base/unixtime.h"
+#include "data/notify/data_notify_settings_rust.h"
 
 namespace Data {
 namespace {
@@ -57,15 +58,11 @@ namespace {
 } // namespace
 
 int MuteValue::until() const {
-	constexpr auto kMax = std::numeric_limits<int>::max();
-
-	return forever
-		? kMax
-		: (period > 0)
-		? int(std::min(int64(base::unixtime::now()) + period, int64(kMax)))
-		: unmute
-		? 0
-		: -1;
+	return NotifySettingsRust::tdesktop_notify_mute_until(
+		(!forever && period > 0) ? base::unixtime::now() : 0,
+		period,
+		forever,
+		unmute);
 }
 
 class NotifyPeerSettingsValue {
@@ -82,6 +79,7 @@ public:
 	std::optional<TimeId> muteUntil() const;
 	std::optional<bool> silentPosts() const;
 	std::optional<NotifySound> sound() const;
+	bool hasSound() const;
 	MTPinputPeerNotifySettings serialize() const;
 
 private:
@@ -90,7 +88,8 @@ private:
 		std::optional<NotifySound> sound,
 		std::optional<bool> showPreviews,
 		std::optional<bool> silentPosts,
-		std::optional<bool> storiesMuted);
+		std::optional<bool> storiesMuted,
+		bool replace);
 
 	std::optional<TimeId> _mute;
 	std::optional<NotifySound> _sound;
@@ -120,7 +119,8 @@ bool NotifyPeerSettingsValue::change(const MTPDpeerNotifySettings &data) {
 		silent ? std::make_optional(mtpIsTrue(*silent)) : std::nullopt,
 		(storiesMuted
 			? std::make_optional(mtpIsTrue(*storiesMuted))
-			: std::nullopt));
+			: std::nullopt),
+		true);
 }
 
 bool NotifyPeerSettingsValue::change(
@@ -128,24 +128,15 @@ bool NotifyPeerSettingsValue::change(
 		std::optional<bool> silentPosts,
 		std::optional<NotifySound> sound,
 		std::optional<bool> storiesMuted) {
-	const auto newMute = muteForSeconds
-		? base::make_optional(muteForSeconds.until())
-		: _mute;
-	const auto newSilentPosts = silentPosts
-		? base::make_optional(*silentPosts)
-		: _silent;
-	const auto newSound = sound
-		? base::make_optional(*sound)
-		: _sound;
-	const auto newStoriesMuted = storiesMuted
-		? base::make_optional(*storiesMuted)
-		: _storiesMuted;
 	return change(
-		newMute,
-		newSound,
-		_showPreviews,
-		newSilentPosts,
-		newStoriesMuted);
+		muteForSeconds
+			? base::make_optional(muteForSeconds.until())
+			: std::nullopt,
+		std::move(sound),
+		std::nullopt,
+		silentPosts,
+		storiesMuted,
+		false);
 }
 
 bool NotifyPeerSettingsValue::change(
@@ -153,19 +144,48 @@ bool NotifyPeerSettingsValue::change(
 		std::optional<NotifySound> sound,
 		std::optional<bool> showPreviews,
 		std::optional<bool> silentPosts,
-		std::optional<bool> storiesMuted) {
-	if (_mute == mute
-		&& _sound == sound
-		&& _showPreviews == showPreviews
-		&& _silent == silentPosts
-		&& _storiesMuted == storiesMuted) {
+		std::optional<bool> storiesMuted,
+		bool replace) {
+	const auto flags = [](
+			bool mute,
+			std::optional<bool> previews,
+			std::optional<bool> silent,
+			std::optional<bool> stories) {
+		const auto encode = [](std::optional<bool> value) {
+			return std::uint32_t(value ? (*value ? 2 : 1) : 0);
+		};
+		return std::uint32_t(mute)
+			| (encode(previews) << 1)
+			| (encode(silent) << 3)
+			| (encode(stories) << 5);
+	};
+	using namespace NotifySettingsRust;
+	const auto fields = tdesktop_notify_update_fields(
+		_mute.value_or(0),
+		mute.value_or(0),
+		flags(_mute.has_value(), _showPreviews, _silent, _storiesMuted),
+		flags(mute.has_value(), showPreviews, silentPosts, storiesMuted),
+		(!replace && !sound) || _sound == sound,
+		sound.has_value(),
+		replace);
+	if (!fields) {
 		return false;
 	}
-	_mute = mute;
-	_sound = sound;
-	_showPreviews = showPreviews;
-	_silent = silentPosts;
-	_storiesMuted = storiesMuted;
+	if (fields & kApplyMute) {
+		_mute = mute;
+	}
+	if (fields & kApplySound) {
+		_sound = std::move(sound);
+	}
+	if (fields & kApplyPreviews) {
+		_showPreviews = showPreviews;
+	}
+	if (fields & kApplySilent) {
+		_silent = silentPosts;
+	}
+	if (fields & kApplyStories) {
+		_storiesMuted = storiesMuted;
+	}
 	return true;
 }
 
@@ -179,6 +199,10 @@ std::optional<bool> NotifyPeerSettingsValue::silentPosts() const {
 
 std::optional<NotifySound> NotifyPeerSettingsValue::sound() const {
 	return _sound;
+}
+
+bool NotifyPeerSettingsValue::hasSound() const {
+	return _sound.has_value();
 }
 
 MTPinputPeerNotifySettings NotifyPeerSettingsValue::serialize() const {
@@ -285,6 +309,10 @@ std::optional<NotifySound> PeerNotifySettings::sound() const {
 	return _value
 		? _value->sound()
 		: std::nullopt;
+}
+
+bool PeerNotifySettings::hasSound() const {
+	return _value && _value->hasSound();
 }
 
 MTPinputPeerNotifySettings PeerNotifySettings::serialize() const {
