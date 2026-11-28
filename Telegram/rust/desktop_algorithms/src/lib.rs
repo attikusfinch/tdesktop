@@ -24,6 +24,7 @@ mod statistics_chart_rulers;
 mod statistics_segment_tree;
 mod statistics_stack_chart;
 mod storage_user_photos;
+mod stories;
 mod unread_api;
 mod unread_things;
 mod unread_value;

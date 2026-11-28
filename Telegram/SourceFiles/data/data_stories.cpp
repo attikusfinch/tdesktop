@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "data/data_stories.h"
 
+#include "data/data_stories_ffi.h"
+
 #include "apiwrap.h"
 #include "base/const_string.h"
 #include "base/unixtime.h"
@@ -30,6 +32,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "storage/storage_account.h"
 #include "ui/layers/show.h"
 #include "ui/text/text_utilities.h"
+
+#include <algorithm>
 
 namespace Data {
 namespace {
@@ -154,13 +158,13 @@ std::vector<StoryId> RespectingPinned(const StoriesIds &ids) {
 		return ids.list;
 	}
 	auto result = std::vector<StoryId>();
-	result.reserve(ids.list.size());
-	result.insert(end(result), begin(ids.pinnedToTop), end(ids.pinnedToTop));
-	for (const auto &id : ids.list) {
-		if (!ranges::contains(ids.pinnedToTop, id)) {
-			result.push_back(id);
-		}
-	}
+	result.resize(ids.list.size() + ids.pinnedToTop.size());
+	result.resize(tg_stories_pinned_order(
+		ids.list.data(),
+		ids.list.size(),
+		ids.pinnedToTop.data(),
+		ids.pinnedToTop.size(),
+		result.data()));
 	return result;
 }
 
@@ -266,7 +270,7 @@ void Stories::apply(const MTPDupdateStory &data) {
 	if (!idDates) {
 		return;
 	}
-	const auto expired = (idDates.expires <= now);
+	const auto expired = tg_stories_expired(idDates.expires, now);
 	if (expired) {
 		applyExpired({ peerId, idDates.id });
 		return;
@@ -416,11 +420,16 @@ void Stories::scheduleExpireTimer() {
 void Stories::processExpired() {
 	const auto now = base::unixtime::now();
 	auto expired = base::flat_set<FullStoryId>();
-	auto i = begin(_expiring);
-	for (; i != end(_expiring) && i->first <= now; ++i) {
+	const auto dueEnd = std::partition_point(
+		begin(_expiring),
+		end(_expiring),
+		[=](const auto &entry) {
+			return tg_stories_expired(entry.first, now) != 0;
+		});
+	for (auto i = begin(_expiring); i != dueEnd; ++i) {
 		expired.emplace(i->second);
 	}
-	_expiring.erase(begin(_expiring), i);
+	_expiring.erase(begin(_expiring), dueEnd);
 	for (const auto &id : expired) {
 		applyExpired(id);
 	}
@@ -457,7 +466,7 @@ void Stories::parseAndApply(
 	const auto &data = stories.data();
 	const auto peerId = peerFromMTP(data.vpeer());
 	const auto already = _readTill.find(peerId);
-	const auto readTill = std::max(
+	const auto readTill = tg_stories_read_till(
 		data.vmax_read_id().value_or_empty(),
 		(already != end(_readTill) ? already->second : 0));
 	const auto peer = _owner->peer(peerId);
@@ -563,7 +572,7 @@ Story *Stories::parseAndApply(
 		return nullptr;
 	}
 	const auto expires = data.vexpire_date().v;
-	const auto expired = (expires <= now);
+	const auto expired = tg_stories_expired(expires, now);
 	if (expired && !data.is_pinned() && !hasArchive(peer)) {
 		return nullptr;
 	}
@@ -663,7 +672,7 @@ StoryIdDates Stories::parseAndApply(
 		return StoryIdDates();
 	}, [&](const MTPDstoryItemSkipped &data) {
 		const auto expires = data.vexpire_date().v;
-		const auto expired = (expires <= now);
+		const auto expired = tg_stories_expired(expires, now);
 		const auto fullId = FullStoryId{ peer->id, data.vid().v };
 		if (!expired) {
 			registerExpiring(expires, fullId);
@@ -1068,15 +1077,29 @@ void Stories::sort(StorySourcesList list) {
 	auto &sources = _sources[index];
 	const auto self = _owner->session().userPeerId();
 	const auto changelogSenderId = UserData::kServiceNotificationsId;
-	const auto proj = [&](const StoriesSourceInfo &info) {
-		const auto key = int64(info.last)
-			+ (info.premium ? (int64(1) << 47) : 0)
-			+ ((info.id == changelogSenderId) ? (int64(1) << 47) : 0)
-			+ ((info.unreadCount > 0) ? (int64(1) << 49) : 0)
-			+ ((info.id == self) ? (int64(1) << 50) : 0);
-		return std::make_pair(key, info.id);
-	};
-	ranges::sort(sources, ranges::greater(), proj);
+	if (sources.size() > 1) {
+		auto rows = std::vector<TgStoriesSourceOrder>();
+		rows.reserve(sources.size());
+		for (size_t index = 0; index != sources.size(); ++index) {
+			const auto &info = sources[index];
+			rows.push_back({
+				.peer_id = info.id.value,
+				.last = info.last,
+				.flags = (info.premium ? kTgStoriesPremium : 0U)
+					| (info.unreadCount ? kTgStoriesUnread : 0U),
+				.input_index = index,
+			});
+		}
+		tg_stories_sort_sources(
+			rows.data(),
+			rows.size(),
+			self.value,
+			changelogSenderId.value);
+		const auto original = sources;
+		for (size_t index = 0; index != rows.size(); ++index) {
+			sources[index] = original[rows[index].input_index];
+		}
+	}
 	notifySourcesChanged(list);
 	preloadSourcesChanged(list);
 }
@@ -1311,15 +1334,18 @@ bool Stories::bumpReadTill(PeerId peerId, StoryId maxReadTill) {
 			_owner->refreshStoryItemViews({ peerId, id });
 		}
 	});
-	if (till < maxReadTill) {
-		const auto from = till;
-		till = maxReadTill;
+	const auto from = till;
+	const auto next = tg_stories_read_till(from, maxReadTill);
+	if (next != from) {
+		till = next;
 		updatePeerStoriesState(_owner->peer(peerId));
 		const auto i = _stories.find(peerId);
 		if (i != end(_stories)) {
+			// The peer update can reenter and advance the watermark.
+			const auto current = _readTill[peerId];
 			refreshItems = ranges::make_subrange(
-				i->second.lower_bound(from + 1),
-				i->second.lower_bound(till + 1)
+				i->second.upper_bound(from),
+				i->second.upper_bound(current)
 			) | ranges::views::transform([=](const auto &pair) {
 				_owner->session().changes().storyUpdated(
 					pair.second.get(),
@@ -1329,11 +1355,16 @@ bool Stories::bumpReadTill(PeerId peerId, StoryId maxReadTill) {
 		}
 	}
 	const auto i = _all.find(peerId);
-	if (i == end(_all) || i->second.readTill >= maxReadTill) {
+	if (i == end(_all)) {
+		return false;
+	}
+	const auto previous = i->second.readTill;
+	const auto sourceNext = tg_stories_read_till(previous, maxReadTill);
+	if (sourceNext == previous) {
 		return false;
 	}
 	const auto wasUnreadCount = i->second.unreadCount();
-	i->second.readTill = maxReadTill;
+	i->second.readTill = sourceNext;
 	const auto nowUnreadCount = i->second.unreadCount();
 	if (wasUnreadCount != nowUnreadCount) {
 		const auto refreshInList = [&](StorySourcesList list) {

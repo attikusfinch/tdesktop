@@ -11,6 +11,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_peer.h"
 #include "data/data_session.h"
 #include "data/data_stories.h"
+#include "data/data_stories_ffi.h"
 #include "main/main_session.h"
 #include "ui/ui_utility.h"
 
@@ -42,28 +43,27 @@ rpl::producer<StoriesIdsSlice> AlbumStoriesIds(
 			const auto &loaded = stories->albumIds(peerId, albumId);
 			const auto sorted = RespectingPinned(loaded);
 			const auto count = stories->albumIdsCount(peerId, albumId);
-			auto i = ranges::find(sorted, aroundId);
-			if (i == end(sorted)) {
-				i = begin(sorted);
-			}
-			const auto hasBefore = int(i - begin(sorted));
-			const auto hasAfter = int(end(sorted) - i);
-			if (hasAfter < limit) {
+			Expects(limit >= 0);
+			auto window = TgStoriesWindow();
+			tg_stories_window(
+				sorted.data(),
+				sorted.size(),
+				aroundId,
+				limit,
+				&window);
+			if (window.load_more) {
 				stories->albumIdsLoadMore(peerId, albumId);
 			}
-			const auto takeBefore = std::min(hasBefore, limit);
-			const auto takeAfter = std::min(hasAfter, limit);
-			auto ids = std::vector<StoryId>();
-			ids.reserve(takeBefore + takeAfter);
-			for (auto j = i - takeBefore; j != i + takeAfter; ++j) {
-				ids.push_back(*j);
-			}
+			auto ids = std::vector<StoryId>(
+				begin(sorted) + window.begin,
+				begin(sorted) + window.end);
+			const auto skippedBefore = int(window.begin);
 			const auto added = int(ids.size());
 			state->slice = StoriesIdsSlice(
 				std::move(ids),
 				count,
-				(hasBefore - takeBefore),
-				count - (hasBefore - takeBefore) - added);
+				skippedBefore,
+				count - skippedBefore - added);
 			consumer.put_next_copy(state->slice);
 		};
 		const auto schedule = [=] {
