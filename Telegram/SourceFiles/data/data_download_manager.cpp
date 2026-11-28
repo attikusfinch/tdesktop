@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "data/data_download_manager.h"
 
+#include "data/data_download_history_bridge.h"
+
 #include "apiwrap.h"
 #include "base/random.h"
 #include "base/unixtime.h"
@@ -29,7 +31,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "lang/lang_keys.h"
 #include "main/main_account.h"
 #include "main/main_session.h"
-#include "storage/serialize_common.h"
 #include "storage/storage_account.h"
 #include "ui/controls/download_bar.h"
 #include "ui/layers/generic_box.h"
@@ -44,8 +45,8 @@ namespace Data {
 namespace {
 
 constexpr auto kClearLoadingTimeout = 5 * crl::time(1000);
-constexpr auto kMaxFileSize = 4000 * int64(1024 * 1024);
-constexpr auto kMaxResolvePerAttempt = 100;
+static_assert(int(DownloadType::Document) == 0);
+static_assert(int(DownloadType::Photo) == 1);
 
 constexpr auto ByItem = [](const auto &entry) {
 	if constexpr (std::is_same_v<decltype(entry), const DownloadingId&>) {
@@ -478,7 +479,7 @@ void DownloadManager::addLoaded(
 	Expects(object.document || object.photo);
 
 	const auto size = QFileInfo(path).size();
-	if (size <= 0 || size > kMaxFileSize) {
+	if (!DownloadHistory::tdesktop_download_history_valid_size(size)) {
 		return;
 	}
 
@@ -559,12 +560,19 @@ void DownloadManager::deleteFiles(const std::vector<GlobalMsgId> &ids) {
 			// Addressed by item, and one item may own several downloaded
 			// files, so every one of them goes. Removing just the first left
 			// the rest on disk while loadedRemoved already hid the row.
-			auto erased = false;
-			for (auto k = 0; k != int(data.downloaded.size());) {
-				if (ByItem(data.downloaded[k]) != item) {
-					++k;
-					continue;
-				}
+			auto items = std::vector<std::uintptr_t>();
+			items.reserve(data.downloaded.size());
+			for (const auto &entry : data.downloaded) {
+				items.push_back(reinterpret_cast<std::uintptr_t>(ByItem(entry)));
+			}
+			auto indices = std::vector<std::size_t>(items.size());
+			const auto matches = DownloadHistory::tdesktop_download_history_matches(
+				items.data(),
+				items.size(),
+				reinterpret_cast<std::uintptr_t>(item),
+				indices.data());
+			for (auto n = std::size_t(0); n != matches; ++n) {
+				const auto k = indices[n] - n;
 				const auto &entry = data.downloaded[k];
 				const auto document = entry.object->document;
 				descriptor.files.emplace(entry.path, DocumentDescriptor{
@@ -576,9 +584,8 @@ void DownloadManager::deleteFiles(const std::vector<GlobalMsgId> &ids) {
 					_generatedDocuments.remove(document);
 				}
 				data.downloaded.erase(begin(data.downloaded) + k);
-				erased = true;
 			}
-			if (erased) {
+			if (matches) {
 				_generated.remove(item);
 				_loaded.remove(item);
 				_loadedRemoved.fire_copy(item);
@@ -824,39 +831,52 @@ void DownloadManager::resolve(
 	const auto guard = gsl::finally([&] {
 		checkFullResolveDone();
 	});
-	if (data.resolveSentTotal >= data.resolveNeeded
-		|| data.resolveSentTotal >= kMaxResolvePerAttempt) {
+	const auto batchSize = DownloadHistory::tdesktop_download_history_batch_size(
+		data.resolveNeeded,
+		data.resolveSentTotal);
+	if (!batchSize) {
 		return;
 	}
 	struct Prepared {
+		PeerId peer;
 		uint64 peerAccessHash = 0;
 		QVector<MTPInputMessage> ids;
 	};
 	const auto &owner = session->data();
-	auto prepared = base::flat_map<PeerId, Prepared>();
-	auto last = begin(data.downloaded);
-	auto from = last + (data.resolveNeeded - data.resolveSentTotal);
-	for (auto i = from; i != last;) {
-		auto &id = *--i;
+	auto messages = std::vector<DownloadHistory::ResolveEntry>();
+	messages.reserve(batchSize);
+	for (auto remaining = batchSize; remaining != 0; --remaining) {
+		auto &id = data.downloaded[
+			data.resolveNeeded - data.resolveSentTotal - 1];
 		const auto msgId = id.itemId.msg;
 		const auto info = QFileInfo(id.path);
 		if (!info.exists() || info.size() != id.size) {
 			// Mark as deleted.
 			id.path = QString();
 		} else if (!owner.message(id.itemId) && IsServerMsgId(msgId)) {
-			const auto groupByPeer = peerIsChannel(id.itemId.peer)
-				? id.itemId.peer
-				: session->userPeerId();
-			auto &perPeer = prepared[groupByPeer];
-			if (peerIsChannel(id.itemId.peer) && !perPeer.peerAccessHash) {
-				perPeer.peerAccessHash = id.peerAccessHash;
-			}
-			perPeer.ids.push_back(MTP_inputMessageID(MTP_int(msgId.bare)));
+			const auto channel = peerIsChannel(id.itemId.peer);
+			const auto peer = channel ? id.itemId.peer : session->userPeerId();
+			messages.push_back({
+				.peer = peer.value,
+				.accessHash = channel ? id.peerAccessHash : uint64(0),
+				.message = int32(msgId.bare),
+			});
 		}
-		if (++data.resolveSentTotal >= kMaxResolvePerAttempt) {
-			break;
-		}
+		++data.resolveSentTotal;
 	}
+	auto prepared = std::vector<Prepared>();
+	DownloadHistory::tdesktop_download_history_group(
+		messages.data(),
+		messages.size(),
+		&prepared,
+		[](void *context, const DownloadHistory::ResolveEntry *entry) {
+			auto &result = *static_cast<std::vector<Prepared>*>(context);
+			const auto peer = PeerId(entry->peer);
+			if (result.empty() || result.back().peer != peer) {
+				result.push_back({ peer, entry->accessHash });
+			}
+			result.back().ids.push_back(MTP_inputMessageID(MTP_int(entry->message)));
+		});
 	const auto check = [=] {
 		auto &data = sessionData(session);
 		if (!data.resolveSentRequests) {
@@ -867,8 +887,8 @@ void DownloadManager::resolve(
 		--sessionData(session).resolveSentRequests;
 		check();
 	};
-	for (auto &[peer, perPeer] : prepared) {
-		if (const auto channelId = peerToChannel(peer)) {
+	for (const auto &perPeer : prepared) {
+		if (const auto channelId = peerToChannel(perPeer.peer)) {
 			session->api().request(MTPchannels_GetMessages(
 				MTP_inputChannel(
 					MTP_long(channelId.bare),
@@ -907,11 +927,13 @@ void DownloadManager::resolveRequestsFinished(
 		const auto media = item ? item->media() : nullptr;
 		const auto document = media ? media->document() : nullptr;
 		const auto photo = media ? media->photo() : nullptr;
-		if (i->download.type == DownloadType::Document
-			&& (!document || document->id != i->download.objectId)) {
-			generateEntry(session, *i);
-		} else if (i->download.type == DownloadType::Photo
-			&& (!photo || photo->id != i->download.objectId)) {
+		const auto documentId = document ? std::uint64_t(document->id) : 0;
+		const auto photoId = photo ? std::uint64_t(photo->id) : 0;
+		if (DownloadHistory::tdesktop_download_history_needs_generated(
+				int(i->download.type),
+				i->download.objectId,
+				document ? &documentId : nullptr,
+				photo ? &photoId : nullptr)) {
 			generateEntry(session, *i);
 		} else {
 			i->object = std::make_unique<DownloadObject>(DownloadObject{
@@ -1178,38 +1200,32 @@ Fn<std::optional<QByteArray>()> DownloadManager::serializator(
 		}
 		auto result = QByteArray();
 		const auto &data = sessionData(strong);
-		const auto count = data.downloaded.size();
-		const auto constant = sizeof(quint64) // download.objectId
-			+ sizeof(qint32) // download.type
-			+ sizeof(qint64) // started
-			+ sizeof(quint32) // size
-			+ sizeof(quint64) // itemId.peer
-			+ sizeof(qint64) // itemId.msg
-			+ sizeof(quint64); // peerAccessHash
-		auto size = sizeof(qint32) // count
-			+ count * constant;
+		auto records = std::vector<DownloadHistory::Record>();
+		records.reserve(data.downloaded.size());
 		for (const auto &id : data.downloaded) {
-			size += Serialize::stringSize(id.path);
+			records.push_back({
+				.objectId = id.download.objectId,
+				.started = id.started,
+				.peer = id.itemId.peer.value,
+				.message = id.itemId.msg.bare,
+				.accessHash = id.peerAccessHash,
+				.size = quint32(id.size),
+				.type = int32(id.download.type),
+				.path = id.path.isNull()
+					? nullptr
+					: reinterpret_cast<const char16_t*>(id.path.constData()),
+				.pathLength = std::size_t(id.path.size()),
+			});
 		}
-		result.reserve(size);
-
-		auto stream = QDataStream(&result, QIODevice::WriteOnly);
-		stream.setVersion(QDataStream::Qt_5_1);
-		stream << qint32(count);
-		for (const auto &id : data.downloaded) {
-			stream
-				<< quint64(id.download.objectId)
-				<< qint32(id.download.type)
-				<< qint64(id.started)
-				// FileSize: Right now any file size fits 32 bit.
-				<< quint32(id.size)
-				<< quint64(id.itemId.peer.value)
-				<< qint64(id.itemId.msg.bare)
-				<< quint64(id.peerAccessHash)
-				<< id.path;
-		}
-		stream.device()->close();
-
+		DownloadHistory::tdesktop_download_history_write(
+			records.data(),
+			records.size(),
+			&result,
+			[](void *context, const char *bytes, std::size_t size) {
+				*static_cast<QByteArray*>(context) = QByteArray(
+					bytes,
+					qsizetype(size));
+			});
 		return result;
 	};
 }
@@ -1217,59 +1233,28 @@ Fn<std::optional<QByteArray>()> DownloadManager::serializator(
 std::vector<DownloadedId> DownloadManager::deserialize(
 		not_null<Main::Session*> session) const {
 	const auto serialized = session->account().local().downloadsSerialized();
-	if (serialized.isEmpty()) {
-		return {};
-	}
-
-	QDataStream stream(serialized);
-	stream.setVersion(QDataStream::Qt_5_1);
-
-	auto count = qint32();
-	stream >> count;
-	if (stream.status() != QDataStream::Ok || count <= 0 || count > 99'999) {
-		return {};
-	}
 	auto result = std::vector<DownloadedId>();
-	result.reserve(count);
-	for (auto i = 0; i != count; ++i) {
-		auto downloadObjectId = quint64();
-		auto uncheckedDownloadType = qint32();
-		auto started = qint64();
-		// FileSize: Right now any file size fits 32 bit.
-		auto size = quint32();
-		auto itemIdPeer = quint64();
-		auto itemIdMsg = qint64();
-		auto peerAccessHash = quint64();
-		auto path = QString();
-		stream
-			>> downloadObjectId
-			>> uncheckedDownloadType
-			>> started
-			>> size
-			>> itemIdPeer
-			>> itemIdMsg
-			>> peerAccessHash
-			>> path;
-		const auto downloadType = DownloadType(uncheckedDownloadType);
-		if (stream.status() != QDataStream::Ok
-			|| path.isEmpty()
-			|| size <= 0
-			|| size > kMaxFileSize
-			|| (downloadType != DownloadType::Document
-				&& downloadType != DownloadType::Photo)) {
-			return {};
-		}
-		result.push_back({
-			.download = {
-				.objectId = downloadObjectId,
-				.type = downloadType,
-			},
-			.started = started,
-			.path = path,
-			.size = int64(size),
-			.itemId = { PeerId(itemIdPeer), MsgId(itemIdMsg) },
-			.peerAccessHash = peerAccessHash,
+	const auto valid = DownloadHistory::tdesktop_download_history_read(
+		serialized.constData(),
+		std::size_t(serialized.size()),
+		&result,
+		[](void *context, const DownloadHistory::Record *record) {
+			static_cast<std::vector<DownloadedId>*>(context)->push_back({
+				.download = {
+					.objectId = record->objectId,
+					.type = DownloadType(record->type),
+				},
+				.started = record->started,
+				.path = QString(
+					reinterpret_cast<const QChar*>(record->path),
+					qsizetype(record->pathLength)),
+				.size = int64(record->size),
+				.itemId = { PeerId(record->peer), MsgId(record->message) },
+				.peerAccessHash = record->accessHash,
+			});
 		});
+	if (!valid) {
+		return {};
 	}
 	return result;
 }

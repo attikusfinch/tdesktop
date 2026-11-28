@@ -95,6 +95,7 @@ PRIVATE
     iv/markdown/iv_markdown_article_caption_hit.h
     iv/markdown/iv_markdown_article_layout_blocks.cpp
     iv/markdown/iv_markdown_article_layout_blocks.h
+    iv/markdown/iv_markdown_article_table_layout_bridge.h
     iv/markdown/iv_markdown_article_layout_structure.cpp
     iv/markdown/iv_markdown_article_layout_structure.h
     iv/markdown/iv_markdown_article_layout_structure_ffi.h
