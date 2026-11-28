@@ -14,6 +14,18 @@ pub struct Field {
     value: Bytes,
 }
 
+#[repr(C)]
+pub struct TextPart {
+    text: Bytes,
+    additional: Bytes,
+    kind: u8,
+}
+
+enum Value<'a> {
+    Raw(&'a [u8]),
+    String(&'a [u8]),
+}
+
 type Write = extern "C" fn(*mut c_void, *const u8, usize);
 
 // The caller keeps all input buffers alive for the duration of the call.
@@ -77,6 +89,38 @@ fn close(output: &mut Vec<u8>, depth: usize, delimiter: u8) {
     output.push(delimiter);
 }
 
+fn append_container<T>(
+    output: &mut Vec<u8>,
+    depth: usize,
+    delimiters: [u8; 2],
+    items: impl IntoIterator<Item = T>,
+    mut append: impl FnMut(&mut Vec<u8>, T),
+) {
+    output.push(delimiters[0]);
+    for (index, item) in items.into_iter().enumerate() {
+        item_start(output, depth + 1, index != 0);
+        append(output, item);
+    }
+    close(output, depth, delimiters[1]);
+}
+
+fn append_object<'a>(
+    output: &mut Vec<u8>,
+    depth: usize,
+    fields: impl IntoIterator<Item = (&'a [u8], Value<'a>)>,
+) {
+    let fields = fields
+        .into_iter()
+        .filter(|(_, value)| !matches!(value, Value::Raw(bytes) if bytes.is_empty()));
+    append_container(output, depth, *b"{}", fields, |output, (key, value)| {
+        object_key(output, key);
+        match value {
+            Value::Raw(bytes) => output.extend_from_slice(bytes),
+            Value::String(bytes) => append_string(output, bytes),
+        }
+    });
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn desktop_export_json_string(
     value: Bytes,
@@ -96,20 +140,14 @@ pub unsafe extern "C" fn desktop_export_json_object(
     write: Write,
     context: *mut c_void,
 ) {
-    let mut output = vec![b'{'];
-    let fields = unsafe { borrow(fields, count) };
-    for (index, field) in fields
-        .iter()
-        .filter(|field| field.value.size != 0)
-        .enumerate()
-    {
-        item_start(&mut output, depth + 1, index != 0);
-        object_key(&mut output, unsafe {
-            borrow(field.key.data, field.key.size)
-        });
-        output.extend_from_slice(unsafe { borrow(field.value.data, field.value.size) });
-    }
-    close(&mut output, depth, b'}');
+    let mut output = Vec::new();
+    let fields = unsafe { borrow(fields, count) }.iter().map(|field| unsafe {
+        (
+            borrow(field.key.data, field.key.size),
+            Value::Raw(borrow(field.value.data, field.value.size)),
+        )
+    });
+    append_object(&mut output, depth, fields);
     write(context, output.as_ptr(), output.len());
 }
 
@@ -121,12 +159,95 @@ pub unsafe extern "C" fn desktop_export_json_array(
     write: Write,
     context: *mut c_void,
 ) {
-    let mut output = vec![b'['];
-    for (index, item) in unsafe { borrow(items, count) }.iter().enumerate() {
-        item_start(&mut output, depth + 1, index != 0);
+    let mut output = Vec::new();
+    let items = unsafe { borrow(items, count) };
+    append_container(&mut output, depth, *b"[]", items, |output, item| {
         output.extend_from_slice(unsafe { borrow(item.data, item.size) });
+    });
+    write(context, output.as_ptr(), output.len());
+}
+
+fn append_text(output: &mut Vec<u8>, parts: &[TextPart], depth: usize, serialize_to_objects: bool) {
+    const PLAIN: u8 = 10;
+    if parts.is_empty() {
+        if serialize_to_objects {
+            output.extend_from_slice(b"[]");
+        } else {
+            append_string(output, b"");
+        }
+        return;
     }
-    close(&mut output, depth, b']');
+    if let [part] = parts {
+        if part.kind == PLAIN && !serialize_to_objects {
+            append_string(output, unsafe { borrow(part.text.data, part.text.size) });
+            return;
+        }
+    }
+    append_container(output, depth, *b"[]", parts, |output, part| {
+        let text = unsafe { borrow(part.text.data, part.text.size) };
+        if part.kind == PLAIN && !serialize_to_objects {
+            append_string(output, text);
+            return;
+        }
+        let additional = unsafe { borrow(part.additional.data, part.additional.size) };
+        let (kind, extra): (&[u8], Option<(&[u8], Value<'_>)>) = match part.kind {
+            0 => (b"unknown", None),
+            1 => (b"mention", None),
+            2 => (b"hashtag", None),
+            3 => (b"bot_command", None),
+            4 => (b"link", None),
+            5 => (b"email", None),
+            6 => (b"bold", None),
+            7 => (b"italic", None),
+            8 => (b"code", None),
+            9 => (b"pre", Some((b"language", Value::String(additional)))),
+            PLAIN => (b"plain", None),
+            11 => (b"text_link", Some((b"href", Value::String(additional)))),
+            12 => (b"mention_name", Some((b"user_id", Value::Raw(additional)))),
+            13 => (b"phone", None),
+            14 => (b"cashtag", None),
+            15 => (b"underline", None),
+            16 => (b"strikethrough", None),
+            17 => (
+                b"blockquote",
+                Some((
+                    b"collapsed",
+                    Value::Raw(if additional.is_empty() {
+                        b"false"
+                    } else {
+                        b"true"
+                    }),
+                )),
+            ),
+            18 => (b"bank_card", None),
+            19 => (b"ton_address", None),
+            20 => (b"spoiler", None),
+            21 => (
+                b"custom_emoji",
+                Some((b"document_id", Value::String(additional))),
+            ),
+            _ => unreachable!(),
+        };
+        let fields: [(&[u8], Value<'_>); 2] = [
+            (b"type", Value::String(kind)),
+            (b"text", Value::String(text)),
+        ];
+        append_object(output, depth + 1, fields.into_iter().chain(extra));
+    });
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn desktop_export_json_text(
+    parts: *const TextPart,
+    count: usize,
+    depth: usize,
+    serialize_to_objects: u8,
+    write: Write,
+    context: *mut c_void,
+) {
+    let mut output = Vec::new();
+    let parts = unsafe { borrow(parts, count) };
+    append_text(&mut output, parts, depth, serialize_to_objects != 0);
     write(context, output.as_ptr(), output.len());
 }
 

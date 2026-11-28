@@ -110,86 +110,57 @@ QByteArray SerializeArray(
 	return result;
 }
 
+std::uint8_t JsonTextKind(Data::TextPart::Type type) {
+	using Type = Data::TextPart::Type;
+	switch (type) {
+	case Type::Unknown: return 0;
+	case Type::Mention: return 1;
+	case Type::Hashtag: return 2;
+	case Type::BotCommand: return 3;
+	case Type::Url: return 4;
+	case Type::Email: return 5;
+	case Type::Bold: return 6;
+	case Type::Italic: return 7;
+	case Type::Code: return 8;
+	case Type::Pre: return 9;
+	case Type::Text: return 10;
+	case Type::TextUrl: return 11;
+	case Type::MentionName: return 12;
+	case Type::Phone: return 13;
+	case Type::Cashtag: return 14;
+	case Type::Underline: return 15;
+	case Type::Strike: return 16;
+	case Type::Blockquote: return 17;
+	case Type::BankCard: return 18;
+	case Type::TonAddress: return 19;
+	case Type::Spoiler: return 20;
+	case Type::CustomEmoji: return 21;
+	}
+	Unexpected("Type in SerializeText.");
+}
+
 QByteArray SerializeText(
 		Context &context,
 		const std::vector<Data::TextPart> &data,
 		bool serializeToObjects = false) {
-	using Type = Data::TextPart::Type;
-
-	if (data.empty()) {
-		return serializeToObjects ? QByteArray("[]") : SerializeString("");
-	}
-
-	context.nesting.push_back(Context::kArray);
-
-	const auto text = ranges::views::all(
-		data
-	) | ranges::views::transform([&](const Data::TextPart &part) {
-		if ((part.type == Type::Text) && !serializeToObjects) {
-			return SerializeString(part.text);
-		}
-		const auto typeString = [&] {
-			switch (part.type) {
-			case Type::Unknown: return "unknown";
-			case Type::Mention: return "mention";
-			case Type::Hashtag: return "hashtag";
-			case Type::BotCommand: return "bot_command";
-			case Type::Url: return "link";
-			case Type::Email: return "email";
-			case Type::Bold: return "bold";
-			case Type::Italic: return "italic";
-			case Type::Code: return "code";
-			case Type::Pre: return "pre";
-			case Type::Text: return "plain";
-			case Type::TextUrl: return "text_link";
-			case Type::MentionName: return "mention_name";
-			case Type::Phone: return "phone";
-			case Type::Cashtag: return "cashtag";
-			case Type::Underline: return "underline";
-			case Type::Strike: return "strikethrough";
-			case Type::Blockquote: return "blockquote";
-			case Type::BankCard: return "bank_card";
-			case Type::TonAddress: return "ton_address";
-			case Type::Spoiler: return "spoiler";
-			case Type::CustomEmoji: return "custom_emoji";
-			}
-			Unexpected("Type in SerializeText.");
-		}();
-		const auto additionalName = (part.type == Type::MentionName)
-			? "user_id"
-			: (part.type == Type::CustomEmoji)
-			? "document_id"
-			: (part.type == Type::Pre)
-			? "language"
-			: (part.type == Type::TextUrl)
-			? "href"
-			: (part.type == Type::Blockquote)
-			? "collapsed"
-			: "none";
-		const auto additionalValue = (part.type == Type::MentionName)
-			? part.additional
-			: (part.type == Type::Pre
-				|| part.type == Type::TextUrl
-				|| part.type == Type::CustomEmoji)
-			? SerializeString(part.additional)
-			: (part.type == Type::Blockquote)
-			? (part.additional.isEmpty() ? "false" : "true")
-			: QByteArray();
-		return SerializeObject(context, {
-			{ "type", SerializeString(typeString) },
-			{ "text", SerializeString(part.text) },
-			{ additionalName, additionalValue },
+	auto parts = std::vector<details::JsonTextPart>();
+	parts.reserve(data.size());
+	for (const auto &part : data) {
+		parts.push_back({
+			BorrowJsonBytes(part.text),
+			BorrowJsonBytes(part.additional),
+			JsonTextKind(part.type),
 		});
-	}) | ranges::to_vector;
-
-	context.nesting.pop_back();
-
-	if (!serializeToObjects) {
-		if (data.size() == 1 && data[0].type == Data::TextPart::Type::Text) {
-			return text[0];
-		}
 	}
-	return SerializeArray(context, text);
+	auto result = QByteArray();
+	details::desktop_export_json_text(
+		parts.data(),
+		parts.size(),
+		context.nesting.size(),
+		serializeToObjects ? 1 : 0,
+		WriteExportJson,
+		&result);
+	return result;
 }
 
 Data::Utf8String FormatUsername(const Data::Utf8String &username) {
