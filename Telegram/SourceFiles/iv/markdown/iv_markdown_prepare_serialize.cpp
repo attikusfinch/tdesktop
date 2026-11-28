@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "iv/markdown/iv_markdown_prepare_serialize.h"
 
+#include "iv/markdown/iv_inline_objects_bridge.h"
+
 #include "base/variant.h"
 #include "ui/text/text.h"
 #include "ui/text/text_utilities.h"
@@ -17,22 +19,43 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <QtCore/QByteArray>
 
 #include <algorithm>
+#include <array>
 #include <limits>
+#include <memory>
 #include <utility>
 
 namespace Iv::Markdown {
 namespace {
 
-struct TextOffsetsRun {
-	int64 from = 0;
-	int64 value = 0;
-	bool constant = false;
-};
+using namespace InlineObjectsBridge;
 
-struct TextOffsetsMap {
-	std::vector<TextOffsetsRun> runs;
-	int64 size = 0;
-};
+template <typename Fields>
+[[nodiscard]] QString SerializeFields(
+		const Fields &fields,
+		char16_t separator,
+		bool richLabel = false) {
+	auto views = std::vector<Field>();
+	views.reserve(fields.size());
+	for (const auto &field : fields) {
+		views.push_back({
+			reinterpret_cast<const char16_t *>(field.utf16()),
+			std::size_t(field.size()),
+		});
+	}
+	auto result = QString();
+	td_iv_inline_serialize_fields(
+		views.data(),
+		views.size(),
+		separator,
+		richLabel,
+		&result,
+		[](void *context, const char16_t *data, std::size_t size) noexcept {
+			*static_cast<QString *>(context) = size
+				? QString::fromUtf16(data, qsizetype(size))
+				: u""_q;
+		});
+	return result;
+}
 
 [[nodiscard]] QString EncodeInlineTextObjectBytes(const QByteArray &value) {
 	return QString::fromUtf8(value.toPercentEncoding());
@@ -67,22 +90,20 @@ struct TextOffsetsMap {
 }
 
 [[nodiscard]] QString SerializeRichButtonLabel(const TextWithEntities &text) {
-	auto result = EncodeInlineTextObjectField(text.text);
+	auto fields = std::vector<QString>{ EncodeInlineTextObjectField(text.text) };
 	for (const auto &entity : text.entities) {
 		const auto name = RichButtonLabelEntityName(entity.type());
 		if (name.isEmpty()) {
 			continue;
 		}
-		result += u"|"_q
-			+ name
-			+ u","_q
-			+ QString::number(entity.offset())
-			+ u","_q
-			+ QString::number(entity.length())
-			+ u","_q
-			+ EncodeInlineTextObjectField(entity.data());
+		fields.push_back(name);
+		fields.push_back(QString::number(entity.offset()));
+		fields.push_back(QString::number(entity.length()));
+		fields.push_back(EncodeInlineTextObjectField(entity.data()));
 	}
-	return result;
+	return (fields.size() == 1)
+		? std::move(fields.front())
+		: SerializeFields(fields, u'|', true);
 }
 
 [[nodiscard]] TextWithEntities ParseRichButtonLabel(QStringView data) {
@@ -136,20 +157,45 @@ struct TextOffsetsMap {
 		: std::nullopt;
 }
 
-void ReplaceInlineObjectText(
+void ReplaceEntityText(
 		TextWithEntities *text,
-		const EntityInText &object,
-		const QString &replacement) {
-	const auto offset = object.offset();
-	const auto delta = int(replacement.size()) - object.length();
-	text->text.replace(offset, object.length(), replacement);
-	for (auto &entity : text->entities) {
-		if (&entity == &object) {
-			continue;
-		} else if (entity.offset() > offset) {
-			entity.shiftRight(delta);
-		} else if (entity.offset() + entity.length() > offset) {
-			entity.shrinkFromRight(-delta);
+		EntitiesInText::iterator selected,
+		const QString &replacement,
+		bool date) {
+	auto &entities = text->entities;
+	const auto index = std::size_t(selected - entities.begin());
+	auto ranges = std::vector<Range>();
+	ranges.reserve(entities.size());
+	for (const auto &entity : entities) {
+		ranges.push_back({ entity.offset(), entity.length(), false });
+	}
+	text->text.replace(selected->offset(), selected->length(), replacement);
+	td_iv_inline_rewrite_ranges(
+		ranges.data(),
+		ranges.size(),
+		index,
+		int(replacement.size()),
+		date);
+	if (date) {
+		auto updated = EntitiesInText();
+		updated.reserve(entities.size());
+		for (auto i = std::size_t(); i != ranges.size(); ++i) {
+			const auto &range = ranges[i];
+			if (!range.drop) {
+				const auto &entity = entities[i];
+				updated.push_back(EntityInText(
+					entity.type(),
+					range.offset,
+					range.length,
+					entity.data()));
+			}
+		}
+		entities = std::move(updated);
+	} else {
+		for (auto i = std::size_t(); i != ranges.size(); ++i) {
+			auto &entity = entities[i];
+			entity.shiftRight(ranges[i].offset - entity.offset());
+			entity.shrinkFromRight(entity.length() - ranges[i].length);
 		}
 	}
 }
@@ -172,90 +218,6 @@ void ReplaceInlineObjectText(
 	return entities.begin() + at;
 }
 
-[[nodiscard]] int64 TextOffsetAt(const TextOffsetsRun &run, int64 boundary) {
-	return run.constant ? run.value : (run.value + boundary - run.from);
-}
-
-[[nodiscard]] TextOffsetsMap StartTextOffsets(qsizetype size) {
-	auto result = TextOffsetsMap{ .size = size };
-	if (size >= 0 && size < std::numeric_limits<int>::max()) {
-		result.runs.push_back({});
-	}
-	return result;
-}
-
-[[nodiscard]] std::size_t SplitTextOffsets(
-		TextOffsetsMap *map,
-		int64 value) {
-	auto &runs = map->runs;
-	auto till = map->size + 1;
-	auto i = runs.size();
-	for (; i != 0; --i) {
-		const auto &run = runs[i - 1];
-		if (TextOffsetAt(run, till - 1) < value) {
-			break;
-		} else if (TextOffsetAt(run, run.from) < value) {
-			const auto split = TextOffsetsRun{
-				.from = run.from + (value - run.value),
-				.value = value,
-			};
-			runs.insert(begin(runs) + i, split);
-			break;
-		}
-		till = run.from;
-	}
-	return i;
-}
-
-void ReplaceTextOffsets(
-		TextOffsetsMap *map,
-		int64 size,
-		int64 position,
-		int64 length,
-		int64 added) {
-	auto &runs = map->runs;
-	const auto till = position + length;
-	if (runs.empty()) {
-		return;
-	} else if (position < 0
-		|| length < 0
-		|| till > size
-		|| size - length + added >= std::numeric_limits<int>::max()) {
-		runs.clear();
-		return;
-	}
-	const auto moved = length ? (position + 1) : position;
-	const auto from = SplitTextOffsets(map, moved);
-	const auto shifted = SplitTextOffsets(map, till);
-	for (auto i = shifted; i != runs.size(); ++i) {
-		runs[i].value += added - length;
-	}
-	if (from != shifted) {
-		runs[from].value = position + added;
-		runs[from].constant = true;
-		runs.erase(begin(runs) + from + 1, begin(runs) + shifted);
-	}
-}
-
-void FinishTextOffsets(
-		const TextOffsetsMap &map,
-		std::vector<int> *result) {
-	result->clear();
-	const auto &runs = map.runs;
-	if (runs.empty()) {
-		return;
-	}
-	result->reserve(std::size_t(map.size) + 1);
-	for (auto i = begin(runs); i != end(runs); ++i) {
-		const auto till = (i + 1 != end(runs))
-			? (i + 1)->from
-			: (map.size + 1);
-		for (auto boundary = i->from; boundary != till; ++boundary) {
-			result->push_back(int(TextOffsetAt(*i, boundary)));
-		}
-	}
-}
-
 void TrimTextOffsets(
 		std::vector<int> *offsets,
 		const QString &untrimmed,
@@ -264,17 +226,11 @@ void TrimTextOffsets(
 	const auto length = int64(trimmed.size());
 	const auto kept = ranges::find_if_not(untrimmed, Ui::Text::IsTrimmed);
 	const auto leading = int64(kept - untrimmed.begin());
-	if (offsets->empty()
-		|| offsets->front() != 0
-		|| offsets->back() != size
-		|| !ranges::is_sorted(*offsets)
-		|| leading + length > size
-		|| QStringView(untrimmed).mid(leading, length) != trimmed) {
+	if (leading + length > size
+		|| QStringView(untrimmed).mid(leading, length) != trimmed
+		|| !td_iv_inline_offsets_trim(
+			offsets->data(), offsets->size(), size, leading, length)) {
 		offsets->clear();
-		return;
-	}
-	for (auto &offset : *offsets) {
-		offset = int(std::clamp(offset - leading, int64(), length));
 	}
 }
 
@@ -284,49 +240,23 @@ void TrimTextOffsets(
 		int64 position,
 		int64 length,
 		int64 added) {
-	const auto till = position + length;
-	if (position < 0
-		|| length < 0
-		|| till > size
-		|| size - length + added > std::numeric_limits<int>::max()) {
-		return false;
-	}
-	auto skipped = length;
-	auto before = 0;
-	auto result = std::vector<PreparedTextReplacement>();
-	result.reserve(records->size() + 1);
+	auto input = std::vector<Replacement>();
+	input.reserve(records->size());
 	for (const auto &record : *records) {
-		const auto from = int64(record.position);
-		const auto to = from + record.added;
-		const auto edge = (length > 0)
-			&& !record.added
-			&& (from == position || from == till);
-		if (from >= position && to <= till && !edge) {
-			skipped += record.skipped - record.added;
-		} else if (to <= position) {
-			result.push_back(record);
-			++before;
-		} else if (from >= till && to <= size) {
-			result.push_back({
-				.position = int(from - length + added),
-				.skipped = record.skipped,
-				.added = record.added,
-			});
-		} else {
-			return false;
-		}
+		input.push_back({ record.position, record.skipped, record.added });
 	}
-	if (skipped < 0 || skipped > std::numeric_limits<int>::max()) {
+	auto output = std::vector<Replacement>(input.size() + 1);
+	const auto count = td_iv_inline_record_date(
+		input.data(), input.size(), size, position, length, added, output.data());
+	if (!count) {
 		return false;
 	}
-	result.insert(
-		begin(result) + before,
-		PreparedTextReplacement{
-			.position = int(position),
-			.skipped = int(skipped),
-			.added = int(added),
-		});
-	*records = std::move(result);
+	records->clear();
+	records->reserve(count);
+	for (auto i = std::size_t(); i != count; ++i) {
+		const auto &record = output[i];
+		records->push_back({ record.position, record.skipped, record.added });
+	}
 	return true;
 }
 
@@ -343,45 +273,43 @@ QString SerializeInlineTextObjectEntity(const InlineTextObjectEntity &object) {
 		if (!data) {
 			return QString();
 		}
-		return u"iv-markdown:inline-text-object;formula;"_q
-			+ EncodeInlineTextObjectField(data->copySource)
-			+ u";"_q
-			+ EncodeInlineTextObjectField(data->trimmedTex);
+		return SerializeFields(std::array{
+			u"iv-markdown:inline-text-object"_q,
+			u"formula"_q,
+			EncodeInlineTextObjectField(data->copySource),
+			EncodeInlineTextObjectField(data->trimmedTex),
+		}, u';');
 	} break;
 	case InlineTextObjectKind::IvImage: {
 		const auto data = std::get_if<InlineTextObjectIvImageData>(&object.data);
 		if (!data) {
 			return QString();
 		}
-		return u"iv-markdown:inline-text-object;iv-image;"_q
-			+ QString::number(data->documentId)
-			+ u";"_q
-			+ QString::number(data->width)
-			+ u";"_q
-			+ QString::number(data->height)
-			+ u";"_q
-			+ EncodeInlineTextObjectField(data->replacementText);
+		return SerializeFields(std::array{
+			u"iv-markdown:inline-text-object"_q,
+			u"iv-image"_q,
+			QString::number(data->documentId),
+			QString::number(data->width),
+			QString::number(data->height),
+			EncodeInlineTextObjectField(data->replacementText),
+		}, u';');
 	} break;
 	case InlineTextObjectKind::Button: {
 		const auto data = std::get_if<InlineTextObjectButtonData>(&object.data);
 		if (!data) {
 			return QString();
 		}
-		const auto label = SerializeRichButtonLabel(data->label);
-		return u"iv-markdown:inline-text-object;button;"_q
-			+ EncodeInlineTextObjectField(label)
-			+ u";"_q
-			+ QString::number(int(data->color))
-			+ u";"_q
-			+ QString::number(int(data->type))
-			+ u";"_q
-			+ QString::number(data->link ? 1 : 0)
-			+ u";"_q
-			+ EncodeInlineTextObjectBytes(data->data)
-			+ u";"_q
-			+ QString::number(data->buttonId)
-			+ u";"_q
-			+ QString::number(data->peerTypes.value());
+		return SerializeFields(std::array{
+			u"iv-markdown:inline-text-object"_q,
+			u"button"_q,
+			EncodeInlineTextObjectField(SerializeRichButtonLabel(data->label)),
+			QString::number(int(data->color)),
+			QString::number(int(data->type)),
+			QString::number(data->link ? 1 : 0),
+			EncodeInlineTextObjectBytes(data->data),
+			QString::number(data->buttonId),
+			QString::number(data->peerTypes.value()),
+		}, u';');
 	} break;
 	}
 	return QString();
@@ -501,14 +429,12 @@ TextWithEntities ResolveRichButtonLabelDates(
 		}
 		const auto offset = i->offset();
 		const auto length = i->length();
-		const auto till = offset + length;
 		const auto [date, flags] = DeserializeFormattedDateData(i->data());
 		if ((flags == FormattedDateFlags()) || !dates) {
 			label.entities.erase(i);
 			continue;
 		}
 		const auto replacement = dates(date, flags).text;
-		const auto delta = int(replacement.size()) - length;
 		if (replacements
 			&& !RecordDateReplacement(
 				replacements,
@@ -519,26 +445,7 @@ TextWithEntities ResolveRichButtonLabelDates(
 			replacements->clear();
 			replacements = nullptr;
 		}
-		label.text.replace(offset, length, replacement);
-		auto entities = EntitiesInText();
-		entities.reserve(label.entities.size());
-		for (const auto &entity : label.entities) {
-			if (&entity == &*i) {
-				continue;
-			}
-			auto updated = entity;
-			if (entity.offset() >= till) {
-				updated.shiftRight(delta);
-			} else if (entity.offset() + entity.length() <= offset) {
-			} else if ((entity.offset() <= offset)
-				&& (entity.offset() + entity.length() >= till)) {
-				updated.shrinkFromRight(-delta);
-			} else {
-				continue;
-			}
-			entities.push_back(updated);
-		}
-		label.entities = std::move(entities);
+		ReplaceEntityText(&label, i, replacement, true);
 	}
 }
 
@@ -546,7 +453,10 @@ void ExpandInlineTextObjects(
 		TextWithEntities *text,
 		bool withIcons,
 		std::vector<int> *offsets) {
-	auto map = offsets ? StartTextOffsets(text->text.size()) : TextOffsetsMap();
+	const auto map = std::unique_ptr<OffsetMap, decltype(
+		&td_iv_inline_offsets_destroy)>(
+		offsets ? td_iv_inline_offsets_create(text->text.size()) : nullptr,
+		&td_iv_inline_offsets_destroy);
 	auto &entities = text->entities;
 	for (auto i = entities.begin(); i != entities.end();) {
 		if (i->type() != EntityType::CustomEmoji) {
@@ -570,14 +480,14 @@ void ExpandInlineTextObjects(
 		});
 		const auto offset = i->offset();
 		if (offsets) {
-			ReplaceTextOffsets(
-				&map,
+			td_iv_inline_offsets_replace(
+				map.get(),
 				text->text.size(),
 				offset,
 				i->length(),
 				replacement.size());
 		}
-		ReplaceInlineObjectText(text, *i, replacement);
+		ReplaceEntityText(text, i, replacement, false);
 		const auto formula = (object->kind
 			== InlineTextObjectKind::Formula);
 		if (withIcons && formula && !replacement.isEmpty()) {
@@ -595,7 +505,8 @@ void ExpandInlineTextObjects(
 		}
 	}
 	if (offsets) {
-		FinishTextOffsets(map, offsets);
+		offsets->resize(td_iv_inline_offsets_count(map.get()));
+		td_iv_inline_offsets_write(map.get(), offsets->data());
 	}
 }
 
@@ -646,7 +557,7 @@ std::vector<InlineLinkButtonSpan> ExpandInlineLinkButtons(
 				});
 			}
 		}
-		ReplaceInlineObjectText(text, *i, label.text);
+		ReplaceEntityText(text, i, label.text, false);
 		i = ExpandInlineObjectEntities(text, i, label.entities);
 		if (actionable && !label.text.isEmpty()) {
 			result.push_back({

@@ -97,6 +97,7 @@ PRIVATE
     iv/markdown/iv_markdown_article_layout_blocks.h
     iv/markdown/iv_markdown_article_layout_structure.cpp
     iv/markdown/iv_markdown_article_layout_structure.h
+    iv/markdown/iv_markdown_article_layout_structure_ffi.h
     iv/markdown/iv_markdown_article_paint.cpp
     iv/markdown/iv_markdown_article_paint.h
     iv/markdown/iv_markdown_article_quote.cpp
@@ -154,6 +155,7 @@ PRIVATE
     iv/markdown/iv_markdown_prepare_native_richtext.h
     iv/markdown/iv_markdown_prepare_serialize.cpp
     iv/markdown/iv_markdown_prepare_serialize.h
+    iv/markdown/iv_inline_objects_bridge.h
     iv/markdown/iv_markdown_prepare_state.cpp
     iv/markdown/iv_markdown_prepare_state.h
     iv/markdown/iv_markdown_slideshow_chrome.cpp

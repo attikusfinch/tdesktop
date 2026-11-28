@@ -7,6 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "iv/markdown/iv_markdown_article_layout_structure.h"
 
+#include "iv/markdown/iv_markdown_article_layout_structure_ffi.h"
 #include "iv/markdown/iv_markdown_article_text.h"
 #include "lang/lang_keys.h"
 #include "ui/text/text_renderer.h" // Ui::Text::kQuoteCollapsedLines
@@ -67,21 +68,15 @@ namespace {
 	return false;
 }
 
-[[nodiscard]] QRect PaddedBand(
-		int left,
-		int width,
-		QMargins padding) {
-	return QRect(
-		left + padding.left(),
-		0,
-		std::max(width - padding.left() - padding.right(), 1),
-		0);
-}
-
 [[nodiscard]] int PaddedWidth(
 		int width,
 		QMargins padding) {
-	return std::max(width - padding.left() - padding.right(), 1);
+	return Structure::iv_article_structure_band(
+		0,
+		width,
+		width,
+		padding.left(),
+		padding.right()).width;
 }
 
 [[nodiscard]] int PullquoteIconReserveWidth(
@@ -93,43 +88,30 @@ namespace {
 
 void RefreshLogicalGeometry(LaidOutBlock *block);
 
-[[nodiscard]] int FlowBlockVisibleTextWidth(
+[[nodiscard]] Structure::PullquoteChild PullquoteChildMetrics(
 		const LaidOutBlock &block,
 		const EditableMaxLineWidthOverride *override) {
-	if (override
-		&& block.editLeaf
-		&& (*block.editLeaf == override->leaf)) {
-		return std::min(
-			std::max(override->width, 1),
-			std::max(block.textRect.width(), 1));
-	}
-	const auto &leaf = block.placeholderLeaf.isEmpty()
-		? block.leaf
-		: block.placeholderLeaf;
-	return (leaf.isEmpty() || block.textRect.isEmpty())
-		? 0
-		: std::min(leaf.maxWidth(), block.textRect.width());
-}
-
-[[nodiscard]] bool CanTightenPullquoteChild(const LaidOutBlock &block) {
-	return (block.kind == PreparedBlockKind::Paragraph)
+	const auto canTighten = (block.kind == PreparedBlockKind::Paragraph)
 		&& !block.insideHorizontalScroll
 		&& (block.horizontalScrollMax <= 0)
 		&& block.scrollViewportRect.isEmpty()
 		&& block.scrollLogicalContentRect.isEmpty();
-}
-
-[[nodiscard]] int TightPullquoteTextWidth(
-		const std::vector<LaidOutBlock> &children,
-		const EditableMaxLineWidthOverride *override) {
-	auto result = 0;
-	for (const auto &child : children) {
-		if (!CanTightenPullquoteChild(child)) {
-			return 0;
-		}
-		result = std::max(result, FlowBlockVisibleTextWidth(child, override));
-	}
-	return result;
+	const auto hasOverride = override
+		&& block.editLeaf
+		&& (*block.editLeaf == override->leaf);
+	const auto &leaf = block.placeholderLeaf.isEmpty()
+		? block.leaf
+		: block.placeholderLeaf;
+	return {
+		.textWidth = block.textRect.width(),
+		.naturalWidth = (canTighten
+			&& !hasOverride
+			&& !leaf.isEmpty()
+			&& !block.textRect.isEmpty()) ? leaf.maxWidth() : 0,
+		.overrideWidth = hasOverride ? override->width : 0,
+		.canTighten = std::uint8_t(canTighten),
+		.hasOverride = std::uint8_t(hasOverride),
+	};
 }
 
 void RecenterPullquoteChild(
@@ -164,28 +146,30 @@ void RecenterPullquoteChild(
 		: std::max(width, 1);
 }
 
-[[nodiscard]] QRect BlockBand(
+[[nodiscard]] Structure::Band BlockBand(
 		PreparedBlockKind kind,
 		const style::Markdown &st,
 		int left,
 		int width,
-		LayoutContext context) {
-	if (!context.useArticleBands) {
-		return QRect(left, 0, std::max(width, 1), 0);
-	}
-	return UsesMediaBand(kind)
-		? PaddedBand(left, width, st.mediaPadding)
-		: PaddedBand(left, width, st.textPadding);
+		int logicalWidth,
+		const LayoutContext &context) {
+	const auto padding = !context.useArticleBands
+		? QMargins()
+		: UsesMediaBand(kind) ? st.mediaPadding : st.textPadding;
+	return Structure::iv_article_structure_band(
+		left,
+		width,
+		logicalWidth,
+		padding.left(),
+		padding.right());
 }
 
 [[nodiscard]] int BlockBandWidth(
 		PreparedBlockKind kind,
 		const style::Markdown &st,
 		int width,
-		LayoutContext context) {
-	return (context.useArticleBands && UsesMediaBand(kind))
-		? PaddedWidth(width, st.mediaPadding)
-		: TextBandWidth(st, width, context.useArticleBands);
+		const LayoutContext &context) {
+	return BlockBand(kind, st, 0, width, width, context).width;
 }
 
 [[nodiscard]] bool IsRelatedArticlesHeader(
@@ -310,21 +294,35 @@ void PrepareNestedContext(
 	return false;
 }
 
+[[nodiscard]] Structure::BaselineNode DescribeBaselineNode(
+		const LaidOutBlock &block,
+		int top) {
+	return {
+		.block = &block,
+		.childCount = block.children.size(),
+		.height = block.outer.height(),
+		.top = top,
+		.baseline = block.firstLineBaseline,
+		.fromChildren = std::uint8_t(FirstLineComesFromChildren(block)),
+	};
+}
+
+[[nodiscard]] Structure::BaselineNode DescribeBaselineChild(
+		const void *parent,
+		std::size_t index) noexcept {
+	const auto &child = static_cast<const LaidOutBlock*>(parent)->children[index];
+	return DescribeBaselineNode(child, child.outer.y());
+}
+
 [[nodiscard]] int ResolveFirstDisplayedLineBaseline(
 		const LaidOutBlock &block,
-		const style::Markdown &st) {
-	if (block.firstLineBaseline >= 0) {
-		return block.firstLineBaseline;
-	}
-	if (FirstLineComesFromChildren(block)) {
-		for (const auto &child : block.children) {
-			if (child.outer.height() <= 0) {
-				continue;
-			}
-			return ResolveFirstDisplayedLineBaseline(child, st);
-		}
-	}
-	return MarkdownBodyBaseline(block.outer.y(), st);
+		const style::Markdown &st,
+		std::optional<int> childrenOnlyTop = std::nullopt) {
+	return Structure::iv_article_structure_baseline(
+		DescribeBaselineNode(block, childrenOnlyTop.value_or(block.outer.y())),
+		DescribeBaselineChild,
+		MarkdownBodyBaseline(0, st),
+		std::uint8_t(childrenOnlyTop.has_value()));
 }
 
 void RefreshLogicalGeometry(LaidOutBlock *block) {
@@ -693,10 +691,6 @@ struct QuoteChildSetup {
 		int availableWidth,
 		const LayoutContext &context,
 		int &visibleScrollViewportWidth) {
-	const auto depthDelta = std::max(
-		prepared.visualDepth - context.quoteDepth,
-		0);
-	const auto overhead = depthDelta * st.quoteIndent;
 	const auto padding = prepared.pullquote
 		? st.pullquote.padding
 		: BlockquotePadding(st.body.blockquote);
@@ -704,22 +698,26 @@ struct QuoteChildSetup {
 	const auto pullquoteReserveWidth = prepared.pullquote
 		? (2 * PullquoteIconReserveWidth(st.body.blockquote))
 		: 0;
-	auto childWidth = std::max(
-		availableWidth - overhead - paddingWidth - pullquoteReserveWidth,
-		1);
-	if (prepared.pullquote) {
-		childWidth = std::min(childWidth, std::max(st.pullquote.maxWidth, 1));
-	}
+	const auto band = Structure::iv_article_structure_quote_analysis(
+		availableWidth,
+		prepared.visualDepth,
+		context.quoteDepth,
+		st.quoteIndent,
+		paddingWidth,
+		pullquoteReserveWidth,
+		st.pullquote.maxWidth,
+		prepared.pullquote);
+	const auto childWidth = band.childWidth;
 	visibleScrollViewportWidth = childWidth;
 	auto childContext = context;
-	childContext.quoteDepth = prepared.visualDepth + 1;
+	childContext.quoteDepth = band.childDepth;
 	childContext.tightList = false;
 	PrepareNestedContext(&childContext, 0, childWidth);
 	childContext.hideEmptyQuoteAuthor = QuoteBodyEmptyForLayout(
 		prepared,
 		childContext);
 	return {
-		.overhead = overhead,
+		.overhead = band.overhead,
 		.paddingWidth = paddingWidth,
 		.pullquoteReserveWidth = pullquoteReserveWidth,
 		.childWidth = childWidth,
@@ -2585,10 +2583,6 @@ int LayoutBlocks(
 			st,
 			left,
 			std::max(width, 1),
-			context);
-		const auto logicalBandWidth = BlockBandWidth(
-			block.kind,
-			st,
 			logicalWidth,
 			context);
 		auto laidOut = IsRelatedArticlesHeader(block, next)
@@ -2622,10 +2616,10 @@ int LayoutBlocks(
 				analysis[i],
 				activeScrollOwner,
 				st,
-				band.x(),
+				band.left,
 				y,
-				band.width(),
-				logicalBandWidth,
+				band.width,
+				band.logicalWidth,
 				blockContext);
 		if (IsRelatedArticlesHeader(block, next)) {
 			laidOut.headerRect = QRect(
@@ -2783,15 +2777,7 @@ int LayoutBlocks(
 	if (!childBottom) {
 		return std::nullopt;
 	}
-	const auto markerBaseline = [&] {
-		for (const auto &child : block->children) {
-			if (child.outer.height() <= 0) {
-				continue;
-			}
-			return ResolveFirstDisplayedLineBaseline(child, st);
-		}
-		return MarkdownBodyBaseline(top, st);
-	}();
+	const auto markerBaseline = ResolveFirstDisplayedLineBaseline(*block, st, top);
 	const auto contentHeight = *childBottom - top;
 	const auto rowHeight = std::max({
 		contentHeight,
@@ -2996,51 +2982,28 @@ int LayoutBlocks(
 		return std::nullopt;
 	}
 	ClearBlockGeometry(block);
-	const auto depthDelta = std::max(
-		prepared.visualDepth - context.quoteDepth,
-		0);
-	const auto quoteLeft = left + depthDelta * st.quoteIndent;
-	const auto quoteWidth = std::max(
-		width - depthDelta * st.quoteIndent,
-		1);
 	const auto scrollOwner = IsActiveScrollOwner(analysis, activeScrollOwner);
-	const auto outerLogicalWidth = LogicalOuterWidth(
-		analysis,
-		activeScrollOwner,
-		logicalWidth);
-	const auto quoteLogicalWidth = std::max(
-		outerLogicalWidth - depthDelta * st.quoteIndent,
-		1);
 	const auto padding = prepared.pullquote
 		? st.pullquote.padding
 		: BlockquotePadding(st.body.blockquote);
 	const auto pullquoteReserveWidth = prepared.pullquote
 		? PullquoteIconReserveWidth(st.body.blockquote)
 		: 0;
-	const auto availableWidth = std::max(
-		quoteWidth
-			- padding.left()
-			- padding.right()
-			- 2 * pullquoteReserveWidth,
-		1);
-	const auto contentWidth = prepared.pullquote
-		? std::min(availableWidth, std::max(st.pullquote.maxWidth, 1))
-		: availableWidth;
-	const auto logicalAvailableWidth = std::max(
-		quoteLogicalWidth
-			- padding.left()
-			- padding.right()
-			- 2 * pullquoteReserveWidth,
-		1);
-	auto contentLogicalWidth = prepared.pullquote
-		? std::min(logicalAvailableWidth, std::max(st.pullquote.maxWidth, 1))
-		: logicalAvailableWidth;
-	const auto contentLeft = prepared.pullquote
-		? (quoteLeft
-			+ padding.left()
-			+ pullquoteReserveWidth
-			+ ((availableWidth - contentWidth) / 2))
-		: (quoteLeft + padding.left());
+	const auto band = Structure::iv_article_structure_quote_band(
+		left,
+		width,
+		LogicalOuterWidth(analysis, activeScrollOwner, logicalWidth),
+		prepared.visualDepth,
+		context.quoteDepth,
+		st.quoteIndent,
+		padding.left(),
+		padding.right(),
+		pullquoteReserveWidth,
+		st.pullquote.maxWidth,
+		prepared.pullquote);
+	const auto contentWidth = band.childWidth;
+	auto contentLogicalWidth = band.childLogicalWidth;
+	const auto contentLeft = band.childLeft;
 	const auto contentTop = top + padding.top();
 	const auto childActiveScrollOwner = NextActiveScrollOwner(
 		analysis,
@@ -3050,7 +3013,7 @@ int LayoutBlocks(
 		contentWidth,
 		contentLogicalWidth);
 	auto childContext = context;
-	childContext.quoteDepth = prepared.visualDepth + 1;
+	childContext.quoteDepth = band.childDepth;
 	childContext.tightList = false;
 	PrepareNestedContext(&childContext, contentLeft, contentLayoutWidth);
 	childContext.hideEmptyQuoteAuthor = QuoteBodyEmptyForLayout(
@@ -3125,39 +3088,43 @@ int LayoutBlocks(
 			scrollOwner,
 			block->horizontalScrollMax,
 			st);
-	auto outerLeft = quoteLeft;
-	auto outerWidth = quoteWidth;
+	auto outerLeft = band.left;
+	auto outerWidth = band.width;
 	auto finalContentLeft = contentLeft;
 	auto finalContentWidth = contentWidth;
+	block->centeredShift = 0;
 	if (prepared.pullquote) {
-		outerWidth = padding.left()
-			+ 2 * pullquoteReserveWidth
-			+ contentWidth
-			+ padding.right();
-		outerLeft = quoteLeft + ((quoteWidth - outerWidth) / 2);
-		const auto tightTextWidth = TightPullquoteTextWidth(
-			block->children,
-			context.editableMaxLineWidthOverride.get());
-		if ((tightTextWidth > 0) && (tightTextWidth < contentWidth)) {
-			finalContentWidth = tightTextWidth;
-			finalContentLeft = quoteLeft
-				+ padding.left()
-				+ pullquoteReserveWidth
-				+ ((availableWidth - finalContentWidth) / 2);
+		auto children = std::vector<Structure::PullquoteChild>();
+		children.reserve(block->children.size());
+		for (const auto &child : block->children) {
+			children.push_back(PullquoteChildMetrics(
+				child,
+				context.editableMaxLineWidthOverride.get()));
+			if (!children.back().canTighten) {
+				break;
+			}
+		}
+		const auto frame = Structure::iv_article_structure_pullquote(
+			&band,
+			padding.left(),
+			padding.right(),
+			pullquoteReserveWidth,
+			children.data(),
+			children.size());
+		outerLeft = frame.left;
+		outerWidth = frame.width;
+		finalContentLeft = frame.childLeft;
+		finalContentWidth = frame.childWidth;
+		block->centeredShift = frame.centeredShift;
+		if (finalContentWidth != contentWidth) {
 			for (auto &child : block->children) {
 				RecenterPullquoteChild(
 					&child,
 					finalContentLeft,
 					finalContentWidth);
 			}
-			outerWidth = padding.left()
-				+ 2 * pullquoteReserveWidth
-				+ finalContentWidth
-				+ padding.right();
-			outerLeft = quoteLeft + ((quoteWidth - outerWidth) / 2);
 		}
 	}
-	block->centeredShift = std::max(outerLeft - quoteLeft, 0);
 	block->outer = QRect(outerLeft, top, outerWidth, quoteHeight);
 	block->collapseControlRect = QuoteHasCollapseControl(*block)
 		? QuoteCollapseControlRect(block->outer, st.body.blockquote)
@@ -3546,15 +3513,10 @@ int LayoutBlocks(
 			block->subtitleRect,
 			style.dateStyle);
 	} else {
-		for (const auto &child : block->children) {
-			if (child.outer.height() <= 0) {
-				continue;
-			}
-			block->firstLineBaseline = ResolveFirstDisplayedLineBaseline(
-				child,
-				st);
-			break;
-		}
+		block->firstLineBaseline = ResolveFirstDisplayedLineBaseline(
+			*block,
+			st,
+			top);
 		if (block->firstLineBaseline < 0) {
 			block->firstLineBaseline = MarkdownBodyBaseline(top, st);
 		}
@@ -3902,10 +3864,6 @@ int LayoutBlocks(
 			st,
 			left,
 			std::max(width, 1),
-			context);
-		const auto logicalBandWidth = BlockBandWidth(
-			preparedBlock.kind,
-			st,
 			logicalWidth,
 			context);
 		const auto bottom = IsRelatedArticlesHeader(preparedBlock, next)
@@ -3935,10 +3893,10 @@ int LayoutBlocks(
 				analysis[i],
 				activeScrollOwner,
 				st,
-				band.x(),
+				band.left,
 				y,
-				band.width(),
-				logicalBandWidth,
+				band.width,
+				band.logicalWidth,
 				blockContext);
 		if (!bottom) {
 			return std::nullopt;
