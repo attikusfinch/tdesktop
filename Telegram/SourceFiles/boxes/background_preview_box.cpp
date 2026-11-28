@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "boxes/background_preview_box.h"
 
+#include "boxes/background_preview_box_bridge.h"
+
 #include "apiwrap.h"
 #include "base/unixtime.h"
 #include "boxes/peers/edit_peer_color_box.h"
@@ -57,22 +59,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 namespace {
 
-constexpr auto kMaxWallPaperSlugLength = 255;
-
-[[nodiscard]] bool IsValidWallPaperSlug(const QString &slug) {
-	if (slug.isEmpty() || slug.size() > kMaxWallPaperSlugLength) {
-		return false;
-	}
-	return ranges::none_of(slug, [](QChar ch) {
-		return (ch != '.')
-			&& (ch != '_')
-			&& (ch != '-')
-			&& (ch < '0' || ch > '9')
-			&& (ch < 'a' || ch > 'z')
-			&& (ch < 'A' || ch > 'Z');
-	});
-}
-
 [[nodiscard]] AdminLog::OwnedItem GenerateServiceItem(
 		not_null<HistoryView::ElementDelegate*> delegate,
 		not_null<History*> history,
@@ -115,16 +101,12 @@ constexpr auto kMaxWallPaperSlugLength = 255;
 		const QImage &image,
 		Images::Option blur) {
 	const auto size = st::boxWideWidth;
-	const auto width = std::max(image.width(), 1);
-	const auto height = std::max(image.height(), 1);
-	const auto takeWidth = (width > height)
-		? (width * size / height)
-		: size;
-	const auto takeHeight = (width > height)
-		? size
-		: (height * size / width);
+	const auto take = tdesktop_wallpaper_preview_size(
+		image.width(),
+		image.height(),
+		size);
 	const auto ratio = style::DevicePixelRatio();
-	return Images::Prepare(image, QSize(takeWidth, takeHeight) * ratio, {
+	return Images::Prepare(image, QSize(take.width, take.height) * ratio, {
 		.options = Images::Option::TransparentBackground | blur,
 		.outer = { size, size },
 	});
@@ -159,13 +141,18 @@ constexpr auto kMaxWallPaperSlugLength = 255;
 		not_null<Main::Session*> session,
 		const Data::WallPaper &paper,
 		bool dark) {
-	if (paper.emojiId().isEmpty()) {
+	const auto variant = tdesktop_wallpaper_preview_variant(
+		!paper.emojiId().isEmpty(),
+		dark);
+	if (variant == WallpaperPreviewVariant::Original) {
 		return paper;
 	}
 	const auto &themes = session->data().cloudThemes();
 	if (const auto theme = themes.themeForToken(paper.emojiId())) {
 		using Type = Data::CloudThemeType;
-		const auto type = dark ? Type::Dark : Type::Light;
+		const auto type = (variant == WallpaperPreviewVariant::Dark)
+			? Type::Dark
+			: Type::Light;
 		const auto i = theme->settings.find(type);
 		if (i != end(theme->settings) && i->second.paper) {
 			return *i->second.paper;
@@ -218,10 +205,11 @@ BackgroundPreviewBox::BackgroundPreviewBox(
 , _radial([=](crl::time now) { radialAnimationCallback(now); })
 , _appNightMode(Window::Theme::IsNightModeValue())
 , _boxDarkMode(_appNightMode.current())
-, _dimmingIntensity(std::clamp(_paper.patternIntensity(), 0, 100))
-, _dimmed(_forPeer
-	&& (_paper.document() || _paper.localThumbnail())
-	&& !_paper.isPattern()) {
+, _dimmingIntensity(tdesktop_wallpaper_preview_intensity(_paper.patternIntensity()))
+, _dimmed(tdesktop_wallpaper_preview_can_dim(
+	_forPeer != nullptr,
+	_forPeer && (_paper.document() || _paper.localThumbnail()),
+	_paper.isPattern())) {
 	if (_media) {
 		_media->thumbnailWanted(_paper.fileOrigin());
 	}
@@ -359,10 +347,7 @@ void BackgroundPreviewBox::createDimmingSlider(bool dark) {
 	_dimmingSlider->setAlwaysDisplayMarker(true);
 	_dimmingSlider->resize(st::defaultContinuousSlider.seekSize);
 	const auto handle = [=](float64 value) {
-		const auto intensity = std::clamp(
-			int(base::SafeRound(value * 100)),
-			0,
-			100);
+		const auto intensity = tdesktop_wallpaper_preview_slider_intensity(value);
 		_paper = _paper.withPatternIntensity(intensity);
 		_dimmingIntensity = intensity;
 		update();
@@ -693,10 +678,12 @@ void BackgroundPreviewBox::checkLevelForChannel() {
 			return std::optional<Ui::AskBoostReason>();
 		}
 		const auto limits = Data::LevelLimits(&_forPeer->session());
-		const auto required = _paperEmojiId.isEmpty()
+		const auto kind = tdesktop_wallpaper_preview_boost_kind(
+			!_paperEmojiId.isEmpty());
+		const auto required = (kind == WallpaperPreviewBoostKind::Custom)
 			? limits.channelCustomWallpaperLevelMin()
 			: limits.channelWallpaperLevelMin();
-		if (level >= required) {
+		if (tdesktop_wallpaper_preview_level_met(level, required)) {
 			applyForPeer(false);
 			return std::optional<Ui::AskBoostReason>();
 		}
@@ -718,14 +705,26 @@ void BackgroundPreviewBox::applyForPeer() {
 		}
 	}
 
-	if (forChannel()) {
+	const auto channel = forChannel();
+	const auto fromMessage = bool(_fromMessageId);
+	const auto premiumPossible = !channel
+		&& !fromMessage
+		&& _forPeer->session().premiumPossible();
+	switch (tdesktop_wallpaper_preview_action(
+		channel,
+		fromMessage,
+		premiumPossible,
+		bool(_forBothOverlay))) {
+	case WallpaperPreviewAction::CheckBoost:
 		checkLevelForChannel();
 		return;
-	} else if (_fromMessageId || !_forPeer->session().premiumPossible()) {
+	case WallpaperPreviewAction::ApplyForMe:
 		applyForPeer(false);
 		return;
-	} else if (_forBothOverlay) {
+	case WallpaperPreviewAction::KeepOverlay:
 		return;
+	case WallpaperPreviewAction::ShowOverlay:
+		break;
 	}
 	const auto size = this->size() * style::DevicePixelRatio();
 	const auto bg = Images::DitherImage(
@@ -773,12 +772,15 @@ void BackgroundPreviewBox::applyForPeer() {
 		st::backgroundConfirm,
 		Data::AmPremiumValue(&_forPeer->session()) | rpl::map(!_1));
 	forBoth->setClickedCallback([=] {
-		if (_forPeer->session().premium()) {
+		switch (tdesktop_wallpaper_preview_both(_forPeer->session().premium())) {
+		case WallpaperPreviewBoth::Apply:
 			applyForPeer(true);
-		} else {
+			break;
+		case WallpaperPreviewBoth::ShowPremium:
 			ShowPremiumPreviewBox(
 				_controller->uiShow(),
 				PremiumFeature::Wallpapers);
+			break;
 		}
 	});
 	const auto cancel = CreateChild<RoundButton>(
@@ -815,18 +817,28 @@ void BackgroundPreviewBox::applyForPeer() {
 
 void BackgroundPreviewBox::applyForPeer(bool both) {
 	using namespace Data;
-	if (forChannel() && !_paperEmojiId.isEmpty()) {
+	const auto channel = forChannel();
+	const auto hasEmoji = !_paperEmojiId.isEmpty();
+	switch (tdesktop_wallpaper_preview_source(
+		channel,
+		hasEmoji,
+		!(channel && hasEmoji) && IsCustomWallPaper(_paper))) {
+	case WallpaperPreviewSource::Emoji:
 		setExistingForPeer(WallPaper::FromEmojiId(_paperEmojiId), both);
-	} else if (IsCustomWallPaper(_paper)) {
+		break;
+	case WallpaperPreviewSource::Upload:
 		uploadForPeer(both);
-	} else {
+		break;
+	case WallpaperPreviewSource::Existing:
 		setExistingForPeer(_paper, both);
+		break;
 	}
 }
 
 void BackgroundPreviewBox::applyForEveryone() {
-	const auto install = (_paper.id() != Window::Theme::Background()->id())
-		&& Data::IsCloudWallPaper(_paper);
+	const auto install = tdesktop_wallpaper_preview_install(
+		_paper.id(),
+		Window::Theme::Background()->id());
 	_controller->content()->setChatBackground(_paper, std::move(_full));
 	if (install) {
 		_controller->session().api().request(MTPaccount_InstallWallPaper(
@@ -861,11 +873,11 @@ void BackgroundPreviewBox::paintEvent(QPaintEvent *e) {
 	}
 	if (!_scaled.isNull()) {
 		paintImage(p);
-		const auto dimming = (_dimmed && _boxDarkMode.current())
-			? _dimmingIntensity
-			: 0;
-		if (dimming > 0) {
-			const auto alpha = 255 * dimming / 100;
+		const auto alpha = tdesktop_wallpaper_preview_dim_alpha(
+			_dimmed,
+			_dimmed && _boxDarkMode.current(),
+			_dimmingIntensity);
+		if (alpha > 0) {
 			p.fillRect(e->rect(), QColor(0, 0, 0, alpha));
 		}
 		paintRadial(p);
@@ -1154,7 +1166,9 @@ bool BackgroundPreviewBox::Start(
 			paper->withUrlParams(params)));
 		return true;
 	}
-	if (!IsValidWallPaperSlug(slug)) {
+	if (!tdesktop_wallpaper_preview_cloud_slug(
+		reinterpret_cast<const std::uint16_t*>(slug.utf16()),
+		std::size_t(slug.size()))) {
 		controller->show(Ui::MakeInformBox(tr::lng_background_bad_link()));
 		return false;
 	}

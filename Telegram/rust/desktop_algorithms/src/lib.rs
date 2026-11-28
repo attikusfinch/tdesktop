@@ -100,3 +100,4 @@ mod user_photos_builder;
 mod user_privacy;
 mod voice_codec;
 mod wallpaper;
+mod wallpaper_preview;
