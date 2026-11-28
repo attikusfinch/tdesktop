@@ -105,6 +105,7 @@ PRIVATE
     iv/markdown/iv_markdown_article_scroll_forwarder.h
     iv/markdown/iv_markdown_article_selection.cpp
     iv/markdown/iv_markdown_article_selection.h
+    iv/markdown/iv_markdown_article_selection_ffi.h
     iv/markdown/iv_markdown_article_text.cpp
     iv/markdown/iv_markdown_article_text.h
     iv/markdown/iv_markdown_button_row.cpp
