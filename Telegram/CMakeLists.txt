@@ -164,6 +164,7 @@ PRIVATE
     api/api_chat_links.h
     api/api_chat_participants.cpp
     api/api_chat_participants.h
+    api/api_chat_participants_bridge.h
     api/api_cloud_password.cpp
     api/api_cloud_password.h
     api/api_communities.cpp

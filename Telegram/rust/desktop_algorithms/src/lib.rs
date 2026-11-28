@@ -8,6 +8,7 @@ mod blocked_peers;
 mod business_hours;
 mod chat_filters;
 mod chat_invite;
+mod chat_participants;
 mod cloud_themes;
 mod country_phones;
 mod dialogs_main;
