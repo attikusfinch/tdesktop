@@ -15,6 +15,26 @@ pub struct Field {
 }
 
 #[repr(C)]
+pub struct RichField {
+    key: Bytes,
+    value: Bytes,
+    is_string: u8,
+}
+
+impl RichField {
+    fn as_value(&self) -> (&[u8], Value<'_>) {
+        let key = unsafe { borrow(self.key.data, self.key.size) };
+        let value = unsafe { borrow(self.value.data, self.value.size) };
+        let value = if self.is_string != 0 {
+            Value::String(value)
+        } else {
+            Value::Raw(value)
+        };
+        (key, value)
+    }
+}
+
+#[repr(C)]
 pub struct TextPart {
     text: Bytes,
     additional: Bytes,
@@ -38,7 +58,7 @@ pub struct RichNode {
 #[derive(Clone, Copy)]
 struct RichTree<'a> {
     nodes: &'a [RichNode],
-    extras: &'a [Field],
+    extras: &'a [RichField],
 }
 
 #[derive(Clone, Copy)]
@@ -432,12 +452,7 @@ fn append_rich_text(output: &mut Vec<u8>, depth: usize, mut tree: RichTree<'_>, 
     let extra_start = node.first_extra as usize;
     let extras = tree.extras[extra_start..extra_start + node.extra_count as usize]
         .iter()
-        .map(|field| unsafe {
-            (
-                borrow(field.key.data, field.key.size),
-                Value::Raw(borrow(field.value.data, field.value.size)),
-            )
-        });
+        .map(RichField::as_value);
     let width;
     let height;
     let suffix: [(&[u8], Value<'_>); 6] = match node.kind {
@@ -483,10 +498,24 @@ fn append_rich_text(output: &mut Vec<u8>, depth: usize, mut tree: RichTree<'_>, 
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn desktop_export_json_rich_object(
+    fields: *const RichField,
+    count: usize,
+    depth: usize,
+    write: Write,
+    context: *mut c_void,
+) {
+    let mut output = Vec::new();
+    let fields = unsafe { borrow(fields, count) };
+    append_object(&mut output, depth, fields.iter().map(RichField::as_value));
+    write(context, output.as_ptr(), output.len());
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn desktop_export_json_rich_text(
     nodes: *const RichNode,
     count: u64,
-    extras: *const Field,
+    extras: *const RichField,
     extra_count: u64,
     depth: u64,
     omit_type: u8,

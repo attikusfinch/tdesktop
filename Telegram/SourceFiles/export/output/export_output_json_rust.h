@@ -22,6 +22,12 @@ struct JsonField {
 	JsonBytes value;
 };
 
+struct JsonRichField {
+	JsonBytes key;
+	JsonBytes value;
+	std::uint8_t isString;
+};
+
 struct JsonTextPart {
 	JsonBytes text;
 	JsonBytes additional;
@@ -104,10 +110,16 @@ void desktop_export_json_text(
 	std::uint8_t serializeToObjects,
 	JsonWrite write,
 	void *context);
+void desktop_export_json_rich_object(
+	const JsonRichField *fields,
+	std::size_t count,
+	std::size_t depth,
+	JsonWrite write,
+	void *context);
 void desktop_export_json_rich_text(
 	const JsonRichNode *nodes,
 	std::uint64_t count,
-	const JsonField *extras,
+	const JsonRichField *extras,
 	std::uint64_t extraCount,
 	std::uint64_t depth,
 	std::uint8_t omitType,
