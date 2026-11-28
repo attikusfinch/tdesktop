@@ -83,6 +83,7 @@ mod storage_peer_codec;
 mod storage_user_photos;
 mod stories;
 mod streaming_cache;
+mod theme_palette;
 mod unread_api;
 mod unread_things;
 mod unread_value;
