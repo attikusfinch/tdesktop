@@ -603,6 +603,7 @@ PRIVATE
     chat_helpers/emoji_sets_manager.h
     chat_helpers/emoji_suggestions_widget.cpp
     chat_helpers/emoji_suggestions_widget.h
+    chat_helpers/emoji_suggestions_bridge.h
     chat_helpers/field_autocomplete.cpp
     chat_helpers/field_autocomplete.h
     chat_helpers/field_autocomplete_bridge.h
@@ -1112,6 +1113,7 @@ PRIVATE
     history/view/controls/history_view_compose_search.h
     history/view/controls/history_view_compose_stash.cpp
     history/view/controls/history_view_compose_stash.h
+    history/view/controls/compose_stash_bridge.h
     history/view/controls/history_view_compose_stash_hint.cpp
     history/view/controls/history_view_compose_stash_hint.h
     history/view/controls/history_view_draft_options.cpp

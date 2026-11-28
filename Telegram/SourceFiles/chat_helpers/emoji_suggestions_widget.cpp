@@ -10,6 +10,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "base/event_filter.h"
 #include "base/integration.h"
 #include "chat_helpers/emoji_keywords.h"
+#include "chat_helpers/emoji_suggestions_bridge.h"
 #include "core/application.h"
 #include "core/application.h"
 #include "core/core_settings.h"
@@ -39,7 +40,7 @@ namespace Emoji {
 namespace {
 
 constexpr auto kShowExactDelay = crl::time(300);
-constexpr auto kMaxNonScrolledEmoji = 7;
+using namespace SuggestionsBridge;
 
 } // namespace
 
@@ -232,10 +233,17 @@ auto SuggestionsWidget::appendCustom(std::vector<Row> rows)
 
 auto SuggestionsWidget::lookupCustom(const std::vector<Row> &rows) const
 -> base::flat_multi_map<int, Custom> {
-	if (rows.empty()
-		|| !_suggestCustomEmoji
-		|| !Core::App().settings().suggestAnimatedEmoji()) {
+	const auto hasRows = !rows.empty();
+	if (!tdesktop_emoji_suggestions_custom_enabled(
+			hasRows,
+			_suggestCustomEmoji,
+			Core::App().settings().suggestAnimatedEmoji())) {
 		return {};
+	}
+	auto originals = std::vector<const void*>();
+	originals.reserve(rows.size());
+	for (const auto &row : rows) {
+		originals.push_back(row.emoji->original());
 	}
 	auto custom = base::flat_multi_map<int, Custom>();
 	const auto premium = _session->premium();
@@ -246,8 +254,9 @@ auto SuggestionsWidget::lookupCustom(const std::vector<Row> &rows) const
 			continue;
 		}
 		for (const auto &document : i->second->stickers) {
-			if (!premium
-				&& document->isPremiumEmoji()
+			if (tdesktop_emoji_suggestions_requires_permission(
+					premium,
+					document->isPremiumEmoji())
 				&& (!_allowCustomWithoutPremium
 					|| !_allowCustomWithoutPremium(document))) {
 				// Skip the whole premium emoji set.
@@ -255,17 +264,15 @@ auto SuggestionsWidget::lookupCustom(const std::vector<Row> &rows) const
 			}
 			if (const auto sticker = document->sticker()) {
 				if (const auto emoji = Ui::Emoji::Find(sticker->alt)) {
-					const auto original = emoji->original();
-					const auto j = ranges::find_if(
-						rows,
-						[&](const Row &row) {
-							return row.emoji->original() == original;
-						});
-					if (j != end(rows)) {
-						custom.emplace(int(j - begin(rows)), Custom{
+					const auto index = tdesktop_emoji_suggestions_match(
+						originals.data(),
+						originals.size(),
+						emoji->original());
+					if (index >= 0) {
+						custom.emplace(index, Custom{
 							.document = document,
 							.emoji = emoji,
-							.replacement = j->replacement,
+							.replacement = rows[index].replacement,
 						});
 					}
 				}
@@ -321,20 +328,17 @@ SuggestionsWidget::Row::Row(
 
 auto SuggestionsWidget::getRowsByQuery(const QString &text) const
 -> std::vector<Row> {
-	if (text.isEmpty()) {
+	const auto length = text.size();
+	const auto colon = length > 0 && text[0] == ':';
+	// For short colon queries only the second code unit can be lowercase.
+	const auto lower = colon && length == 2 && text[1].isLower();
+	const auto mode = tdesktop_emoji_suggestions_query(length, colon, lower);
+	if (mode < 0) {
 		return {};
 	}
-	const auto middle = (text[0] == ':');
-	const auto real = middle ? text.mid(1) : text;
-	const auto simple = [&] {
-		if (!middle || text.size() > 2) {
-			return false;
-		}
-		// Suggest :D and :-P only as exact matches.
-		return ranges::none_of(text, [](QChar ch) { return ch.isLower(); });
-	}();
-	const auto exact = !middle || simple;
-	const auto list = Core::App().emojiKeywords().queryMine(real, exact);
+	const auto list = Core::App().emojiKeywords().queryMine(
+		colon ? text.mid(1) : text,
+		mode != 0);
 	using Entry = ChatHelpers::EmojiKeywords::Result;
 	return ranges::views::all(
 		list
@@ -344,17 +348,15 @@ auto SuggestionsWidget::getRowsByQuery(const QString &text) const
 }
 
 void SuggestionsWidget::resizeToRows() {
-	const auto count = int(_rows.size());
-	const auto scrolled = (count > kMaxNonScrolledEmoji);
-	const auto fullWidth = count * _oneWidth;
-	const auto newWidth = scrolled
-		? st::emojiSuggestionsScrolledWidth
-		: fullWidth;
-	_scrollMax = std::max(0, fullWidth - newWidth);
+	const auto layout = tdesktop_emoji_suggestions_layout(
+		int(_rows.size()),
+		_oneWidth,
+		st::emojiSuggestionsScrolledWidth);
+	_scrollMax = layout.scrollMax;
 	if (_scrollValue > _scrollMax || scrollCurrent() > _scrollMax) {
 		scrollTo(std::min(_scrollValue, _scrollMax));
 	}
-	resize(_padding.left() + newWidth + _padding.right(), height());
+	resize(_padding.left() + layout.width + _padding.right(), height());
 	update();
 }
 
@@ -369,26 +371,11 @@ bool SuggestionsWidget::eventHook(QEvent *e) {
 }
 
 void SuggestionsWidget::scrollByWheelEvent(not_null<QWheelEvent*> e) {
-	const auto horizontal = (e->angleDelta().x() != 0);
-	const auto vertical = (e->angleDelta().y() != 0);
 	const auto current = scrollCurrent();
-	const auto scroll = [&] {
-		if (horizontal) {
-			const auto delta = e->pixelDelta().x()
-				? e->pixelDelta().x()
-				: e->angleDelta().x();
-			return std::clamp(
-				current - ((rtl() ? -1 : 1) * delta),
-				0,
-				_scrollMax);
-		} else if (vertical) {
-			const auto delta = e->pixelDelta().y()
-				? e->pixelDelta().y()
-				: e->angleDelta().y();
-			return std::clamp(current - delta, 0, _scrollMax);
-		}
-		return current;
-	}();
+	const auto angle = e->angleDelta();
+	const auto pixel = e->pixelDelta();
+	const auto scroll = tdesktop_emoji_suggestions_wheel(
+		current, _scrollMax, rtl(), angle.x(), angle.y(), pixel.x(), pixel.y());
 	if (current != scroll) {
 		scrollTo(scroll);
 		if (!_lastMousePosition) {
@@ -483,48 +470,39 @@ void SuggestionsWidget::keyPressEvent(QKeyEvent *e) {
 }
 
 bool SuggestionsWidget::handleKeyEvent(int key) {
-	if (key == Qt::Key_Enter || key == Qt::Key_Return) {
-		return triggerSelectedRow();
-	} else if (key == Qt::Key_Tab) {
-		if (_selected < 0 || _selected >= _rows.size()) {
-			setSelected(0);
+	const auto command = [&] {
+		switch (key) {
+		case Qt::Key_Enter:
+		case Qt::Key_Return: return Key::Enter;
+		case Qt::Key_Tab: return Key::Tab;
+		case Qt::Key_Up:
+		case Qt::Key_Left: return Key::Previous;
+		case Qt::Key_Down:
+		case Qt::Key_Right: return Key::Next;
+		default: return Key::Other;
 		}
+	}();
+	const auto result = tdesktop_emoji_suggestions_key(
+		command, _selected, int(_rows.size()));
+	switch (result.action) {
+	case Action::SelectAndTrigger:
+		setSelected(result.selected);
+		[[fallthrough]];
+	case Action::Trigger:
 		return triggerSelectedRow();
-	} else if (_rows.empty()
-		|| (key != Qt::Key_Up
-			&& key != Qt::Key_Down
-			&& key != Qt::Key_Left
-			&& key != Qt::Key_Right)) {
+	case Action::Move:
+		_mouseSelection = false;
+		_lastMousePosition = std::nullopt;
+		setSelected(result.selected, anim::type::normal);
+		return true;
+	case Action::Ignore:
 		return false;
 	}
-
-	const auto delta = (key == Qt::Key_Down || key == Qt::Key_Right)
-		? 1
-		: -1;
-	if (delta < 0 && _selected < 0) {
-		return false;
-	}
-	auto start = _selected;
-	if (start < 0 || start >= _rows.size()) {
-		start = (delta > 0) ? (_rows.size() - 1) : 0;
-	}
-	auto newSelected = start + delta;
-	if (newSelected < 0) {
-		newSelected = -1;
-	} else if (newSelected >= _rows.size()) {
-		newSelected -= _rows.size();
-	}
-
-	_mouseSelection = false;
-	_lastMousePosition = std::nullopt;
-	setSelected(newSelected, anim::type::normal);
-	return true;
+	return false;
 }
 
 void SuggestionsWidget::setSelected(int selected, anim::type animated) {
-	if (selected >= _rows.size()) {
-		selected = -1;
-	}
+	selected = tdesktop_emoji_suggestions_selection(selected, int(_rows.size()));
 	if (animated == anim::type::normal) {
 		_selectedAnimation.start(
 			[=] { update(); },
@@ -533,11 +511,10 @@ void SuggestionsWidget::setSelected(int selected, anim::type animated) {
 			st::universalDuration,
 			anim::sineInOut);
 		if (_scrollMax > 0) {
-			const auto selectedMax = int(_rows.size()) - 3;
-			const auto selectedForScroll = std::min(
-				std::max(selected, 1) - 1,
-				selectedMax);
-			scrollTo((_scrollMax * selectedForScroll) / selectedMax, animated);
+			scrollTo(
+				tdesktop_emoji_suggestions_selection_scroll(
+					selected, int(_rows.size()), _scrollMax),
+				animated);
 		}
 	} else if (_selectedAnimation.animating()) {
 		_selectedAnimation.stop();
@@ -575,9 +552,7 @@ void SuggestionsWidget::stopAnimations() {
 }
 
 void SuggestionsWidget::setPressed(int pressed) {
-	if (pressed >= _rows.size()) {
-		pressed = -1;
-	}
+	pressed = tdesktop_emoji_suggestions_selection(pressed, int(_rows.size()));
 	if (_pressed != pressed) {
 		_pressed = pressed;
 		if (_pressed >= 0) {
@@ -628,19 +603,18 @@ void SuggestionsWidget::mouseMoveEvent(QMouseEvent *e) {
 	const auto globalPosition = e->globalPos();
 	if (_dragScrollStart >= 0) {
 		const auto delta = (_mousePressPosition.x() - globalPosition.x());
-		const auto scroll = std::clamp(
-			_dragScrollStart + (rtl() ? -1 : 1) * delta,
-			0,
-			_scrollMax);
+		const auto scroll = tdesktop_emoji_suggestions_drag(
+			_dragScrollStart, _scrollMax, rtl(), delta);
 		if (scrollCurrent() != scroll) {
 			scrollTo(scroll);
 			update();
 		}
 		return;
-	} else if ((_pressed >= 0)
-		&& (_scrollMax > 0)
-		&& ((_mousePressPosition - globalPosition).manhattanLength()
-			>= QApplication::startDragDistance())) {
+	} else if (tdesktop_emoji_suggestions_start_drag(
+			_pressed,
+			_scrollMax,
+			(_mousePressPosition - globalPosition).manhattanLength(),
+			QApplication::startDragDistance())) {
 		_dragScrollStart = scrollCurrent();
 		_mousePressPosition = globalPosition;
 		scrollTo(_dragScrollStart);
@@ -663,8 +637,7 @@ void SuggestionsWidget::selectByMouse(QPoint globalPosition) {
 	_mouseSelection = true;
 	_lastMousePosition = globalPosition;
 	const auto p = mapToInner(globalPosition);
-	const auto selected = (p.x() >= 0) ? (p.x() / _oneWidth) : -1;
-	setSelected((selected >= 0 && selected < _rows.size()) ? selected : -1);
+	setSelected(tdesktop_emoji_suggestions_hit(p.x(), _oneWidth, int(_rows.size())));
 }
 
 void SuggestionsWidget::mousePressEvent(QMouseEvent *e) {
