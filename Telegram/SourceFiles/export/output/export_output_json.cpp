@@ -36,6 +36,14 @@ details::JsonBytes BorrowJsonBytes(const QByteArray &value) {
 	return { value.constData(), std::size_t(value.size()) };
 }
 
+details::JsonBytes BorrowOptionalJsonBytes(const std::optional<QByteArray> &value) {
+	return !value
+		? details::JsonBytes{}
+		: value->isEmpty()
+		? details::JsonBytes{ "", 0 }
+		: BorrowJsonBytes(*value);
+}
+
 extern "C" void WriteExportJson(
 		void *context,
 		const char *data,
@@ -687,31 +695,6 @@ QByteArray RichQuoteContentToString(Data::RichQuoteContent content) {
 	Unexpected("Content in RichQuoteContent.");
 }
 
-QByteArray RichChannelSourceToString(Data::RichChannel::Source source) {
-	using Source = Data::RichChannel::Source;
-	switch (source) {
-	case Source::ChatEmpty: return "chat_empty";
-	case Source::Chat: return "chat";
-	case Source::ChatForbidden: return "chat_forbidden";
-	case Source::Channel: return "channel";
-	case Source::ChannelForbidden: return "channel_forbidden";
-	case Source::Community: return "community";
-	case Source::CommunityForbidden: return "community_forbidden";
-	}
-	Unexpected("Source in RichChannel::Source.");
-}
-
-QByteArray RichMapPointSourceToString(Data::RichMapPoint::Source source) {
-	using Source = Data::RichMapPoint::Source;
-	switch (source) {
-	case Source::GeoPointEmpty: return "geo_point_empty";
-	case Source::GeoPoint: return "geo_point";
-	case Source::InputGeoPointEmpty: return "input_geo_point_empty";
-	case Source::InputGeoPoint: return "input_geo_point";
-	}
-	Unexpected("Source in RichMapPoint::Source.");
-}
-
 QByteArray SerializeRichBlock(
 		RichSerializeContext &context,
 		const Data::RichBlock &data);
@@ -725,13 +708,6 @@ QByteArray SerializeRichListItems(
 		const std::vector<Data::RichListItem> &data) {
 	using Content = Data::RichListItemContent;
 	const auto empty = Data::RichText();
-	const auto borrowOptional = [](const std::optional<QByteArray> &value) {
-		return !value
-			? details::JsonBytes{}
-			: value->isEmpty()
-			? details::JsonBytes{ "", 0 }
-			: BorrowJsonBytes(*value);
-	};
 	auto contents = std::vector<QByteArray>();
 	auto items = std::vector<details::JsonRichListItem>();
 	contents.reserve(data.size());
@@ -752,8 +728,8 @@ QByteArray SerializeRichListItems(
 				: SerializeRichText(context, item.text ? *item.text : empty));
 			items.push_back({
 				.content = BorrowJsonBytes(content),
-				.num = borrowOptional(item.num),
-				.itemType = borrowOptional(item.type),
+				.num = BorrowOptionalJsonBytes(item.num),
+				.itemType = BorrowOptionalJsonBytes(item.type),
 				.value = item.value.value_or(0),
 				.taskState = std::uint8_t(item.taskState),
 				.hasBlocks = std::uint8_t(blocks),
@@ -826,125 +802,111 @@ QByteArray SerializeRichTableRows(
 	return result;
 }
 
-QByteArray SerializeRichRelatedArticle(
-		RichSerializeContext &context,
-		const Data::RichRelatedArticle &data) {
-	auto values = std::vector<RichJsonField>{
-		{ "url", SerializeString(data.url) },
-		{ "webpage_id", SerializeRichNumberString(data.webpageId) },
-	};
-	if (data.title) {
-		values.emplace_back("title", SerializeString(*data.title));
-	}
-	if (data.description) {
-		values.emplace_back(
-			"description",
-			SerializeString(*data.description));
-	}
-	if (data.photoId) {
-		values.emplace_back(
-			"photo_id",
-			SerializeRichNumberString(*data.photoId));
-		AppendRichPhotoMetadata(
-			values,
-			FindRichPhoto(context, *data.photoId),
-			"photo",
-			"photo_skip_reason",
-			"photo_file_size",
-			"photo_width",
-			"photo_height");
-	}
-	if (data.author) {
-		values.emplace_back("author", SerializeString(*data.author));
-	}
-	if (data.publishedDate) {
-		values.emplace_back(
-			"published_date",
-			SerializeDate(*data.publishedDate));
-		values.emplace_back(
-			"published_date_unixtime",
-			SerializeDateRaw(*data.publishedDate));
-	}
-	return SerializeRichObject(context.json, values);
-}
-
 QByteArray SerializeRichRelatedArticles(
 		RichSerializeContext &context,
 		const std::vector<Data::RichRelatedArticle> &data) {
-	return SerializeRichArray(
-		context.json,
-		data,
-		[&](const Data::RichRelatedArticle &article) {
-			return SerializeRichRelatedArticle(context, article);
+	struct ArticleStorage {
+		std::vector<RichJsonField> photo;
+		std::vector<details::JsonRichField> photoFields;
+		QByteArray date;
+		QByteArray unixtime;
+	};
+	auto storage = std::vector<ArticleStorage>(data.size());
+	auto articles = std::vector<details::JsonRelatedArticle>();
+	articles.reserve(data.size());
+	for (const auto &article : data) {
+		auto &stored = storage[articles.size()];
+		if (article.photoId) {
+			AppendRichPhotoMetadata(
+				stored.photo,
+				FindRichPhoto(context, *article.photoId),
+				"photo",
+				"photo_skip_reason",
+				"photo_file_size",
+				"photo_width",
+				"photo_height");
+			stored.photoFields.reserve(stored.photo.size());
+			for (const auto &field : stored.photo) {
+				stored.photoFields.push_back(BorrowRichJsonField(field));
+			}
+		}
+		if (article.publishedDate) {
+			stored.date = LocalIsoDate(*article.publishedDate);
+			stored.unixtime = QString::number(*article.publishedDate).toUtf8();
+		}
+		articles.push_back({
+			.url = BorrowJsonBytes(article.url),
+			.title = BorrowOptionalJsonBytes(article.title),
+			.description = BorrowOptionalJsonBytes(article.description),
+			.author = BorrowOptionalJsonBytes(article.author),
+			.date = BorrowJsonBytes(stored.date),
+			.unixtime = BorrowJsonBytes(stored.unixtime),
+			.photoFields = stored.photoFields.data(),
+			.photoFieldCount = stored.photoFields.size(),
+			.webpageId = article.webpageId,
+			.photoId = article.photoId.value_or(0),
+			.hasPhoto = std::uint8_t(article.photoId.has_value()),
+			.hasDate = std::uint8_t(article.publishedDate.has_value()),
 		});
+	}
+	auto result = QByteArray();
+	details::desktop_export_json_related_articles(
+		articles.data(),
+		articles.size(),
+		context.json.nesting.size(),
+		WriteExportJson,
+		&result);
+	return result;
 }
 
 QByteArray SerializeRichChannel(
 		RichSerializeContext &context,
 		const Data::RichChannel &data) {
-	using Source = Data::RichChannel::Source;
-	auto values = std::vector<std::pair<QByteArray, QByteArray>>{
-		{
-			"source_type",
-			SerializeString(RichChannelSourceToString(data.source)),
-		},
-		{ "id", SerializeRichNumberString(data.id) },
+	const auto channel = details::JsonRichChannel{
+		.title = data.title ? BorrowJsonBytes(*data.title) : details::JsonBytes{},
+		.username = data.username
+			? BorrowJsonBytes(*data.username)
+			: details::JsonBytes{},
+		.id = data.id,
+		.accessHash = data.accessHash.value_or(0),
+		.source = std::uint8_t(data.source),
+		.hasTitle = data.title.has_value(),
+		.hasUsername = data.username.has_value(),
+		.hasAccessHash = data.accessHash.has_value(),
+		.broadcast = data.broadcast,
+		.megagroup = data.megagroup,
+		.monoforum = data.monoforum,
 	};
-	if (data.accessHash) {
-		values.emplace_back(
-			"access_hash",
-			SerializeRichNumberString(*data.accessHash));
-	}
-	if (data.title) {
-		values.emplace_back("title", SerializeString(*data.title));
-	}
-	if (data.username) {
-		values.emplace_back("username", SerializeString(*data.username));
-	}
-	if (data.source == Source::Channel
-		|| data.source == Source::ChannelForbidden) {
-		values.emplace_back("broadcast", SerializeRichBool(data.broadcast));
-		values.emplace_back("megagroup", SerializeRichBool(data.megagroup));
-		values.emplace_back("monoforum", SerializeRichBool(data.monoforum));
-	}
-	return SerializeObject(context.json, values);
+	auto result = QByteArray();
+	details::desktop_export_json_rich_channel(
+		&channel,
+		context.json.nesting.size(),
+		WriteExportJson,
+		&result);
+	return result;
 }
 
 QByteArray SerializeRichMapPoint(
 		RichSerializeContext &context,
 		const Data::RichMapPoint &data) {
-	using Source = Data::RichMapPoint::Source;
-	auto values = std::vector<std::pair<QByteArray, QByteArray>>{
-		{
-			"source_type",
-			SerializeString(RichMapPointSourceToString(data.source)),
-		},
+	const auto latitude = FloatAllowNull(data.latitude);
+	const auto longitude = FloatAllowNull(data.longitude);
+	const auto point = details::JsonRichMapPoint{
+		.latitude = BorrowJsonBytes(latitude),
+		.longitude = BorrowJsonBytes(longitude),
+		.accessHash = data.accessHash.value_or(0),
+		.accuracyRadius = data.accuracyRadius.value_or(0),
+		.source = std::uint8_t(data.source),
+		.hasAccessHash = data.accessHash.has_value(),
+		.hasAccuracyRadius = data.accuracyRadius.has_value(),
 	};
-	switch (data.source) {
-	case Source::GeoPointEmpty:
-	case Source::InputGeoPointEmpty:
-		break;
-	case Source::GeoPoint:
-	case Source::InputGeoPoint:
-		values.emplace_back(
-			"latitude",
-			FloatAllowNull(data.latitude));
-		values.emplace_back(
-			"longitude",
-			FloatAllowNull(data.longitude));
-		break;
-	}
-	if (data.accessHash) {
-		values.emplace_back(
-			"access_hash",
-			SerializeRichNumberString(*data.accessHash));
-	}
-	if (data.accuracyRadius) {
-		values.emplace_back(
-			"accuracy_radius",
-			Data::NumberToString(*data.accuracyRadius));
-	}
-	return SerializeObject(context.json, values);
+	auto result = QByteArray();
+	details::desktop_export_json_rich_map_point(
+		&point,
+		context.json.nesting.size(),
+		WriteExportJson,
+		&result);
+	return result;
 }
 
 QByteArray RichBlockKindToString(Data::RichBlock::Kind kind) {
