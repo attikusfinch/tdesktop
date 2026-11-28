@@ -7,44 +7,61 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "data/data_auto_download.h"
 
+#include "data/data_auto_download_rust.h"
+
 #include "data/data_document.h"
 #include "data/data_peer.h"
 #include "data/data_photo.h"
 
 #include <QtCore/QBuffer>
 
+#include <algorithm>
+
 namespace Data {
 namespace AutoDownload {
+
+struct FullAccess {
+	static const auto &Limits(const Full &data) {
+		return data._limits;
+	}
+	static auto &Limits(Full &data) {
+		return data._limits;
+	}
+};
+
 namespace {
 
-constexpr auto kDefaultMaxSize = 8 * int64(1024 * 1024);
-constexpr auto kDefaultAutoPlaySize = 50 * int64(1024 * 1024);
-constexpr auto kVersion1 = char(1);
-constexpr auto kVersion2 = char(2);
-constexpr auto kVersion = char(3);
+constexpr auto kVersion = 3;
 
-template <typename Enum>
-auto enums_view(int from, int till) {
-	using namespace ranges::views;
-	return ints(from, till) | transform([](int index) {
-		return static_cast<Enum>(index);
-	});
+static_assert(kSourcesCount == 3 && kTypesCount == 7);
+static_assert(kMaxBytesLimit == 4194304000LL);
+static_assert(int(Source::User) == 0 && int(Source::Group) == 1
+	&& int(Source::Channel) == 2);
+static_assert(int(Type::Photo) == 0 && int(Type::AutoPlayVideo) == 1
+	&& int(Type::VoiceMessage) == 2 && int(Type::AutoPlayVideoMessage) == 3
+	&& int(Type::Music) == 4 && int(Type::AutoPlayGIF) == 5
+	&& int(Type::File) == 6);
+static_assert(int(Override::Default) == 0 && int(Override::ForceAllow) == 1
+	&& int(Override::ForceDeny) == 2);
+
+int SourceIndex(Source source) {
+	const auto index = static_cast<int>(source);
+	Expects(index >= 0 && index < kSourcesCount);
+	return index;
 }
 
-template <typename Enum>
-auto enums_view(int till) {
-	return enums_view<Enum>(0, till);
+int TypeIndex(Type type) {
+	const auto index = static_cast<int>(type);
+	Expects(index >= 0 && index < kTypesCount);
+	return index;
 }
 
-const Full &Defaults() {
-	static auto Result = [] {
-		auto result = Full::FullDisabled();
-		for (const auto source : enums_view<Source>(kSourcesCount)) {
-			SetDefaultsForSource(result, source);
-		}
-		return result;
-	}();
-	return Result;
+const std::int32_t *Row(const Full &data, Source source) {
+	return FullAccess::Limits(data).data() + SourceIndex(source) * kTypesCount;
+}
+
+std::int32_t *Row(Full &data, Source source) {
+	return FullAccess::Limits(data).data() + SourceIndex(source) * kTypesCount;
 }
 
 Source SourceFromPeer(not_null<PeerData*> peer) {
@@ -57,175 +74,62 @@ Source SourceFromPeer(not_null<PeerData*> peer) {
 	}
 }
 
-Type AutoPlayTypeFromDocument(not_null<DocumentData*> document) {
-	return document->isVideoFile()
-		? Type::AutoPlayVideo
-		: document->isVideoMessage()
-		? Type::AutoPlayVideoMessage
-		: Type::AutoPlayGIF;
+std::uint32_t DocumentFlags(not_null<DocumentData*> document) {
+	return (document->sticker() ? Rust::kSticker : 0U)
+		| (document->isGifv() ? Rust::kGifv : 0U)
+		| (document->isVoiceMessage() ? Rust::kVoice : 0U)
+		| (document->isVideoMessage() ? Rust::kVideoMessage : 0U)
+		| (document->isSong() ? Rust::kSong : 0U)
+		| (document->isVideoFile() ? Rust::kVideo : 0U);
 }
 
-[[nodiscard]] int64 ForceAllowLimit(
+bool Decide(
 		const Full &data,
-		Source source,
-		Type type) {
-	const auto user = data.bytesLimit(source, type);
-	return (user > 0) ? user : Defaults().bytesLimit(source, type);
-}
-
-[[nodiscard]] bool ForceAllowed(
-		const Full &data,
-		Source source,
-		Type type,
-		int64 fileSize) {
-	if (ranges::find(kStreamedTypes, type) != end(kStreamedTypes)) {
-		return false;
-	}
-	const auto limit = ForceAllowLimit(data, source, type);
-	return (limit > 0) && (fileSize <= limit);
+		not_null<PeerData*> peer,
+		std::uint32_t media,
+		std::uint32_t flags,
+		int64 size) {
+	const auto source = SourceFromPeer(peer);
+	return tg_auto_download_media(
+		Row(data, source),
+		int(source),
+		int(data.peerOverride(peer->id)),
+		media,
+		flags,
+		size);
 }
 
 } // namespace
 
 void SetDefaultsForSource(Full &data, Source source) {
-	data.setBytesLimit(source, Type::Photo, kDefaultMaxSize);
-	data.setBytesLimit(source, Type::VoiceMessage, kDefaultMaxSize);
-	data.setBytesLimit(
-		source,
-		Type::AutoPlayVideoMessage,
-		kDefaultAutoPlaySize);
-	data.setBytesLimit(source, Type::AutoPlayGIF, kDefaultAutoPlaySize);
-	const auto channelsFileLimit = (source == Source::Channel)
-		? 0
-		: kDefaultMaxSize;
-	data.setBytesLimit(source, Type::File, channelsFileLimit);
-	data.setBytesLimit(source, Type::AutoPlayVideo, kDefaultAutoPlaySize);
-	data.setBytesLimit(source, Type::Music, channelsFileLimit);
+	tg_auto_download_defaults(Row(data, source), SourceIndex(source));
 }
 
 void SetDisabledForSource(Full &data, Source source) {
-	for (const auto type : enums_view<Type>(kTypesCount)) {
-		data.setBytesLimit(source, type, 0);
-	}
+	std::fill_n(Row(data, source), kTypesCount, 0);
 }
 
 bool HasEnabledTypes(const Full &data, Source source) {
-	return ranges::any_of(enums_view<Type>(kTypesCount), [&](Type type) {
-		return (ranges::find(kStreamedTypes, type) == end(kStreamedTypes))
-			&& (data.bytesLimit(source, type) > 0);
-	});
-}
-
-void Single::setBytesLimit(int64 bytesLimit) {
-	Expects(bytesLimit >= 0 && bytesLimit <= kMaxBytesLimit);
-
-	_limit = int32(uint32(bytesLimit));
-
-	Ensures(hasValue());
-}
-
-bool Single::hasValue() const {
-	return (_limit != -1);
-}
-
-bool Single::shouldDownload(int64 fileSize) const {
-	Expects(hasValue());
-
-	const auto realLimit = bytesLimit();
-	return (realLimit > 0) && (fileSize <= realLimit);
-}
-
-int64 Single::bytesLimit() const {
-	Expects(hasValue());
-
-	return uint32(_limit);
-}
-
-qint32 Single::serialize() const {
-	return _limit;
-}
-
-bool Single::setFromSerialized(qint32 serialized) {
-	auto realLimit = quint32(serialized);
-	if (serialized != -1 && int64(realLimit) > kMaxBytesLimit) {
-		return false;
-	}
-	_limit = serialized;
-	return true;
-}
-
-const Single &Set::single(Type type) const {
-	Expects(static_cast<int>(type) >= 0
-		&& static_cast<int>(type) < kTypesCount);
-
-	return _data[static_cast<int>(type)];
-}
-
-Single &Set::single(Type type) {
-	return const_cast<Single&>(static_cast<const Set*>(this)->single(type));
-}
-
-void Set::setBytesLimit(Type type, int64 bytesLimit) {
-	single(type).setBytesLimit(bytesLimit);
-}
-
-bool Set::hasValue(Type type) const {
-	return single(type).hasValue();
-}
-
-bool Set::shouldDownload(Type type, int64 fileSize) const {
-	return single(type).shouldDownload(fileSize);
-}
-
-int64 Set::bytesLimit(Type type) const {
-	return single(type).bytesLimit();
-}
-
-qint32 Set::serialize(Type type) const {
-	return single(type).serialize();
-}
-
-bool Set::setFromSerialized(Type type, qint32 serialized) {
-	if (static_cast<int>(type) < 0
-		|| static_cast<int>(type) >= kTypesCount) {
-		return false;
-	}
-	return single(type).setFromSerialized(serialized);
-}
-
-const Set &Full::set(Source source) const {
-	Expects(static_cast<int>(source) >= 0
-		&& static_cast<int>(source) < kSourcesCount);
-
-	return _data[static_cast<int>(source)];
-}
-
-Set &Full::set(Source source) {
-	return const_cast<Set&>(static_cast<const Full*>(this)->set(source));
-}
-
-const Set &Full::setOrDefault(Source source, Type type) const {
-	const auto &my = set(source);
-	const auto &result = my.hasValue(type) ? my : Defaults().set(source);
-
-	Ensures(result.hasValue(type));
-	return result;
+	return tg_auto_download_has_enabled(Row(data, source), SourceIndex(source));
 }
 
 void Full::setBytesLimit(Source source, Type type, int64 bytesLimit) {
-	set(source).setBytesLimit(type, bytesLimit);
+	Expects(bytesLimit >= 0 && bytesLimit <= kMaxBytesLimit);
+	Row(*this, source)[TypeIndex(type)] = int32(uint32(bytesLimit));
 }
 
 bool Full::shouldDownload(Source source, Type type, int64 fileSize) const {
-	if (ranges::find(kStreamedTypes, type) != end(kStreamedTypes)) {
-		// With streaming we disable autodownload and hide them in Settings.
+	if (type == Type::VoiceMessage || type == Type::Music) {
+		// These types used to short-circuit even for an invalid source.
 		return false;
 	}
-	return setOrDefault(source, type).shouldDownload(type, fileSize);
+	return tg_auto_download_should(
+		Row(*this, source), SourceIndex(source), TypeIndex(type), fileSize);
 }
 
 int64 Full::bytesLimit(Source source, Type type) const {
-	return setOrDefault(source, type).bytesLimit(type);
+	return tg_auto_download_limit(
+		Row(*this, source), SourceIndex(source), TypeIndex(type));
 }
 
 void Full::setPeerOverride(PeerId peerId, Override value) {
@@ -260,10 +164,8 @@ QByteArray Full::serialize() const {
 		buffer.open(QIODevice::WriteOnly);
 		auto stream = QDataStream(&buffer);
 		stream << qint8(kVersion);
-		for (const auto source : enums_view<Source>(kSourcesCount)) {
-			for (const auto type : enums_view<Type>(kTypesCount)) {
-				stream << set(source).serialize(type);
-			}
+		for (const auto limit : _limits) {
+			stream << qint32(limit);
 		}
 		stream << qint32(_peerOverrides.size());
 		for (const auto &[peerId, override] : _peerOverrides) {
@@ -283,31 +185,20 @@ bool Full::setFromSerialized(const QByteArray &serialized) {
 	auto stream = QDataStream(serialized);
 	auto version = qint8();
 	stream >> version;
-	if (stream.status() != QDataStream::Ok) {
-		return false;
-	} else if (version != kVersion
-		&& version != kVersion2
-		&& version != kVersion1) {
+	if (stream.status() != QDataStream::Ok
+		|| !tg_auto_download_supported_version(version)) {
 		return false;
 	}
 	auto temp = Full();
-	for (const auto source : enums_view<Source>(kSourcesCount)) {
-		for (const auto type : enums_view<Type>(kTypesCount)) {
-			auto value = qint32();
-			stream >> value;
-			if (!temp.set(source).setFromSerialized(type, value)) {
-				return false;
-			}
-		}
+	for (auto &limit : temp._limits) {
+		auto value = qint32();
+		stream >> value;
+		limit = value;
 	}
-	if (version == kVersion1) {
-		for (const auto source : enums_view<Source>(kSourcesCount)) {
-			for (const auto type : kAutoPlayTypes) {
-				temp.setBytesLimit(source, type, std::max(
-					temp.bytesLimit(source, type),
-					kDefaultAutoPlaySize));
-			}
-		}
+	// Older readers accepted a short limit table, retaining the zeroes
+	// left by QDataStream's failed reads.
+	if (!tg_auto_download_normalize(temp._limits.data(), version)) {
+		return false;
 	}
 	if (version >= kVersion && !stream.atEnd()) {
 		auto count = qint32();
@@ -322,11 +213,8 @@ bool Full::setFromSerialized(const QByteArray &serialized) {
 			if (stream.status() != QDataStream::Ok) {
 				return false;
 			}
-			const auto value = (rawOverride == qint8(Override::ForceAllow))
-				? Override::ForceAllow
-				: (rawOverride == qint8(Override::ForceDeny))
-				? Override::ForceDeny
-				: Override::Default;
+			const auto value = static_cast<Override>(
+				tg_auto_download_decode_override(rawOverride));
 			if (value != Override::Default) {
 				temp.setPeerOverride(
 					DeserializePeerId(serializedPeerId),
@@ -334,148 +222,64 @@ bool Full::setFromSerialized(const QByteArray &serialized) {
 			}
 		}
 	}
-	_data = temp._data;
+	_limits = temp._limits;
 	_peerOverrides = std::move(temp._peerOverrides);
 	return true;
 }
 
 Full Full::FullDisabled() {
 	auto result = Full();
-	for (const auto source : enums_view<Source>(kSourcesCount)) {
-		for (const auto type : enums_view<Type>(kTypesCount)) {
-			result.setBytesLimit(source, type, 0);
-		}
-	}
+	result._limits.fill(0);
 	return result;
 }
 
 bool Should(
 		const Full &data,
-		Source source,
-		not_null<DocumentData*> document) {
-	if (document->sticker() || document->isGifv()) {
-		return true;
-	} else if (document->isVoiceMessage()
-		|| document->isVideoMessage()
-		|| document->isSong()
-		|| document->isVideoFile()) {
-		return false;
-	}
-	return data.shouldDownload(source, Type::File, document->size);
-}
-
-bool Should(
-		const Full &data,
 		not_null<PeerData*> peer,
 		not_null<DocumentData*> document) {
-	if (document->sticker()) {
-		return true;
-	}
-	const auto override = data.peerOverride(peer->id);
-	if (override == Override::ForceDeny) {
-		return false;
-	} else if (document->isGifv()) {
-		return true;
-	} else if (override == Override::ForceAllow) {
-		if (document->isVoiceMessage()
-			|| document->isVideoMessage()
-			|| document->isSong()
-			|| document->isVideoFile()) {
-			return false;
-		}
-		return ForceAllowed(
-			data,
-			SourceFromPeer(peer),
-			Type::File,
-			document->size);
-	}
-	return Should(data, SourceFromPeer(peer), document);
+	return Decide(
+		data, peer, Rust::kDocument, DocumentFlags(document), document->size);
 }
 
 bool Should(
 		const Full &data,
 		not_null<DocumentData*> document) {
-	if (document->sticker()) {
-		return true;
-	}
-	return Should(data, Source::User, document)
-		|| Should(data, Source::Group, document)
-		|| Should(data, Source::Channel, document);
+	return tg_auto_download_document_without_peer(
+		FullAccess::Limits(data).data(), DocumentFlags(document), document->size);
 }
 
 bool Should(
 		const Full &data,
 		not_null<PeerData*> peer,
 		not_null<PhotoData*> photo) {
-	const auto override = data.peerOverride(peer->id);
-	if (override == Override::ForceDeny) {
-		return false;
-	} else if (override == Override::ForceAllow) {
-		return ForceAllowed(
-			data,
-			SourceFromPeer(peer),
-			Type::Photo,
-			photo->imageByteSize(PhotoSize::Large));
-	}
-	return data.shouldDownload(
-		SourceFromPeer(peer),
-		Type::Photo,
-		photo->imageByteSize(PhotoSize::Large));
+	return Decide(
+		data, peer, Rust::kPhoto, 0, photo->imageByteSize(PhotoSize::Large));
 }
 
 bool ShouldAutoPlay(
 		const Full &data,
 		not_null<PeerData*> peer,
 		not_null<DocumentData*> document) {
-	if (document->sticker()) {
-		return true;
-	}
-	const auto override = data.peerOverride(peer->id);
-	if (override == Override::ForceDeny) {
-		return false;
-	} else if (override == Override::ForceAllow) {
-		return ForceAllowed(
-			data,
-			SourceFromPeer(peer),
-			AutoPlayTypeFromDocument(document),
-			document->size);
-	}
-	return data.shouldDownload(
-		SourceFromPeer(peer),
-		AutoPlayTypeFromDocument(document),
-		document->size);
+	return Decide(
+		data, peer, Rust::kPlayDocument, DocumentFlags(document), document->size);
 }
 
 bool ShouldAutoPlay(
 		const Full &data,
 		not_null<PeerData*> peer,
 		not_null<PhotoData*> photo) {
-	if (!photo->hasVideo()) {
-		return false;
-	}
-	const auto override = data.peerOverride(peer->id);
-	if (override == Override::ForceDeny) {
-		return false;
-	}
-	const auto source = SourceFromPeer(peer);
-	const auto size = photo->videoByteSize(PhotoSize::Large);
-	if (override == Override::ForceAllow) {
-		return ForceAllowed(data, source, Type::AutoPlayGIF, size)
-			|| ForceAllowed(data, source, Type::AutoPlayVideo, size)
-			|| ForceAllowed(data, source, Type::AutoPlayVideoMessage, size);
-	}
-	return data.shouldDownload(source, Type::AutoPlayGIF, size)
-		|| data.shouldDownload(source, Type::AutoPlayVideo, size)
-		|| data.shouldDownload(source, Type::AutoPlayVideoMessage, size);
+	const auto hasVideo = photo->hasVideo();
+	return Decide(
+		data,
+		peer,
+		Rust::kPlayPhoto,
+		hasVideo ? Rust::kHasVideo : 0,
+		hasVideo ? photo->videoByteSize(PhotoSize::Large) : 0);
 }
 
 Full WithDisabledAutoPlay(const Full &data) {
 	auto result = data;
-	for (const auto source : enums_view<Source>(kSourcesCount)) {
-		for (const auto type : kAutoPlayTypes) {
-			result.setBytesLimit(source, type, 0);
-		}
-	}
+	tg_auto_download_disable_autoplay(FullAccess::Limits(result).data());
 	auto toClear = std::vector<PeerId>();
 	data.enumeratePeerOverrides([&](PeerId id, Override value) {
 		if (value == Override::ForceAllow) {
