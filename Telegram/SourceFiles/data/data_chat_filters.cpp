@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "data/data_chat_filters.h"
 
+#include "data/data_chat_filters_rust.h"
+
 #include "api/api_text_entities.h"
 #include "apiwrap.h"
 #include "data/data_channel.h"
@@ -25,8 +27,70 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/chat/more_chats_bar.h"
 #include "ui/ui_utility.h"
 
+#include <type_traits>
+
 namespace Data {
 namespace {
+
+using namespace ChatFiltersRust;
+
+static_assert(std::is_same_v<FilterId, std::int32_t>);
+static_assert(std::is_same_v<ChatFilter::Flags::Type, std::uint16_t>);
+static_assert(sizeof(std::uintptr_t) == sizeof(std::size_t));
+
+using FilterFlag = ChatFilter::Flag;
+static_assert(static_cast<std::uint16_t>(FilterFlag::Contacts) == (1 << 0));
+static_assert(static_cast<std::uint16_t>(FilterFlag::NonContacts) == (1 << 1));
+static_assert(static_cast<std::uint16_t>(FilterFlag::Groups) == (1 << 2));
+static_assert(static_cast<std::uint16_t>(FilterFlag::Channels) == (1 << 3));
+static_assert(static_cast<std::uint16_t>(FilterFlag::Bots) == (1 << 4));
+static_assert(static_cast<std::uint16_t>(FilterFlag::NoMuted) == (1 << 5));
+static_assert(static_cast<std::uint16_t>(FilterFlag::NoRead) == (1 << 6));
+static_assert(static_cast<std::uint16_t>(FilterFlag::NoArchived) == (1 << 7));
+static_assert(static_cast<std::uint16_t>(FilterFlag::RulesMask) == 0xFF);
+static_assert(static_cast<std::uint16_t>(FilterFlag::Chatlist) == (1 << 8));
+static_assert(static_cast<std::uint16_t>(FilterFlag::HasMyLinks) == (1 << 9));
+static_assert(static_cast<std::uint16_t>(FilterFlag::StaticTitle) == (1 << 10));
+
+struct MembershipContext {
+	const ChatFilter &filter;
+	not_null<History*> history;
+};
+
+extern "C" std::uint8_t QueryChatFilterMembership(
+		void *context,
+		std::uint32_t property) {
+	const auto &[filter, history] = *static_cast<MembershipContext*>(context);
+	switch (static_cast<Property>(property)) {
+	case Property::Never: return filter.never().contains(history);
+	case Property::Community: {
+		const auto channel = history->peer->asChannel();
+		return channel && channel->isCommunity();
+	}
+	case Property::Badges: {
+		const auto state = history->chatListBadgesState();
+		return (state.unread ? 1 : 0) | (state.mention ? 2 : 0);
+	}
+	case Property::Muted: return history->muted();
+	case Property::FolderKnown: return history->folderKnown();
+	case Property::Archived: return history->folder() != nullptr;
+	case Property::FakeUnread: return history->fakeUnreadWhileOpened();
+	case Property::Always: return filter.always().contains(history);
+	}
+	Unexpected("Property in QueryChatFilterMembership.");
+}
+
+[[nodiscard]] auto FilterIds(const std::vector<ChatFilter> &filters) {
+	return filters | ranges::views::transform(&ChatFilter::id)
+		| ranges::to_vector;
+}
+
+[[nodiscard]] auto FindFilter(
+		const std::vector<ChatFilter> &filters,
+		FilterId id) {
+	const auto ids = FilterIds(filters);
+	return td_chat_filter_find(ids.data(), ids.size(), id);
+}
 
 constexpr auto kRefreshSuggestedTimeout = 7200 * crl::time(1000);
 constexpr auto kLoadExceptionsAfter = 100;
@@ -69,9 +133,9 @@ ChatFilter::ChatFilter(
 , _always(std::move(always))
 , _pinned(std::move(pinned))
 , _never(std::move(never))
-, _flags(title.isStatic
-	? (flags | Flag::StaticTitle)
-	: (flags & ~Flag::StaticTitle)) {
+, _flags(Flags::from_raw(td_chat_filter_static_title(
+	flags.value(),
+	title.isStatic))) {
 }
 
 ChatFilter ChatFilter::FromTL(
@@ -85,8 +149,7 @@ ChatFilter ChatFilter::FromTL(
 			| (data.is_bots() ? Flag::Bots : Flag(0))
 			| (data.is_exclude_muted() ? Flag::NoMuted : Flag(0))
 			| (data.is_exclude_read() ? Flag::NoRead : Flag(0))
-			| (data.is_exclude_archived() ? Flag::NoArchived : Flag(0))
-			| (data.is_title_noanimate() ? Flag::StaticTitle : Flag(0));
+			| (data.is_exclude_archived() ? Flag::NoArchived : Flag(0));
 		auto &&to_histories = ranges::views::transform([&](
 				const MTPInputPeer &input) {
 			const auto peer = Data::PeerFromInputMTP(owner, input);
@@ -171,9 +234,10 @@ ChatFilter ChatFilter::FromTL(
 			data.vcolor()
 				? std::make_optional(data.vcolor()->v)
 				: std::nullopt,
-			(Flag::Chatlist
-				| (data.is_has_my_invites() ? Flag::HasMyLinks : Flag())
-				| (data.is_title_noanimate() ? Flag::StaticTitle : Flag(0))),
+			Flags::from_raw(td_chat_filter_chatlist(
+				0,
+				true,
+				data.is_has_my_invites())),
 			std::move(list),
 			std::move(pinned),
 			{});
@@ -189,11 +253,9 @@ ChatFilter ChatFilter::withId(FilterId id) const {
 ChatFilter ChatFilter::withTitle(ChatFilterTitle title) const {
 	auto result = *this;
 	result._title = std::move(title.text);
-	if (title.isStatic) {
-		result._flags |= Flag::StaticTitle;
-	} else {
-		result._flags &= ~Flag::StaticTitle;
-	}
+	result._flags = Flags::from_raw(td_chat_filter_static_title(
+		result._flags.value(),
+		title.isStatic));
 	return result;
 }
 
@@ -205,15 +267,10 @@ ChatFilter ChatFilter::withColorIndex(std::optional<uint8> c) const {
 
 ChatFilter ChatFilter::withChatlist(bool chatlist, bool hasMyLinks) const {
 	auto result = *this;
-	result._flags &= Flag::RulesMask;
-	if (chatlist) {
-		result._flags |= Flag::Chatlist;
-		if (hasMyLinks) {
-			result._flags |= Flag::HasMyLinks;
-		} else {
-			result._flags &= ~Flag::HasMyLinks;
-		}
-	}
+	result._flags = Flags::from_raw(td_chat_filter_chatlist(
+		result._flags.value(),
+		chatlist,
+		hasMyLinks));
 	return result;
 }
 
@@ -339,52 +396,25 @@ const base::flat_set<not_null<History*>> &ChatFilter::never() const {
 bool ChatFilter::contains(
 		not_null<History*> history,
 		bool ignoreFakeUnread) const {
-	const auto flag = [&] {
+	const auto type = [&] {
 		const auto peer = history->peer;
 		if (const auto user = peer->asUser()) {
-			return user->isBot()
-				? Flag::Bots
-				: user->isContact()
-				? Flag::Contacts
-				: Flag::NonContacts;
+			const auto bot = user->isBot();
+			return td_chat_filter_user_type(bot, !bot && user->isContact());
 		} else if (peer->isChat()) {
-			return Flag::Groups;
+			return td_chat_filter_chat_type(false);
 		} else if (const auto channel = peer->asChannel()) {
-			if (channel->isBroadcast()) {
-				return Flag::Channels;
-			} else {
-				return Flag::Groups;
-			}
-		} else {
-			Unexpected("Peer type in ChatFilter::contains.");
+			return td_chat_filter_chat_type(channel->isBroadcast());
 		}
+		Unexpected("Peer type in ChatFilter::contains.");
 	}();
-	if (_never.contains(history)) {
-		return false;
-	}
-	const auto channel = history->peer->asChannel();
-	if (channel && channel->isCommunity()) {
-		// A community never matches a filter by chat type (it is neither a
-		// group nor a channel); it can only be included explicitly by id.
-		return _always.contains(history);
-	}
-	const auto state = (_flags & (Flag::NoMuted | Flag::NoRead))
-		? history->chatListBadgesState()
-		: Dialogs::BadgesState();
-	return false
-		|| ((_flags & flag)
-			&& (!(_flags & Flag::NoMuted)
-				|| !history->muted()
-				|| (state.mention
-					&& history->folderKnown()
-					&& !history->folder()))
-			&& (!(_flags & Flag::NoRead)
-				|| state.unread
-				|| state.mention
-				|| (!ignoreFakeUnread && history->fakeUnreadWhileOpened()))
-			&& (!(_flags & Flag::NoArchived)
-				|| (history->folderKnown() && !history->folder())))
-		|| _always.contains(history);
+	auto context = MembershipContext{ *this, history };
+	return td_chat_filter_contains(
+		_flags.value(),
+		type,
+		ignoreFakeUnread,
+		&context,
+		&QueryChatFilterMembership);
 }
 
 ChatFilters::ChatFilters(not_null<Session*> owner)
@@ -489,24 +519,31 @@ void ChatFilters::requestToggleTags(bool value, Fn<void()> fail) {
 }
 
 void ChatFilters::received(const QVector<MTPDialogFilter> &list) {
-	auto position = 0;
+	auto position = std::size_t();
 	auto changed = false;
 	for (const auto &filter : list) {
 		auto parsed = ChatFilter::FromTL(filter, _owner);
-		const auto b = begin(_list) + position;
-		const auto e = end(_list);
-		const auto i = ranges::find(b, e, parsed.id(), &ChatFilter::id);
-		if (i == e) {
+		const auto ids = FilterIds(_list);
+		const auto step = td_chat_filter_reconcile(
+			ids.data(),
+			ids.size(),
+			position,
+			parsed.id());
+		switch (step.action) {
+		case ReconcileAction::Insert:
 			applyInsert(std::move(parsed), position);
 			changed = true;
-		} else if (i == b) {
-			if (applyChange(*b, std::move(parsed))) {
+			break;
+		case ReconcileAction::Update:
+			if (applyChange(_list[position], std::move(parsed))) {
 				changed = true;
 			}
-		} else {
-			std::swap(*i, *b);
-			applyChange(*b, std::move(parsed));
+			break;
+		case ReconcileAction::SwapAndUpdate:
+			std::swap(_list[step.source], _list[position]);
+			applyChange(_list[position], std::move(parsed));
 			changed = true;
+			break;
 		}
 		++position;
 	}
@@ -514,10 +551,11 @@ void ChatFilters::received(const QVector<MTPDialogFilter> &list) {
 		applyRemove(position);
 		changed = true;
 	}
-	if (!ranges::contains(begin(_list), end(_list), 0, &ChatFilter::id)) {
+	const auto ids = FilterIds(_list);
+	if (td_chat_filter_needs_default(ids.data(), ids.size())) {
 		_list.insert(begin(_list), ChatFilter());
 	}
-	if (changed || !_loaded || _reloading) {
+	if (td_chat_filter_notify_received(changed, _loaded, _reloading)) {
 		_loaded = true;
 		_reloading = false;
 		_listChanged.fire({});
@@ -656,11 +694,11 @@ void ChatFilters::set(ChatFilter filter) {
 	if (!filter.id()) {
 		return;
 	}
-	const auto i = ranges::find(_list, filter.id(), &ChatFilter::id);
-	if (i == end(_list)) {
-		applyInsert(std::move(filter), _list.size());
+	const auto position = FindFilter(_list, filter.id());
+	if (position == _list.size()) {
+		applyInsert(std::move(filter), position);
 		_listChanged.fire({});
-	} else if (applyChange(*i, std::move(filter))) {
+	} else if (applyChange(_list[position], std::move(filter))) {
 		_listChanged.fire({});
 	}
 }
@@ -675,20 +713,21 @@ void ChatFilters::applyInsert(ChatFilter filter, int position) {
 }
 
 void ChatFilters::remove(FilterId id) {
-	const auto i = ranges::find(_list, id, &ChatFilter::id);
-	if (i == end(_list)) {
+	const auto position = FindFilter(_list, id);
+	if (position == _list.size()) {
 		return;
 	}
-	applyRemove(i - begin(_list));
+	applyRemove(position);
 	_listChanged.fire({});
 }
 
 void ChatFilters::moveAllToFront() {
-	const auto i = ranges::find(_list, FilterId(), &ChatFilter::id);
-	if (!_list.empty() && i == begin(_list)) {
+	const auto ids = FilterIds(_list);
+	const auto step = td_chat_filter_reconcile(ids.data(), ids.size(), 0, 0);
+	if (step.action == ReconcileAction::Update) {
 		return;
-	} else if (i != end(_list)) {
-		_list.erase(i);
+	} else if (step.action == ReconcileAction::SwapAndUpdate) {
+		_list.erase(begin(_list) + step.source);
 	}
 	_list.insert(begin(_list), ChatFilter());
 }
@@ -710,17 +749,17 @@ void ChatFilters::applyRemove(int position) {
 bool ChatFilters::applyChange(ChatFilter &filter, ChatFilter &&updated) {
 	Expects(filter.id() == updated.id());
 
-	using Flag = ChatFilter::Flag;
-
 	const auto id = filter.id();
+	const auto before = filter.flags().value();
+	const auto after = updated.flags().value();
 	const auto exceptionsChanged = filter.always() != updated.always();
-	const auto rulesMask = Flag() | Flag::RulesMask;
 	const auto rulesChanged = exceptionsChanged
-		|| ((filter.flags() & rulesMask) != (updated.flags() & rulesMask))
+		|| td_chat_filter_rule_flags_changed(before, after)
 		|| (filter.never() != updated.never());
 	const auto pinnedChanged = (filter.pinned() != updated.pinned());
-	const auto chatlistChanged = (filter.chatlist() != updated.chatlist())
-		|| (filter.hasMyLinks() != updated.hasMyLinks());
+	const auto chatlistChanged = td_chat_filter_chatlist_flags_changed(
+		before,
+		after);
 	const auto listUpdated = rulesChanged
 		|| pinnedChanged
 		|| (filter.titleText() != updated.titleText())
@@ -799,34 +838,29 @@ bool ChatFilters::applyChange(ChatFilter &filter, ChatFilter &&updated) {
 bool ChatFilters::applyOrder(const QVector<MTPint> &order) {
 	if (order.size() != _list.size()) {
 		return false;
-	} else if (_list.empty()) {
-		return true;
 	}
-	auto indices = ranges::views::all(
-		_list
-	) | ranges::views::transform(
-		&ChatFilter::id
-	) | ranges::to_vector;
-	auto b = indices.begin(), e = indices.end();
+	const auto ids = FilterIds(_list);
+	auto requested = std::vector<FilterId>();
+	requested.reserve(order.size());
 	for (const auto &id : order) {
-		const auto i = ranges::find(b, e, id.v);
-		if (i == e) {
-			return false;
-		} else if (i != b) {
-			std::swap(*i, *b);
-		}
-		++b;
+		requested.push_back(id.v);
+	}
+	auto swaps = std::vector<std::size_t>(ids.size());
+	if (!td_chat_filter_order(
+			ids.data(),
+			ids.size(),
+			requested.data(),
+			requested.size(),
+			swaps.data())) {
+		return false;
 	}
 	auto changed = false;
-	auto begin = _list.begin(), end = _list.end();
-	for (const auto &id : order) {
-		const auto i = ranges::find(begin, end, id.v, &ChatFilter::id);
-		Assert(i != end);
-		if (i != begin) {
+	for (auto position = std::size_t(); position != swaps.size(); ++position) {
+		const auto source = swaps[position];
+		if (source != position) {
+			std::swap(_list[position], _list[source]);
 			changed = true;
-			std::swap(*i, *begin);
 		}
-		++begin;
 	}
 	if (changed) {
 		_listChanged.fire({});
@@ -842,16 +876,36 @@ const ChatFilter &ChatFilters::applyUpdatedPinned(
 
 	const auto limit = _owner->pinnedChatsLimit(id);
 	auto always = i->always();
-	auto pinned = std::vector<not_null<History*>>();
-	pinned.reserve(dialogs.size());
+	const auto token = [](not_null<History*> history) {
+		return reinterpret_cast<std::uintptr_t>(history.get());
+	};
+	const auto included = always | ranges::views::transform(token)
+		| ranges::to_vector;
+	auto histories = std::vector<not_null<History*>>();
+	histories.reserve(dialogs.size());
 	for (const auto &row : dialogs) {
 		if (const auto history = row.history()) {
-			if (always.contains(history)) {
-				pinned.push_back(history);
-			} else if (always.size() < limit) {
-				always.insert(history);
-				pinned.push_back(history);
+			histories.push_back(history);
+		}
+	}
+	const auto candidates = histories | ranges::views::transform(token)
+		| ranges::to_vector;
+	auto accepted = std::vector<std::uint8_t>(histories.size());
+	td_chat_filter_pinned(
+		included.data(),
+		included.size(),
+		candidates.data(),
+		candidates.size(),
+		limit,
+		accepted.data());
+	auto pinned = std::vector<not_null<History*>>();
+	pinned.reserve(dialogs.size());
+	for (auto index = std::size_t(); index != histories.size(); ++index) {
+		if (accepted[index]) {
+			if (accepted[index] == PinnedNewException) {
+				always.insert(histories[index]);
 			}
+			pinned.push_back(histories[index]);
 		}
 	}
 	set(ChatFilter(
@@ -890,7 +944,7 @@ void ChatFilters::saveOrder(
 
 bool ChatFilters::archiveNeeded() const {
 	for (const auto &filter : _list) {
-		if (!(filter.flags() & ChatFilter::Flag::NoArchived)) {
+		if (td_chat_filter_needs_archive(filter.flags().value())) {
 			return true;
 		}
 	}
@@ -908,15 +962,9 @@ FilterId ChatFilters::defaultId() const {
 FilterId ChatFilters::lookupId(int index) const {
 	Expects(index >= 0 && index < _list.size());
 
-	if (_owner->session().user()->isPremium() || !_list.front().id()) {
-		return _list[index].id();
-	}
-	const auto i = ranges::find(_list, FilterId(0), &ChatFilter::id);
-	return !index
-		? FilterId()
-		: (index <= int(i - begin(_list)))
-		? _list[index - 1].id()
-		: _list[index].id();
+	const auto premium = _owner->session().user()->isPremium();
+	const auto ids = FilterIds(_list);
+	return td_chat_filter_lookup_id(ids.data(), ids.size(), index, premium);
 }
 
 bool ChatFilters::loaded() const {
@@ -1159,11 +1207,9 @@ void ChatFilters::checkLoadMoreChatsLists() {
 bool CanRemoveFromChatFilter(
 		const ChatFilter &filter,
 		not_null<History*> history) {
-	using Flag = ChatFilter::Flag;
-	const auto flagsWithoutNoReadNoArchivedNoMuted = filter.flags()
-		& ~(Flag::NoRead | Flag::NoArchived | Flag::NoMuted);
-	return (filter.always().size() > 1 || flagsWithoutNoReadNoArchivedNoMuted)
-		&& filter.contains(history);
+	return td_chat_filter_can_remove(
+		filter.flags().value(),
+		filter.always().size()) && filter.contains(history);
 }
 
 } // namespace Data
