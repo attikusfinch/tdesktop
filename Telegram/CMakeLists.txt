@@ -385,6 +385,7 @@ PRIVATE
     boxes/download_path_box.h
     boxes/edit_caption_box.cpp
     boxes/edit_caption_box.h
+    boxes/edit_caption_bridge.h
     boxes/edit_privacy_box.cpp
     boxes/edit_privacy_box.h
     boxes/edit_todo_list_box.cpp
