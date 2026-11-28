@@ -19,6 +19,7 @@ mod media;
 mod media_entries;
 mod membership;
 mod message_media;
+mod page_navigation;
 mod paid_posts;
 mod personal;
 mod polls;
@@ -29,6 +30,7 @@ mod sessions;
 mod tables;
 mod thumbnails;
 mod timed_actions;
+mod topic_actions;
 mod userpics;
 mod wallet_actions;
 

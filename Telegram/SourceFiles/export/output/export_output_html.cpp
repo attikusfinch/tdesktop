@@ -3527,19 +3527,14 @@ Result HtmlWriter::Wrap::writeBlock(const QByteArray &block) {
 QByteArray HtmlWriter::Wrap::pushHeader(
 		const QByteArray &header,
 		const QString &path) {
-	auto result = pushDiv("page_header");
-	result.append(path.isEmpty()
-		? pushDiv("content")
-		: pushTag("a", {
-			{ "class", "content block_link" },
-			{ "href", relativePath(path).toUtf8() },
-			{ "onclick", "return GoBack(this)"},
-		}));
-	result.append(pushDiv("text bold"));
-	result.append(SerializeString(header));
-	result.append(popTag());
-	result.append(popTag());
-	result.append(popTag());
+	const auto linked = !path.isEmpty();
+	auto result = QByteArray();
+	HtmlRust::tg_export_html_render_page_header({
+		header,
+		linked ? relativePath(path).toUtf8() : QByteArray(),
+		std::size_t(indent().size()),
+		linked,
+	}, &result, WriteHtmlBytes);
 	return result;
 }
 
@@ -3856,23 +3851,22 @@ auto HtmlWriter::Wrap::pushMessage(
 			.action = GiftAction::GiftPremium,
 		});
 	}, [&](const ActionTopicCreate &data) {
-		return serviceFrom
-			+ " created topic &laquo;"
-			+ SerializeString(data.title)
-			+ "&raquo;";
+		auto result = QByteArray();
+		HtmlRust::tg_export_html_topic_create(
+			serviceFrom,
+			data.title,
+			&result,
+			WriteHtmlBytes);
+		return result;
 	}, [&](const ActionTopicEdit &data) {
-		auto parts = QList<QByteArray>();
-		if (!data.title.isEmpty()) {
-			parts.push_back("title to &laquo;"
-				+ SerializeString(data.title)
-				+ "&raquo;");
-		}
-		if (data.iconEmojiId) {
-			parts.push_back("icon to &laquo;"
-				+ QString::number(*data.iconEmojiId).toUtf8()
-				+ "&raquo;");
-		}
-		return serviceFrom + " changed topic " + parts.join(',');
+		auto result = QByteArray();
+		HtmlRust::tg_export_html_topic_edit({
+			.actor = serviceFrom,
+			.title = data.title,
+			.iconEmojiId = data.iconEmojiId.value_or(0),
+			.hasIcon = data.iconEmojiId.has_value(),
+		}, &result, WriteHtmlBytes);
+		return result;
 	}, [&](const ActionSuggestProfilePhoto &data) {
 		return serviceFrom + " suggests to use this photo";
 	}, [&](const ActionRequestedPeer &data) {
@@ -6230,12 +6224,13 @@ Result HtmlWriter::writeDialogOpening(int index) {
 	block.append(_chat->pushDiv("history"));
 	if (index > 0) {
 		const auto previousPath = messagesFile(index - 1);
-		block.append(_chat->pushTag("a", {
-			{ "class", "pagination block_link" },
-			{ "href", previousPath.toUtf8() }
-			}));
-		block.append("Previous messages");
-		block.append(_chat->popTag());
+		auto previous = QByteArray();
+		HtmlRust::tg_export_html_render_pagination({
+			previousPath.toUtf8(),
+			std::size_t(_chat->indent().size()),
+			false,
+		}, &previous, WriteHtmlBytes);
+		block.append(previous);
 	}
 	return _chat->writeBlock(block);
 }
@@ -6289,33 +6284,27 @@ QByteArray HtmlWriter::wrapMessageLink(int messageId, QByteArray text) {
 		_lastMessageIdsPerFile.data(),
 		std::uint32_t(_lastMessageIdsPerFile.size()),
 		messageId);
-	if (index < 0) {
-		return "<a href=\"#go_to_message"
-			+ Data::NumberToString(messageId)
-			+ "\" onclick=\"return GoToMessage("
-			+ Data::NumberToString(messageId)
-			+ ")\">"
-			+ text + "</a>";
-	} else {
-		return "<a href=\"" + messagesFile(index).toUtf8()
-			+ "#go_to_message"
-			+ Data::NumberToString(messageId)
-			+ "\">"
-			+ text + "</a>";
-
-	}
+	const auto local = (index < 0);
+	auto result = QByteArray();
+	HtmlRust::tg_export_html_render_message_link({
+		local ? QByteArray() : messagesFile(index).toUtf8(),
+		text,
+		messageId,
+		local,
+	}, &result, WriteHtmlBytes);
+	return result;
 }
 
 Result HtmlWriter::switchToNextChatFile(int index) {
 	Expects(_chat != nullptr);
 
 	const auto nextPath = messagesFile(index);
-	auto next = _chat->pushTag("a", {
-		{ "class", "pagination block_link" },
-		{ "href", nextPath.toUtf8() }
-	});
-	next.append("Next messages");
-	next.append(_chat->popTag());
+	auto next = QByteArray();
+	HtmlRust::tg_export_html_render_pagination({
+		nextPath.toUtf8(),
+		std::size_t(_chat->indent().size()),
+		true,
+	}, &next, WriteHtmlBytes);
 	if (const auto result = _chat->writeBlock(next); !result) {
 		return result;
 	} else if (const auto end = _chat->close(); !end) {

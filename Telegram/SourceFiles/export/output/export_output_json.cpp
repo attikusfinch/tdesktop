@@ -1294,13 +1294,64 @@ QByteArray SerializeMessage(
 		const QString &internalLinksDomain) {
 	using namespace Data;
 
-	if (v::is<UnsupportedMedia>(message.media.content)
-		&& !message.richMessage) {
-		return SerializeObject(context, {
-			{ "id", Data::NumberToString(message.id) },
-			{ "type", SerializeString("unsupported") }
-		});
+	auto values = std::vector<std::pair<QByteArray, QByteArray>>();
+	using Fields = decltype(values);
+	const auto appendFields = [](
+			void *context,
+			const details::JsonField *fields,
+			std::size_t count) noexcept {
+		auto &result = *static_cast<Fields*>(context);
+		for (auto i = std::size_t(); i != count; ++i) {
+			const auto &[key, value] = fields[i];
+			result.emplace_back(
+				QByteArray(key.data, qsizetype(key.size)),
+				QByteArray(value.data, qsizetype(value.size)));
+		}
+	};
+
+	const auto unsupported = v::is<UnsupportedMedia>(message.media.content)
+		&& !message.richMessage;
+	const auto id = NumberToString(message.id);
+	const auto service = !unsupported && !v::is_null(message.action.content);
+	const auto date = unsupported ? QByteArray() : LocalIsoDate(message.date);
+	const auto dateUnixtime = unsupported
+		? QByteArray()
+		: QString::number(message.date).toUtf8();
+	if (!unsupported) {
+		context.nesting.push_back(Context::kObject);
 	}
+	const auto edited = !unsupported && message.edited;
+	const auto editedDate = edited ? LocalIsoDate(message.edited) : QByteArray();
+	const auto editedUnixtime = edited
+		? QString::number(message.edited).toUtf8()
+		: QByteArray();
+	const auto header = details::JsonMessageHeader{
+		.id = BorrowJsonBytes(id),
+		.date = BorrowJsonBytes(date),
+		.dateUnixtime = BorrowJsonBytes(dateUnixtime),
+		.edited = BorrowJsonBytes(editedDate),
+		.editedUnixtime = BorrowJsonBytes(editedUnixtime),
+		.unsupported = std::uint8_t(unsupported),
+		.service = std::uint8_t(service),
+		.hasEdited = std::uint8_t(edited),
+	};
+	details::desktop_export_json_message_header(&header, appendFields, &values);
+	if (unsupported) {
+		return SerializeObject(context, values);
+	}
+
+	const auto serialized = [&] {
+		context.nesting.pop_back();
+		return SerializeObject(context, values);
+	};
+
+	const auto pushBare = [&](
+			const QByteArray &key,
+			const QByteArray &value) {
+		if (!value.isEmpty()) {
+			values.emplace_back(key, value);
+		}
+	};
 
 	const auto peer = [&](PeerId peerId) -> const Peer& {
 		if (const auto i = peers.find(peerId); i != end(peers)) {
@@ -1316,35 +1367,6 @@ QByteArray SerializeMessage(
 		static auto empty = User();
 		return empty;
 	};
-
-	auto values = std::vector<std::pair<QByteArray, QByteArray>>{
-	{ "id", NumberToString(message.id) },
-	{
-		"type",
-		SerializeString(!v::is_null(message.action.content)
-			? "service"
-			: "message")
-	},
-	{ "date", SerializeDate(message.date) },
-	{ "date_unixtime", SerializeDateRaw(message.date) },
-	};
-	context.nesting.push_back(Context::kObject);
-	const auto serialized = [&] {
-		context.nesting.pop_back();
-		return SerializeObject(context, values);
-	};
-
-	const auto pushBare = [&](
-			const QByteArray &key,
-			const QByteArray &value) {
-		if (!value.isEmpty()) {
-			values.emplace_back(key, value);
-		}
-	};
-	if (message.edited) {
-		pushBare("edited", SerializeDate(message.edited));
-		pushBare("edited_unixtime", SerializeDateRaw(message.edited));
-	}
 
 	const auto wrapPeerId = [&](PeerId peerId) {
 		if (const auto chat = peerToChat(peerId)) {
@@ -1409,19 +1431,6 @@ QByteArray SerializeMessage(
 			price.nano(),
 			std::uint8_t(price.ton()),
 		};
-	};
-	using Fields = decltype(values);
-	const auto appendFields = [](
-			void *context,
-			const details::JsonField *fields,
-			std::size_t count) noexcept {
-		auto &result = *static_cast<Fields*>(context);
-		for (auto i = std::size_t(); i != count; ++i) {
-			const auto &[key, value] = fields[i];
-			result.emplace_back(
-				QByteArray(key.data, qsizetype(key.size)),
-				QByteArray(value.data, qsizetype(value.size)));
-		}
 	};
 
 	using SkipReason = Data::File::SkipReason;
@@ -1697,17 +1706,18 @@ QByteArray SerializeMessage(
 			&values);
 	}, [&](const ActionTopicCreate &data) {
 		pushActor();
-		pushAction("topic_created");
-		push("title", data.title);
+		details::desktop_export_json_topic_create(
+			BorrowJsonBytes(data.title),
+			appendFields,
+			&values);
 	}, [&](const ActionTopicEdit &data) {
 		pushActor();
-		pushAction("topic_edit");
-		if (!data.title.isEmpty()) {
-			push("new_title", data.title);
-		}
-		if (data.iconEmojiId) {
-			push("new_icon_emoji_id", *data.iconEmojiId);
-		}
+		const auto input = details::JsonTopicEdit{
+			.title = BorrowJsonBytes(data.title),
+			.iconEmojiId = data.iconEmojiId.value_or(0),
+			.hasIcon = std::uint8_t(data.iconEmojiId.has_value()),
+		};
+		details::desktop_export_json_topic_edit(&input, appendFields, &values);
 	}, [&](const ActionSuggestProfilePhoto &data) {
 		pushActor();
 		pushPhotoFields(data.photo, details::JsonMessagePhotoKind::Suggestion);
