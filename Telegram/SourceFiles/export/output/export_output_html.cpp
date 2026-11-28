@@ -508,6 +508,52 @@ QByteArray HtmlContext::pushRichListItem(
 	return result;
 }
 
+QByteArray HtmlContext::pushEmbed(
+		const HtmlRust::EmbedInput &input,
+		HtmlRust::EmbedPlan &plan) {
+	auto result = QByteArray();
+	HtmlRust::tg_export_html_open_embed(
+		input,
+		plan,
+		_tags.size(),
+		&result,
+		WriteHtmlBytes);
+	_tags.push_back({ "figure" });
+	return result;
+}
+
+QByteArray HtmlContext::pushEmbedPost(
+		const HtmlRust::EmbedPostInput &input,
+		HtmlRust::EmbedCard &card) {
+	auto result = QByteArray();
+	HtmlRust::tg_export_html_open_embed_post(
+		input,
+		card,
+		_tags.size(),
+		&result,
+		WriteHtmlBytes);
+	_tags.push_back({ "section" });
+	return result;
+}
+
+QByteArray HtmlContext::pushRelatedArticle(
+		const HtmlRust::ArticleInput &input,
+		HtmlRust::ArticlePlan &plan,
+		QByteArray &afterCard,
+		QByteArray &status) {
+	auto result = QByteArray();
+	HtmlRust::tg_export_html_open_related_article(
+		input,
+		plan,
+		_tags.size(),
+		&result,
+		&afterCard,
+		&status,
+		WriteHtmlBytes);
+	_tags.push_back({ "article" });
+	return result;
+}
+
 QByteArray HtmlContext::popTag() {
 	Expects(!_tags.empty());
 
@@ -1723,32 +1769,13 @@ QByteArray RichHtmlRenderer::renderSlideshow(const Data::RichBlock &block) {
 	}
 	result += _context.popTag();
 	if (plan.controls) {
-		result += _context.pushTag("button", {
-			{ "class", "rich_slideshow_prev" },
-			{ "type", "button" },
-			{ "inline", QByteArray() },
-		});
-		result += "&#8592;";
-		result += _context.popTag();
-		result += _context.pushTag("button", {
-			{ "class", "rich_slideshow_next" },
-			{ "type", "button" },
-			{ "inline", QByteArray() },
-		});
-		result += "&#8594;";
-		result += _context.popTag();
-		result += _context.pushTag("div", {
-			{ "class", "rich_slideshow_dots" },
-		});
-		for (auto i = std::size_t(0); i != plan.count; ++i) {
-			result += _context.pushTag("button", {
-				{ "class", "rich_slideshow_dot" },
-				{ "type", "button" },
-				{ "inline", QByteArray() },
+		HtmlRust::tg_export_html_render_slideshow_controls(
+			plan.count,
+			std::size_t(_context.indent().size()),
+			&result,
+			[](void *context, const char *data, std::size_t size) {
+				static_cast<QByteArray*>(context)->append(data, qsizetype(size));
 			});
-			result += _context.popTag();
-		}
-		result += _context.popTag();
 	}
 	result += _context.popTag();
 	result += renderCaption(block.caption);
@@ -1760,24 +1787,10 @@ QByteArray CopyEmbedBytes(HtmlRust::Bytes bytes) {
 	return QByteArray(bytes.data, qsizetype(bytes.size));
 }
 
-void WriteEmbedAttributes(
-		void *context,
-		const HtmlRust::Attribute *attributes,
-		std::size_t count) {
-	const auto output = static_cast<std::map<QByteArray, QByteArray>*>(
-		context);
-	for (auto i = std::size_t(0); i != count; ++i) {
-		output->emplace(
-			CopyEmbedBytes(attributes[i].name),
-			CopyEmbedBytes(attributes[i].value));
-	}
-}
-
 QByteArray RichHtmlRenderer::renderEmbed(
 		const Data::RichBlock &block) {
-	auto attributes = std::map<QByteArray, QByteArray>();
 	auto plan = HtmlRust::EmbedPlan();
-	HtmlRust::tg_export_html_plan_embed({
+	auto result = _context.pushEmbed({
 		.url = block.optionalUrl
 			? HtmlRust::Bytes(*block.optionalUrl)
 			: HtmlRust::Bytes(),
@@ -1790,8 +1803,7 @@ QByteArray RichHtmlRenderer::renderEmbed(
 		.hasHeight = block.height.has_value(),
 		.fullWidth = block.fullWidth,
 		.allowScrolling = block.allowScrolling,
-	}, plan, &attributes, WriteEmbedAttributes);
-	auto result = _context.pushTag("figure", std::move(attributes));
+	}, plan);
 	if (plan.poster) {
 		result += _media.photo(findPhoto(*block.posterPhotoId));
 		if (plan.source) {
@@ -1819,9 +1831,8 @@ QByteArray RichHtmlRenderer::renderEmbed(
 QByteArray RichHtmlRenderer::renderEmbedPost(
 		const Data::RichBlock &block) {
 	const auto photo = findPhoto(block.authorPhotoId);
-	auto attributes = std::map<QByteArray, QByteArray>();
 	auto card = HtmlRust::EmbedCard();
-	HtmlRust::tg_export_html_plan_embed_post({
+	auto result = _context.pushEmbedPost({
 		.author = block.author,
 		.url = block.url,
 		.webpageId = block.webpageId,
@@ -1829,8 +1840,7 @@ QByteArray RichHtmlRenderer::renderEmbedPost(
 		.date = block.date,
 		.hasItems = !block.blocks.empty(),
 		.itemsEndMedia = (tailState(block.blocks) == RichTailState::Media),
-	}, card, &attributes, WriteEmbedAttributes);
-	auto result = _context.pushTag("section", std::move(attributes));
+	}, card);
 	result += _context.pushTag("div", {
 		{ "class", "rich_embed_post_author" },
 	});
@@ -1954,7 +1964,8 @@ QByteArray RichHtmlRenderer::renderRelatedArticle(
 		: QByteArray();
 	auto media = MediaData();
 	auto plan = HtmlRust::ArticlePlan();
-	HtmlRust::tg_export_html_plan_article({
+	auto afterCard = QByteArray();
+	auto result = _context.pushRelatedArticle({
 		.title = article.title
 			? HtmlRust::Bytes(*article.title)
 			: HtmlRust::Bytes(),
@@ -1966,23 +1977,13 @@ QByteArray RichHtmlRenderer::renderRelatedArticle(
 			? HtmlRust::Bytes(*article.description)
 			: HtmlRust::Bytes(),
 		.fileDescription = fileDescription,
-	}, plan, &media.status, WriteHtmlBytes);
-	auto attributes = std::map<QByteArray, QByteArray>{
-		{ "class", "rich_related_article" },
-		{ "data-rich-article-index", Data::NumberToString(index) },
-		{ "data-webpage-id", Data::NumberToString(article.webpageId) },
-	};
-	if (article.photoId) {
-		attributes.emplace(
-			"data-photo-id",
-			Data::NumberToString(*article.photoId));
-	}
-	if (article.publishedDate) {
-		attributes.emplace(
-			"data-published-date",
-			Data::NumberToString(*article.publishedDate));
-	}
-	auto result = _context.pushTag("article", std::move(attributes));
+		.webpageId = article.webpageId,
+		.photoId = article.photoId.value_or(0),
+		.publishedDate = int64(article.publishedDate.value_or(0)),
+		.index = index,
+		.hasPhoto = article.photoId.has_value(),
+		.hasDate = article.publishedDate.has_value(),
+	}, plan, afterCard, media.status);
 	const auto copy = [](HtmlRust::Bytes bytes) {
 		return bytes.size
 			? QByteArray(bytes.data, qsizetype(bytes.size))
@@ -1994,13 +1995,7 @@ QByteArray RichHtmlRenderer::renderRelatedArticle(
 	result += article.photoId
 		? _media.photoCard(media, photo)
 		: _media.generic(media);
-	if (plan.afterCardDescription.size) {
-		result += _context.pushTag("div", {
-			{ "class", "rich_article_description" },
-		});
-		result += SerializeString(copy(plan.afterCardDescription));
-		result += _context.popTag();
-	}
+	result += afterCard;
 	result += renderSourceMeta(article.url, RichSourceMetaKind::Source);
 	result += _context.popTag();
 	return result;

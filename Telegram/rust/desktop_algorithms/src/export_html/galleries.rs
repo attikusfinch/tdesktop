@@ -1,4 +1,5 @@
-use super::borrowed;
+use super::{append_close_tag, append_open_tag, borrowed, open_div, Write};
+use std::ffi::c_void;
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -113,4 +114,35 @@ pub unsafe extern "C" fn tg_export_html_plan_slideshow(
         });
     }
     true
+}
+
+fn append_slideshow_button(output: &mut Vec<u8>, class: &[u8], content: &[u8]) {
+    append_open_tag(
+        output,
+        b"button",
+        [(b"class".as_slice(), class), (b"type", b"button")],
+        0,
+        false,
+        false,
+    );
+    output.extend_from_slice(content);
+    output.extend_from_slice(b"</button>");
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tg_export_html_render_slideshow_controls(
+    count: usize,
+    depth: usize,
+    context: *mut c_void,
+    write: Write,
+) {
+    let mut output = Vec::new();
+    append_slideshow_button(&mut output, b"rich_slideshow_prev", b"&#8592;");
+    append_slideshow_button(&mut output, b"rich_slideshow_next", b"&#8594;");
+    open_div(&mut output, b"rich_slideshow_dots", depth);
+    for _ in 0..count {
+        append_slideshow_button(&mut output, b"rich_slideshow_dot", b"");
+    }
+    append_close_tag(&mut output, b"</div>\n", depth);
+    unsafe { write(context, output.as_ptr(), output.len()) };
 }
