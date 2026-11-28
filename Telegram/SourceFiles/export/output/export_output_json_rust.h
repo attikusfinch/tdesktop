@@ -766,6 +766,12 @@ void desktop_export_json_text(
 	std::uint8_t serializeToObjects,
 	JsonWrite write,
 	void *context);
+void desktop_export_json_text_pair(
+	const JsonTextPart *parts,
+	std::size_t count,
+	std::size_t depth,
+	JsonWriteFields write,
+	void *context);
 void desktop_export_json_rich_text(
 	const JsonRichNode *nodes,
 	std::uint64_t count,

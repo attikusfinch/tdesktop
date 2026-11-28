@@ -440,6 +440,13 @@ QByteArray HtmlContext::pushProseBlock(const HtmlRust::ProseBlock &block) {
 	return result;
 }
 
+QByteArray HtmlContext::pushRichLink(const HtmlRust::RichLinkMarkup &input) {
+	auto result = QByteArray();
+	HtmlRust::tg_export_html_open_rich_link(input, &result, WriteHtmlBytes);
+	_tags.push_back({ input.active ? "a" : "span", false });
+	return result;
+}
+
 QByteArray HtmlContext::pushRichTable(bool bordered, bool striped, bool compact) {
 	auto result = QByteArray();
 	HtmlRust::tg_export_html_open_table(
@@ -691,7 +698,8 @@ private:
 	[[nodiscard]] QByteArray renderTextLink(
 		const Data::RichText &text,
 		const std::optional<QByteArray> &href,
-		std::map<QByteArray, QByteArray> attributes);
+		HtmlRust::RichLinkKind kind = HtmlRust::RichLinkKind::Plain,
+		HtmlRust::Bytes action = {});
 	[[nodiscard]] QByteArray renderButton(
 		const Data::RichText &button,
 		bool inlineButton);
@@ -2288,21 +2296,18 @@ QByteArray RichHtmlRenderer::renderTextChildren(
 QByteArray RichHtmlRenderer::renderTextLink(
 		const Data::RichText &text,
 		const std::optional<QByteArray> &href,
-		std::map<QByteArray, QByteArray> attributes) {
-	attributes.emplace("inline", QByteArray());
-	if (!href || _linkActive) {
-		attributes.erase("href");
-		attributes.erase("onclick");
-		attributes.emplace("class", "rich_inert_link");
-		auto result = _context.pushTag("span", std::move(attributes));
-		result += renderTextChildren(text);
-		result += _context.popTag();
-		return result;
-	}
-	attributes.emplace("href", *href);
-	auto result = _context.pushTag("a", std::move(attributes));
+		HtmlRust::RichLinkKind kind,
+		HtmlRust::Bytes action) {
+	const auto active = href.has_value() && !_linkActive;
+	auto result = _context.pushRichLink({
+		.href = href ? HtmlRust::Bytes(*href) : HtmlRust::Bytes(),
+		.action = action,
+		.id = text.id,
+		.kind = kind,
+		.active = active,
+	});
 	const auto previous = _linkActive;
-	_linkActive = true;
+	_linkActive = previous || active;
 	const auto guard = gsl::finally([&] { _linkActive = previous; });
 	result += renderTextChildren(text);
 	result += _context.popTag();
@@ -2403,18 +2408,12 @@ QByteArray RichHtmlRenderer::renderText(const Data::RichText &text) {
 		const auto href = text.data.startsWith('#')
 			? fragmentHref(text)
 			: SafeHttpHref(text.data);
-		auto attributes = Attributes();
-		if (text.id) {
-			attributes.emplace(
-				"data-webpage-id",
-				Data::NumberToString(text.id));
-		}
-		return renderTextLink(text, href, std::move(attributes));
+		return renderTextLink(text, href, HtmlRust::RichLinkKind::Url);
 	}
 	case Type::Email:
-		return renderTextLink(text, SafeEmailHref(text.data), {});
+		return renderTextLink(text, SafeEmailHref(text.data));
 	case Type::Phone:
-		return renderTextLink(text, SafePhoneHref(text.data), {});
+		return renderTextLink(text, SafePhoneHref(text.data));
 	case Type::Subscript:
 		return wrapChildren("sub", {});
 	case Type::Superscript:
@@ -2484,7 +2483,7 @@ QByteArray RichHtmlRenderer::renderText(const Data::RichText &text) {
 		const auto href = target
 			? SafeMentionHref(*target, _internalLinksDomain)
 			: std::optional<QByteArray>();
-		return renderTextLink(text, href, {});
+		return renderTextLink(text, href);
 	}
 	case Type::Hashtag:
 	case Type::BotCommand:
@@ -2499,41 +2498,36 @@ QByteArray RichHtmlRenderer::renderText(const Data::RichText &text) {
 			? SafeActionData(*target, prefix)
 			: std::optional<QByteArray>();
 		if (!action) {
-			return renderTextLink(text, std::nullopt, {});
+			return renderTextLink(text, std::nullopt);
 		}
-		const auto attribute = (text.type == Type::BotCommand)
-			? QByteArray("data-command")
-			: QByteArray("data-tag");
-		const auto callback = (text.type == Type::Hashtag)
-			? QByteArray("return ShowHashtag(this.dataset.tag)")
+		using Kind = HtmlRust::RichLinkKind;
+		const auto kind = (text.type == Type::Hashtag)
+			? Kind::Hashtag
 			: (text.type == Type::BotCommand)
-			? QByteArray("return ShowBotCommand(this.dataset.command)")
-			: QByteArray("return ShowCashtag(this.dataset.tag)");
-		return renderTextLink(text, QByteArray(), {
-			{ attribute, *action },
-			{ "onclick", callback },
-		});
+			? Kind::BotCommand
+			: Kind::Cashtag;
+		return renderTextLink(text, QByteArray(), kind, *action);
 	}
 	case Type::AutoUrl: {
 		const auto target = PlainTarget(text);
 		const auto href = target
 			? SafeHttpHref(*target)
 			: std::optional<QByteArray>();
-		return renderTextLink(text, href, {});
+		return renderTextLink(text, href);
 	}
 	case Type::AutoEmail: {
 		const auto target = PlainTarget(text);
 		const auto href = target
 			? SafeEmailHref(*target)
 			: std::optional<QByteArray>();
-		return renderTextLink(text, href, {});
+		return renderTextLink(text, href);
 	}
 	case Type::AutoPhone: {
 		const auto target = PlainTarget(text);
 		const auto href = target
 			? SafePhoneHref(*target)
 			: std::optional<QByteArray>();
-		return renderTextLink(text, href, {});
+		return renderTextLink(text, href);
 	}
 	case Type::BankCard:
 		return wrapChildren("span", {
@@ -2544,10 +2538,10 @@ QByteArray RichHtmlRenderer::renderText(const Data::RichText &text) {
 			{ "class", "rich_ton_address" },
 		});
 	case Type::MentionName:
-		return renderTextLink(text, QByteArray(), {
-			{ "data-user-id", Data::NumberToString(text.id) },
-			{ "onclick", "return ShowMentionName()" },
-		});
+		return renderTextLink(
+			text,
+			QByteArray(),
+			HtmlRust::RichLinkKind::MentionName);
 	case Type::FormattedDate: {
 		const auto datetime = QDateTime::fromSecsSinceEpoch(text.date);
 		auto result = _context.pushTag("time", {
@@ -4612,23 +4606,12 @@ QByteArray HtmlWriter::Wrap::pushPoll(
 		const Data::Poll &data,
 		const QString &internalLinksDomain,
 		const QString &relativeLinkBase) {
-	using namespace Data;
-
-	auto result = pushDiv("media_wrap clearfix");
-	result.append(pushDiv("media_poll"));
-	result.append(pushDiv("question bold"));
-	result.append(FormatText(
+	const auto title = FormatText(
 		data.question,
 		internalLinksDomain,
-		relativeLinkBase));
-	result.append(popTag());
-	result.append(pushDiv("details"));
-	if (data.closed) {
-		result.append(SerializeString("Final results"));
-	} else {
-		result.append(SerializeString("Anonymous poll"));
-	}
-	result.append(popTag());
+		relativeLinkBase);
+	const auto note = QByteArray(
+		data.closed ? "Final results" : "Anonymous poll");
 	auto texts = std::vector<QByteArray>();
 	auto rows = std::vector<HtmlRust::PollRow>();
 	texts.reserve(data.answers.size());
@@ -4640,21 +4623,19 @@ QByteArray HtmlWriter::Wrap::pushPoll(
 			relativeLinkBase));
 		rows.push_back({ text, answer.votes, answer.my });
 	}
-	const auto answerOpen = pushDiv("answer");
-	const auto answerClose = popTag();
-	const auto totalOpen = pushDiv("total details	");
-	const auto totalClose = popTag();
-	auto rendered = QByteArray();
-	HtmlRust::tg_export_html_poll_rows(
+	auto result = QByteArray();
+	HtmlRust::tg_export_html_poll_card(
 		rows.data(),
 		rows.size(),
-		{ answerOpen, answerClose, totalOpen, totalClose },
-		data.totalVotes,
-		&rendered,
+		{
+			.title = title,
+			.note = note,
+			.depth = std::size_t(indent().size()),
+			.totalVotes = data.totalVotes,
+			.showTotal = true,
+		},
+		&result,
 		WriteHtmlBytes);
-	result.append(rendered);
-	result.append(popTag());
-	result.append(popTag());
 	return result;
 }
 
@@ -4662,19 +4643,11 @@ QByteArray HtmlWriter::Wrap::pushTodoList(
 		const Data::TodoList &data,
 		const QString &internalLinksDomain,
 		const QString &relativeLinkBase) {
-	using namespace Data;
-
-	auto result = pushDiv("media_wrap clearfix");
-	result.append(pushDiv("media_poll"));
-	result.append(pushDiv("question bold"));
-	result.append(FormatText(
+	const auto title = FormatText(
 		data.title,
 		internalLinksDomain,
-		relativeLinkBase));
-	result.append(popTag());
-	result.append(pushDiv("details"));
-	result.append(SerializeString("To-do List"));
-	result.append(popTag());
+		relativeLinkBase);
+	const auto note = QByteArray("To-do List");
 	auto texts = std::vector<QByteArray>();
 	auto rows = std::vector<HtmlRust::PollRow>();
 	texts.reserve(data.items.size());
@@ -4686,19 +4659,19 @@ QByteArray HtmlWriter::Wrap::pushTodoList(
 			relativeLinkBase));
 		rows.push_back({ text, 0, false });
 	}
-	const auto answerOpen = pushDiv("answer");
-	const auto answerClose = popTag();
-	auto rendered = QByteArray();
-	HtmlRust::tg_export_html_poll_rows(
+	auto result = QByteArray();
+	HtmlRust::tg_export_html_poll_card(
 		rows.data(),
 		rows.size(),
-		{ answerOpen, answerClose, {}, {} },
-		0,
-		&rendered,
+		{
+			.title = title,
+			.note = note,
+			.depth = std::size_t(indent().size()),
+			.totalVotes = 0,
+			.showTotal = false,
+		},
+		&result,
 		WriteHtmlBytes);
-	result.append(rendered);
-	result.append(popTag());
-	result.append(popTag());
 	return result;
 }
 

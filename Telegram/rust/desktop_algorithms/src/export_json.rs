@@ -248,73 +248,109 @@ pub unsafe extern "C" fn desktop_export_json_array(
     write(context, output.as_ptr(), output.len());
 }
 
-fn append_text(output: &mut Vec<u8>, parts: &[TextPart], depth: usize, serialize_to_objects: bool) {
-    const PLAIN: u8 = 10;
+const PLAIN_TEXT: u8 = 10;
+
+fn append_text_object(output: &mut Vec<u8>, part: &TextPart, text: &[u8], depth: usize) {
+    let additional = unsafe { borrow(part.additional.data, part.additional.size) };
+    let (kind, extra): (&[u8], Option<(&[u8], Value<'_>)>) = match part.kind {
+        0 => (b"unknown", None),
+        1 => (b"mention", None),
+        2 => (b"hashtag", None),
+        3 => (b"bot_command", None),
+        4 => (b"link", None),
+        5 => (b"email", None),
+        6 => (b"bold", None),
+        7 => (b"italic", None),
+        8 => (b"code", None),
+        9 => (b"pre", Some((b"language", Value::String(additional)))),
+        PLAIN_TEXT => (b"plain", None),
+        11 => (b"text_link", Some((b"href", Value::String(additional)))),
+        12 => (b"mention_name", Some((b"user_id", Value::Raw(additional)))),
+        13 => (b"phone", None),
+        14 => (b"cashtag", None),
+        15 => (b"underline", None),
+        16 => (b"strikethrough", None),
+        17 => (
+            b"blockquote",
+            Some((
+                b"collapsed",
+                Value::Raw(if additional.is_empty() {
+                    b"false"
+                } else {
+                    b"true"
+                }),
+            )),
+        ),
+        18 => (b"bank_card", None),
+        19 => (b"ton_address", None),
+        20 => (b"spoiler", None),
+        21 => (
+            b"custom_emoji",
+            Some((b"document_id", Value::String(additional))),
+        ),
+        _ => unreachable!(),
+    };
+    let fields: [(&[u8], Value<'_>); 2] = [
+        (b"type", Value::String(kind)),
+        (b"text", Value::String(text)),
+    ];
+    append_object(output, depth, fields.into_iter().chain(extra));
+}
+
+fn append_text(
+    output: &mut Vec<u8>,
+    parts: &[TextPart],
+    depth: usize,
+    serialize_to_objects: bool,
+    mut entities: Option<&mut Vec<u8>>,
+) {
     if parts.is_empty() {
         if serialize_to_objects {
             output.extend_from_slice(b"[]");
         } else {
             append_string(output, b"");
         }
+        if let Some(entities) = entities {
+            entities.extend_from_slice(b"[]");
+        }
         return;
     }
-    if let [part] = parts {
-        if part.kind == PLAIN && !serialize_to_objects {
-            append_string(output, unsafe { borrow(part.text.data, part.text.size) });
-            return;
+
+    let single_plain = !serialize_to_objects && matches!(parts, [part] if part.kind == PLAIN_TEXT);
+    if !single_plain {
+        output.push(b'[');
+    }
+    if let Some(entities) = entities.as_deref_mut() {
+        entities.push(b'[');
+    }
+    for (index, part) in parts.iter().enumerate() {
+        let had_item = index != 0;
+        let text = unsafe { borrow(part.text.data, part.text.size) };
+        if !single_plain {
+            item_start(output, depth + 1, had_item);
+        }
+        let start = output.len();
+        let as_string = part.kind == PLAIN_TEXT && !serialize_to_objects;
+        if as_string {
+            append_string(output, text);
+        } else {
+            append_text_object(output, part, text, depth + 1);
+        }
+        if let Some(entities) = entities.as_deref_mut() {
+            item_start(entities, depth + 1, had_item);
+            if as_string {
+                append_text_object(entities, part, text, depth + 1);
+            } else {
+                entities.extend_from_slice(&output[start..]);
+            }
         }
     }
-    append_container(output, depth, *b"[]", parts, |output, part| {
-        let text = unsafe { borrow(part.text.data, part.text.size) };
-        if part.kind == PLAIN && !serialize_to_objects {
-            append_string(output, text);
-            return;
-        }
-        let additional = unsafe { borrow(part.additional.data, part.additional.size) };
-        let (kind, extra): (&[u8], Option<(&[u8], Value<'_>)>) = match part.kind {
-            0 => (b"unknown", None),
-            1 => (b"mention", None),
-            2 => (b"hashtag", None),
-            3 => (b"bot_command", None),
-            4 => (b"link", None),
-            5 => (b"email", None),
-            6 => (b"bold", None),
-            7 => (b"italic", None),
-            8 => (b"code", None),
-            9 => (b"pre", Some((b"language", Value::String(additional)))),
-            PLAIN => (b"plain", None),
-            11 => (b"text_link", Some((b"href", Value::String(additional)))),
-            12 => (b"mention_name", Some((b"user_id", Value::Raw(additional)))),
-            13 => (b"phone", None),
-            14 => (b"cashtag", None),
-            15 => (b"underline", None),
-            16 => (b"strikethrough", None),
-            17 => (
-                b"blockquote",
-                Some((
-                    b"collapsed",
-                    Value::Raw(if additional.is_empty() {
-                        b"false"
-                    } else {
-                        b"true"
-                    }),
-                )),
-            ),
-            18 => (b"bank_card", None),
-            19 => (b"ton_address", None),
-            20 => (b"spoiler", None),
-            21 => (
-                b"custom_emoji",
-                Some((b"document_id", Value::String(additional))),
-            ),
-            _ => unreachable!(),
-        };
-        let fields: [(&[u8], Value<'_>); 2] = [
-            (b"type", Value::String(kind)),
-            (b"text", Value::String(text)),
-        ];
-        append_object(output, depth + 1, fields.into_iter().chain(extra));
-    });
+    if !single_plain {
+        close(output, depth, b']');
+    }
+    if let Some(entities) = entities {
+        close(entities, depth, b']');
+    }
 }
 
 #[no_mangle]
@@ -328,8 +364,29 @@ pub unsafe extern "C" fn desktop_export_json_text(
 ) {
     let mut output = Vec::new();
     let parts = unsafe { borrow(parts, count) };
-    append_text(&mut output, parts, depth, serialize_to_objects != 0);
+    append_text(&mut output, parts, depth, serialize_to_objects != 0, None);
     write(context, output.as_ptr(), output.len());
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn desktop_export_json_text_pair(
+    parts: *const TextPart,
+    count: usize,
+    depth: usize,
+    write: action_fields::WriteFields,
+    context: *mut c_void,
+) {
+    use action_fields::{raw, write_fields};
+
+    let mut text = Vec::new();
+    let mut entities = Vec::new();
+    let parts = unsafe { borrow(parts, count) };
+    append_text(&mut text, parts, depth, false, Some(&mut entities));
+    write_fields(
+        &[(b"text", raw(&text)), (b"text_entities", raw(&entities))],
+        write,
+        context,
+    );
 }
 
 #[no_mangle]

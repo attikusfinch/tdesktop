@@ -149,10 +149,8 @@ std::uint8_t JsonTextKind(Data::TextPart::Type type) {
 	Unexpected("Type in SerializeText.");
 }
 
-QByteArray SerializeText(
-		Context &context,
-		const std::vector<Data::TextPart> &data,
-		bool serializeToObjects = false) {
+std::vector<details::JsonTextPart> BorrowJsonTextParts(
+		const std::vector<Data::TextPart> &data) {
 	auto parts = std::vector<details::JsonTextPart>();
 	parts.reserve(data.size());
 	for (const auto &part : data) {
@@ -162,12 +160,19 @@ QByteArray SerializeText(
 			JsonTextKind(part.type),
 		});
 	}
+	return parts;
+}
+
+QByteArray SerializeText(
+		Context &context,
+		const std::vector<Data::TextPart> &data) {
+	const auto parts = BorrowJsonTextParts(data);
 	auto result = QByteArray();
 	details::desktop_export_json_text(
 		parts.data(),
 		parts.size(),
 		context.nesting.size(),
-		serializeToObjects ? 1 : 0,
+		0,
 		WriteExportJson,
 		&result);
 	return result;
@@ -2287,8 +2292,13 @@ QByteArray SerializeMessage(
 			"rich_message",
 			SerializeRichMessage(context, *message.richMessage));
 	} else {
-		pushBare("text", SerializeText(context, message.text));
-		pushBare("text_entities", SerializeText(context, message.text, true));
+		const auto parts = BorrowJsonTextParts(message.text);
+		details::desktop_export_json_text_pair(
+			parts.data(),
+			parts.size(),
+			context.nesting.size(),
+			appendFields,
+			&values);
 	}
 
 	if (!message.inlineButtonRows.empty()) {

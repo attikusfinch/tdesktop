@@ -99,11 +99,12 @@ struct PollRow {
 	bool chosen;
 };
 
-struct PollRowTags {
-	Bytes answerOpen;
-	Bytes answerClose;
-	Bytes totalOpen;
-	Bytes totalClose;
+struct PollCard {
+	Bytes title;
+	Bytes note;
+	std::size_t depth;
+	std::int32_t totalVotes;
+	bool showTotal;
 };
 
 struct GiveawayTags {
@@ -780,6 +781,23 @@ enum class RichLeafKind : std::uint8_t {
 	InlineImage = 5,
 };
 
+enum class RichLinkKind : std::uint8_t {
+	Plain,
+	Url,
+	Hashtag,
+	BotCommand,
+	Cashtag,
+	MentionName,
+};
+
+struct RichLinkMarkup {
+	Bytes href;
+	Bytes action;
+	std::uint64_t id;
+	RichLinkKind kind;
+	bool active;
+};
+
 struct RichLeafMarkup {
 	Bytes text;
 	Bytes fallbackKind;
@@ -967,11 +985,10 @@ void tg_export_html_render_slideshow_controls(
 	void *context,
 	Write write);
 
-void tg_export_html_poll_rows(
+void tg_export_html_poll_card(
 	const PollRow *rows,
 	std::size_t count,
-	const PollRowTags &tags,
-	std::int32_t totalVotes,
+	const PollCard &card,
 	void *context,
 	Write write);
 
@@ -1349,6 +1366,11 @@ void tg_export_html_admin_action(
 	AdminAction action,
 	Bytes from,
 	Bytes peer,
+	void *context,
+	Write write);
+
+void tg_export_html_open_rich_link(
+	const RichLinkMarkup &input,
 	void *context,
 	Write write);
 
