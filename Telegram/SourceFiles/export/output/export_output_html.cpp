@@ -10,6 +10,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "core/utils.h"
 #include "countries/countries_instance.h"
 #include "export/data/export_data_types.h"
+#include "export/output/export_html_pages_rust.h"
 #include "export/output/export_output_html_rust.h"
 #include "export/output/export_output_result.h"
 #include "ui/grouped_layout_geometry.h"
@@ -28,7 +29,6 @@ namespace Export {
 namespace Output {
 namespace {
 
-constexpr auto kMessagesInFile = 1000;
 constexpr auto kPersonalUserpicSize = 90;
 constexpr auto kEntryUserpicSize = 48;
 constexpr auto kServiceMessagePhotoSize = 60;
@@ -6399,21 +6399,30 @@ Result HtmlWriter::writeDialogSlice(const Data::MessagesSlice &data) {
 	const auto messageLinkWrapper = [&](int messageId, QByteArray text) {
 		return wrapMessageLink(messageId, text);
 	};
-	auto oldIndex = (_messagesCount > 0)
-		? ((_messagesCount - 1) / kMessagesInFile)
-		: 0;
+	auto included = std::vector<std::uint8_t>();
+	included.reserve(data.list.size());
+	for (const auto &message : data.list) {
+		included.push_back(!Data::SkipMessageByDate(message, _settings));
+	}
+	auto placements = std::vector<HtmlPagesRust::MessagePlacement>(
+		data.list.size());
+	const auto count = HtmlPagesRust::tg_export_html_plan_slice(
+		included.data(),
+		std::uint32_t(included.size()),
+		_messagesCount,
+		placements.data());
+
 	auto previous = _lastMessageInfo.get();
 	auto saved = std::optional<MessageInfo>();
 	auto block = QByteArray();
-	for (const auto &message : data.list) {
-		if (Data::SkipMessageByDate(message, _settings)) {
-			continue;
-		}
-		const auto newIndex = (_messagesCount / kMessagesInFile);
-		if (oldIndex != newIndex) {
+	for (auto i = std::uint32_t(); i != count; ++i) {
+		const auto &placement = placements[i];
+		const auto &message = data.list[placement.offset];
+		if (placement.startsNextPage) {
 			if (const auto result = _chat->writeBlock(block); !result) {
 				return result;
-			} else if (const auto next = switchToNextChatFile(newIndex)) {
+			} else if (const auto next = switchToNextChatFile(
+					placement.page)) {
 				Assert(saved.has_value() || _lastMessageInfo != nullptr);
 				const auto id = saved ? saved->id : _lastMessageInfo->id;
 				_lastMessageIdsPerFile.push_back(
@@ -6424,13 +6433,12 @@ Result HtmlWriter::writeDialogSlice(const Data::MessagesSlice &data) {
 				_lastMessageInfo = nullptr;
 				previous = nullptr;
 				saved = std::nullopt;
-				oldIndex = newIndex;
 			} else {
 				return next;
 			}
 		}
 		if (_chatFileEmpty) {
-			if (const auto result = writeDialogOpening(oldIndex); !result) {
+			if (const auto result = writeDialogOpening(placement.page); !result) {
 				return result;
 			}
 			_chatFileEmpty = false;
@@ -6674,8 +6682,11 @@ Result HtmlWriter::writeSections() {
 }
 
 QByteArray HtmlWriter::wrapMessageLink(int messageId, QByteArray text) {
-	const auto it = ranges::lower_bound(_lastMessageIdsPerFile, messageId);
-	if (it == end(_lastMessageIdsPerFile)) {
+	const auto index = HtmlPagesRust::tg_export_html_link_page(
+		_lastMessageIdsPerFile.data(),
+		std::uint32_t(_lastMessageIdsPerFile.size()),
+		messageId);
+	if (index < 0) {
 		return "<a href=\"#go_to_message"
 			+ Data::NumberToString(messageId)
 			+ "\" onclick=\"return GoToMessage("
@@ -6683,7 +6694,6 @@ QByteArray HtmlWriter::wrapMessageLink(int messageId, QByteArray text) {
 			+ ")\">"
 			+ text + "</a>";
 	} else {
-		const auto index = it - begin(_lastMessageIdsPerFile);
 		return "<a href=\"" + messagesFile(index).toUtf8()
 			+ "#go_to_message"
 			+ Data::NumberToString(messageId)
@@ -6762,9 +6772,11 @@ QString HtmlWriter::pathWithRelativePath(const QString &path) const {
 }
 
 QString HtmlWriter::messagesFile(int index) const {
-	return "messages"
-		+ (index > 0 ? QString::number(index + 1) : QString())
-		+ ".html";
+	char filename[24] = {};
+	const auto size = HtmlPagesRust::tg_export_html_page_filename(
+		index,
+		&filename);
+	return QString::fromLatin1(filename, size);
 }
 
 std::unique_ptr<HtmlWriter::Wrap> HtmlWriter::fileWithRelativePath(
