@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/view/controls/history_view_compose_stash.h"
 
+#include "history/view/controls/compose_stash_bridge.h"
+
 #include "api/api_common.h"
 #include "apiwrap.h"
 #include "boxes/send_files_box.h"
@@ -27,6 +29,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace HistoryView::Controls {
 namespace {
 
+using ComposeStashBridge::Flow;
+using ComposeStashBridge::Run;
+
 void FillStashMenu(
 		not_null<Ui::PopupMenu*> menu,
 		std::shared_ptr<ChatHelpers::Show> show,
@@ -35,33 +40,56 @@ void FillStashMenu(
 		Fn<void(Api::SendOptions)> send) {
 	using Type = SendMenu::Type;
 	const auto type = details.type;
-	menu->addAction(
-		tr::lng_context_delete_msg(tr::now),
-		std::move(remove),
-		&st::menuIconDelete);
-	if (type != Type::Disabled && type != Type::Reminder) {
-		menu->addAction(
-			tr::lng_send_silent_message(tr::now),
-			[=] { send({ .silent = true }); },
-			&st::defaultComposeIcons.menuMute);
-	}
-	if (type == Type::Scheduled
-		|| type == Type::ScheduledToUser
-		|| type == Type::Reminder) {
+	const auto addSchedule = [&](bool reminder) {
 		const auto schedule = SendMenu::DefaultCallback(show, send);
 		menu->addAction(
-			((type == Type::Reminder)
+			(reminder
 				? tr::lng_reminder_message(tr::now)
 				: tr::lng_schedule_message(tr::now)),
 			[=] {
 				schedule({ .type = SendMenu::ActionType::Schedule }, details);
 			},
 			&st::defaultComposeIcons.menuSchedule);
-	}
-	menu->addAction(
-		tr::lng_context_send_message(tr::now),
-		[=] { send({}); },
-		&st::menuIconSend);
+	};
+	Run<Flow::Menu>([&](auto step) {
+		using Step = decltype(step);
+		switch (step) {
+		case Step::DeleteAction: {
+			menu->addAction(
+				tr::lng_context_delete_msg(tr::now),
+				std::move(remove),
+				&st::menuIconDelete);
+			return true;
+		}
+		case Step::Disabled:
+			return type == Type::Disabled;
+		case Step::Reminder:
+			return type == Type::Reminder;
+		case Step::SilentAction: {
+			menu->addAction(
+				tr::lng_send_silent_message(tr::now),
+				[=] { send({ .silent = true }); },
+				&st::defaultComposeIcons.menuMute);
+			return true;
+		}
+		case Step::Scheduled:
+			return type == Type::Scheduled || type == Type::ScheduledToUser;
+		case Step::ScheduleAction:
+			addSchedule(false);
+			return true;
+		case Step::ReminderAction:
+			addSchedule(true);
+			return true;
+		case Step::SendAction: {
+			menu->addAction(
+				tr::lng_context_send_message(tr::now),
+				[=] { send({}); },
+				&st::menuIconSend);
+			return true;
+		}
+		}
+		return false;
+	});
 }
 
 } // namespace
@@ -106,167 +134,349 @@ Data::ComposeStash *StashManager::current() const {
 
 bool StashManager::applicable(const Data::ComposeStash &stash) const {
 	const auto history = _data.history();
-	return history
-		&& _data.allowed()
-		&& (_data.canSendTexts() || !stash.hasText())
-		&& (!stash.hasFiles()
-			|| !Data::FileRestrictionError(
+	return Run<Flow::Applicable>([&](auto step) {
+		using Step = decltype(step);
+		switch (step) {
+		case Step::History:
+			return history != nullptr;
+		case Step::Allowed:
+			return _data.allowed();
+		case Step::CanSendTexts:
+			return _data.canSendTexts();
+		case Step::HasText:
+			return stash.hasText();
+		case Step::HasFiles:
+			return stash.hasFiles();
+		case Step::FilesAllowed:
+			return !Data::FileRestrictionError(
 				history->peer,
 				stash.files,
-				std::nullopt));
+				std::nullopt);
+		}
+		return false;
+	});
 }
 
 bool StashManager::checkApplicable(const Data::ComposeStash &stash) const {
-	if (applicable(stash)) {
-		return true;
-	} else if (stash.hasFiles()) {
-		_data.filesError(stash.files);
-	}
-	return false;
+	return Run<Flow::CheckApplicable>([&](auto step) {
+		using Step = decltype(step);
+		switch (step) {
+		case Step::Applicable:
+			return applicable(stash);
+		case Step::HasFiles:
+			return stash.hasFiles();
+		case Step::ShowFilesError:
+			_data.filesError(stash.files);
+			return true;
+		}
+		return false;
+	});
 }
 
 bool StashManager::canExchange() const {
-	return _data.allowed() && (_data.hasContent() || current());
+	return Run<Flow::CanExchange>([&](auto step) {
+		using Step = decltype(step);
+		switch (step) {
+		case Step::Allowed:
+			return _data.allowed();
+		case Step::HasContent:
+			return _data.hasContent();
+		case Step::HasStash:
+			return current() != nullptr;
+		}
+		return false;
+	});
 }
 
 bool StashManager::exchange() {
 	const auto history = _data.history();
 	const auto key = history ? _data.key() : Data::DraftKey::None();
-	if (!key || !_data.allowed()) {
-		return false;
-	} else if (const auto stashed = history->composeStash(key)) {
-		if (!checkApplicable(*stashed)) {
-			return false;
+	Data::ComposeStash *stashed = nullptr;
+	std::unique_ptr<Data::ComposeStash> taken;
+	std::unique_ptr<Data::ComposeStash> now;
+	return Run<Flow::Exchange>([&](auto step) {
+		using Step = decltype(step);
+		switch (step) {
+		case Step::Key:
+			return bool(key);
+		case Step::Allowed:
+			return _data.allowed();
+		case Step::HasStash: {
+			stashed = history->composeStash(key);
+			return stashed != nullptr;
 		}
-	} else if (!_data.hasContent()) {
+		case Step::CheckApplicable:
+			return checkApplicable(*stashed);
+		case Step::HasContent:
+			return _data.hasContent();
+		case Step::TakeStash:
+			taken = history->takeComposeStash(key);
+			return true;
+		case Step::TakeComposer: {
+			now = _data.take();
+			return now != nullptr;
+		}
+		case Step::StoreComposer:
+			history->setComposeStash(key, std::move(now));
+			return true;
+		case Step::HasTaken:
+			return taken != nullptr;
+		case Step::ApplyTaken:
+			applyStash(std::move(*taken));
+			return true;
+		case Step::UpdateButton:
+			updateButton();
+			return true;
+		}
 		return false;
-	}
-	auto taken = history->takeComposeStash(key);
-	if (auto now = _data.take()) {
-		history->setComposeStash(key, std::move(now));
-	}
-	if (taken) {
-		applyStash(std::move(*taken));
-	}
-	updateButton();
-	return true;
+	});
 }
 
 void StashManager::applyStash(Data::ComposeStash &&stash) {
 	auto files = std::move(stash.files);
-	_data.apply(std::move(stash));
-	if (!files.files.empty() || !files.filesToProcess.empty()) {
-		_openedBox = _data.openFiles(files);
-		if (!_openedBox) {
-			keepFiles(std::move(files));
+	Run<Flow::Apply>([&](auto step) {
+		using Step = decltype(step);
+		switch (step) {
+		case Step::ApplyText:
+			_data.apply(std::move(stash));
+			return true;
+		case Step::HasFiles:
+			return !files.files.empty() || !files.filesToProcess.empty();
+		case Step::OpenFiles: {
+			_openedBox = _data.openFiles(files);
+			return bool(_openedBox);
 		}
-	}
+		case Step::KeepFiles:
+			keepFiles(std::move(files));
+			return true;
+		}
+		return false;
+	});
 }
 
 void StashManager::keepFiles(Ui::PreparedList &&files) {
 	const auto history = _data.history();
 	const auto key = history ? _data.key() : Data::DraftKey::None();
-	if (!key) {
-		return;
-	} else if (const auto stash = history->composeStash(key)) {
-		stash->files = std::move(files);
-	} else {
-		auto created = std::make_unique<Data::ComposeStash>();
-		created->files = std::move(files);
-		history->setComposeStash(key, std::move(created));
-	}
+	Data::ComposeStash *stash = nullptr;
+	Run<Flow::KeepFiles>([&](auto step) {
+		using Step = decltype(step);
+		switch (step) {
+		case Step::Key:
+			return bool(key);
+		case Step::HasStash: {
+			stash = history->composeStash(key);
+			return stash != nullptr;
+		}
+		case Step::ReplaceFiles:
+			stash->files = std::move(files);
+			return true;
+		case Step::CreateFileStash: {
+			auto created = std::make_unique<Data::ComposeStash>();
+			created->files = std::move(files);
+			history->setComposeStash(key, std::move(created));
+			return true;
+		}
+		}
+		return false;
+	});
 }
 
 void StashManager::remove() {
-	if (const auto history = _data.history()) {
-		history->setComposeStash(_data.key(), nullptr);
-	}
-	updateButton();
+	History *history = nullptr;
+	Run<Flow::Remove>([&](auto step) {
+		using Step = decltype(step);
+		switch (step) {
+		case Step::History: {
+			history = _data.history();
+			return history != nullptr;
+		}
+		case Step::DeleteStash:
+			history->setComposeStash(_data.key(), nullptr);
+			return true;
+		case Step::UpdateButton:
+			updateButton();
+			return true;
+		}
+		return false;
+	});
 }
 
 void StashManager::sendStashed(Api::SendOptions options) {
 	const auto history = _data.history();
 	const auto key = history ? _data.key() : Data::DraftKey::None();
-	const auto stashed = key ? history->composeStash(key) : nullptr;
-	if (!stashed || !_data.allowed() || !checkApplicable(*stashed)) {
-		return;
-	}
-	auto kept = _data.take();
-	auto taken = history->takeComposeStash(key);
-	_openedBox = nullptr;
-	applyStash(std::move(*taken));
-	if (const auto box = _openedBox.data()) {
-		box->sendWithOptions(options);
-	} else {
-		_data.send(options);
-	}
-	if (kept) {
-		if (auto unsent = _data.take()) {
-			if (const auto files = history->composeStash(key)) {
-				unsent->files = std::move(files->files);
-			}
-			history->setComposeStash(key, std::move(unsent));
+	Data::ComposeStash *stashed = nullptr;
+	std::unique_ptr<Data::ComposeStash> kept;
+	std::unique_ptr<Data::ComposeStash> taken;
+	SendFilesBox *box = nullptr;
+	std::unique_ptr<Data::ComposeStash> unsent;
+	Run<Flow::Send>([&](auto step) {
+		using Step = decltype(step);
+		switch (step) {
+		case Step::Key:
+			return bool(key);
+		case Step::HasStash: {
+			stashed = history->composeStash(key);
+			return stashed != nullptr;
 		}
-		_data.apply(std::move(*kept));
-	}
-	updateButton();
+		case Step::Allowed:
+			return _data.allowed();
+		case Step::CheckApplicable:
+			return checkApplicable(*stashed);
+		case Step::TakeComposer: {
+			kept = _data.take();
+			return kept != nullptr;
+		}
+		case Step::TakeStash:
+			taken = history->takeComposeStash(key);
+			return true;
+		case Step::ResetBox:
+			_openedBox = nullptr;
+			return true;
+		case Step::ApplyTaken:
+			applyStash(std::move(*taken));
+			return true;
+		case Step::HasBox:
+			box = _openedBox.data();
+			return box != nullptr;
+		case Step::SendBox:
+			box->sendWithOptions(options);
+			return true;
+		case Step::SendComposer:
+			_data.send(options);
+			return true;
+		case Step::TakeUnsent: {
+			unsent = _data.take();
+			return unsent != nullptr;
+		}
+		case Step::RecoverFiles:
+			unsent->files = std::move(stashed->files);
+			return true;
+		case Step::StoreUnsent:
+			history->setComposeStash(key, std::move(unsent));
+			return true;
+		case Step::RestoreComposer:
+			_data.apply(std::move(*kept));
+			return true;
+		case Step::UpdateButton:
+			updateButton();
+			return true;
+		}
+		return false;
+	});
 }
 
 bool StashManager::canTakeFromBox() const {
-	if (!_data.allowed()) {
+	Data::ComposeStash *previous = nullptr;
+	return Run<Flow::CanTakeFromBox>([&](auto step) {
+		using Step = decltype(step);
+		switch (step) {
+		case Step::Allowed:
+			return _data.allowed();
+		case Step::HasStash: {
+			previous = current();
+			return previous != nullptr;
+		}
+		case Step::Applicable:
+			return applicable(*previous);
+		}
 		return false;
-	}
-	const auto previous = current();
-	return !previous || applicable(*previous);
+	});
 }
 
 void StashManager::takeFromBox(SendFilesStashed &&stashed) {
 	const auto history = _data.history();
 	const auto key = history ? _data.key() : Data::DraftKey::None();
-	if (!key) {
-		return;
-	}
-	auto previous = history->takeComposeStash(key);
-	auto result = std::make_unique<Data::ComposeStash>();
-	const auto length = int(stashed.caption.text.size());
-	result->draft = Data::Draft(
-		stashed.caption,
-		stashed.replyTo,
-		_data.suggest(),
-		MessageCursor(length, length, Ui::kQFixedMax),
-		Data::WebPageDraft());
-	result->files = std::move(stashed.list);
-
-	const auto topicRootId = key.topicRootId();
-	const auto monoforumPeerId = key.monoforumPeerId();
-	result->forward = history->forwardDraft(topicRootId, monoforumPeerId);
-	if (!result->forward.ids.empty()) {
-		history->setForwardDraft(topicRootId, monoforumPeerId, {});
-	}
-	_data.clearComposer();
-	_data.session->api().saveCurrentDraftToCloud();
-	history->setComposeStash(key, std::move(result));
-
-	if (previous) {
-		const auto shared = std::shared_ptr<Data::ComposeStash>(
-			std::move(previous));
-		crl::on_main(this, [=] {
-			if (_data.allowed()) {
-				applyStash(std::move(*shared));
-			}
-		});
-	}
-	updateButton();
+	std::unique_ptr<Data::ComposeStash> previous;
+	std::unique_ptr<Data::ComposeStash> result;
+	MsgId topicRootId;
+	PeerId monoforumPeerId;
+	Run<Flow::TakeFromBox>([&](auto step) {
+		using Step = decltype(step);
+		switch (step) {
+		case Step::Key:
+			return bool(key);
+		case Step::TakeStash: {
+			previous = history->takeComposeStash(key);
+			return previous != nullptr;
+		}
+		case Step::MakeDraft: {
+			result = std::make_unique<Data::ComposeStash>();
+			const auto length = int(stashed.caption.text.size());
+			result->draft = Data::Draft(
+				stashed.caption,
+				stashed.replyTo,
+				_data.suggest(),
+				MessageCursor(length, length, Ui::kQFixedMax),
+				Data::WebPageDraft());
+			result->files = std::move(stashed.list);
+			return true;
+		}
+		case Step::ReadForward: {
+			topicRootId = key.topicRootId();
+			monoforumPeerId = key.monoforumPeerId();
+			result->forward = history->forwardDraft(topicRootId, monoforumPeerId);
+			return !result->forward.ids.empty();
+		}
+		case Step::ClearForward:
+			history->setForwardDraft(topicRootId, monoforumPeerId, {});
+			return true;
+		case Step::ClearComposer:
+			_data.clearComposer();
+			return true;
+		case Step::SaveCloudDraft:
+			_data.session->api().saveCurrentDraftToCloud();
+			return true;
+		case Step::StoreComposer:
+			history->setComposeStash(key, std::move(result));
+			return true;
+		case Step::QueueRestore: {
+			const auto shared = std::shared_ptr<Data::ComposeStash>(
+				std::move(previous));
+			crl::on_main(this, [=] {
+				Run<Flow::Restore>([&](auto restoreStep) {
+					using RestoreStep = decltype(restoreStep);
+					switch (restoreStep) {
+					case RestoreStep::Allowed:
+						return _data.allowed();
+					case RestoreStep::ApplyTaken:
+						applyStash(std::move(*shared));
+						return true;
+					}
+					return false;
+				});
+			});
+			return true;
+		}
+		case Step::UpdateButton:
+			updateButton();
+			return true;
+		}
+		return false;
+	});
 }
 
 void StashManager::updateButton() {
-	if (_data.buttons->ignoresVisibility()) {
-		return;
-	}
-	const auto stash = current();
-	_data.buttons->updateVisibility(
-		CornerButtonType::Stash,
-		stash && applicable(*stash));
+	Data::ComposeStash *stash = nullptr;
+	Run<Flow::UpdateButton>([&](auto step) {
+		using Step = decltype(step);
+		switch (step) {
+		case Step::IgnoresVisibility:
+			return _data.buttons->ignoresVisibility();
+		case Step::HasStash: {
+			stash = current();
+			return stash != nullptr;
+		}
+		case Step::Applicable:
+			return applicable(*stash);
+		case Step::ShowButton:
+			_data.buttons->updateVisibility(CornerButtonType::Stash, true);
+			return true;
+		case Step::HideButton:
+			_data.buttons->updateVisibility(CornerButtonType::Stash, false);
+			return true;
+		}
+		return false;
+	});
 }
 
 } // namespace HistoryView::Controls
