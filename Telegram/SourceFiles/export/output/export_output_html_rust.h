@@ -519,6 +519,65 @@ struct WalletTonConnectRequestInput {
 	bool declined;
 };
 
+struct DialogCardInput {
+	std::uint32_t type = 0;
+	std::int32_t count = 0;
+	std::uint8_t outgoing = 0;
+};
+
+struct DialogCardPlan {
+	Bytes typeLabel;
+	Bytes fallbackName;
+	Bytes firstNameOverride;
+	Bytes countText;
+	std::uint8_t useLastName = 0;
+	std::uint8_t savedMessagesColor = 0;
+	std::uint8_t link = 0;
+};
+
+struct MessageContactInput {
+	Bytes firstName;
+	Bytes lastName;
+	Bytes phone;
+	bool hasVcard;
+};
+
+struct MessagePointInput {
+	Bytes latitude;
+	Bytes longitude;
+	bool valid;
+};
+
+struct MessageLocationInput {
+	MessagePointInput point;
+	bool live;
+};
+
+struct MessageVenueInput {
+	MessagePointInput point;
+	Bytes title;
+	Bytes address;
+};
+
+struct MessageGameInput {
+	Bytes title;
+	Bytes description;
+	Bytes domain;
+	Bytes username;
+	Bytes shortName;
+	bool isBot;
+};
+
+struct MessageMediaCard {
+	Bytes title;
+	Bytes description;
+	Bytes status;
+	Bytes classes;
+	Bytes link;
+};
+
+using WriteMessageMediaCard = void (*)(void *, const MessageMediaCard *);
+
 using Write = void (*)(void *, const char *, std::size_t);
 
 // All buffers are borrowed for the duration of the call. The sink consumes
@@ -709,6 +768,31 @@ void tg_export_html_wallet_ton_connect_request(
 	const WalletTonConnectRequestInput &input,
 	void *context,
 	Write write);
+
+void tg_export_html_plan_dialog_card(
+	DialogCardInput input,
+	void *context,
+	void (*write)(void *, const DialogCardPlan *));
+
+bool tg_export_html_message_contact(
+	const MessageContactInput &input,
+	void *context,
+	WriteMessageMediaCard write);
+
+void tg_export_html_message_location(
+	const MessageLocationInput &input,
+	void *context,
+	WriteMessageMediaCard write);
+
+void tg_export_html_message_venue(
+	const MessageVenueInput &input,
+	void *context,
+	WriteMessageMediaCard write);
+
+void tg_export_html_message_game(
+	const MessageGameInput &input,
+	void *context,
+	WriteMessageMediaCard write);
 
 void tg_export_html_escape(
 	Bytes value, bool linkify, void *context, Write write);
