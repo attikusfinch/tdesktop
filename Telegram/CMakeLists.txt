@@ -705,6 +705,7 @@ PRIVATE
     data/business/data_business_info.h
     data/business/data_shortcut_messages.cpp
     data/business/data_shortcut_messages.h
+    data/business/data_shortcut_messages_rust.h
     data/components/credits.cpp
     data/components/credits.h
     data/components/ephemeral_messages.cpp
@@ -914,6 +915,7 @@ PRIVATE
     data/data_user_wallet_card.h
     data/data_wall_paper.cpp
     data/data_wall_paper.h
+    data/data_wall_paper_rust.h
     data/data_web_page.cpp
     data/data_web_page.h
     dialogs/ui/dialogs_layout.cpp

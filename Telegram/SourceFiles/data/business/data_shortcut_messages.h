@@ -10,6 +10,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "base/timer.h"
 #include "history/history_item.h"
 
+#include <cstdint>
+
 class History;
 
 namespace Main {
@@ -107,6 +109,14 @@ private:
 		List &list,
 		const MTPMessage &message);
 	void clearNotSending(BusinessShortcutId shortcutId);
+	[[nodiscard]] static std::vector<std::uint8_t> retainedMessages(
+		const List &list,
+		const base::flat_set<not_null<HistoryItem*>> &received,
+		bool keepFailed);
+	[[nodiscard]] static base::flat_set<not_null<HistoryItem*>> clearedMessages(
+		const List &list,
+		const base::flat_set<not_null<HistoryItem*>> &received,
+		bool keepFailed);
 	void updated(
 		BusinessShortcutId shortcutId,
 		const base::flat_set<not_null<HistoryItem*>> &added,

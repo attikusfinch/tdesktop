@@ -7,10 +7,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "lang/lang_file_parser.h"
 
+#include "lang/lang_file_parser_rust.h"
+
 #include "base/parse_helper.h"
 #include "base/debug_log.h"
-
-#include "lang_auto_counts.h" // kKeysCount.
 
 #include <QtCore/QTextStream>
 #include <QtCore/QFile>
@@ -37,122 +37,76 @@ FileParser::FileParser(const QByteArray &content, Fn<void(QLatin1String key, con
 }
 
 void FileParser::parse() {
-	if (_content.isEmpty()) {
-		error(u"Got empty lang file content"_q);
-		return;
-	}
-
-	auto text = _content.constData(), end = text + _content.size();
-	while (text != end) {
-		if (!readKeyValue(text, end)) {
-			break;
-		}
+	auto error = TdLangFileParserError();
+	const auto status = td_lang_file_parser_parse(
+		_content.constData(),
+		_content.size(),
+		this,
+		[](void *context, const char *data, std::size_t size) -> std::int32_t {
+			const auto &self = *static_cast<FileParser*>(context);
+			if (self._callback) {
+				return 0;
+			}
+			const auto index = GetKeyIndex(QLatin1String(data, size));
+			return self._request.find(index) != self._request.end()
+				? index
+				: -1;
+		},
+		[](void *context,
+			const char *data,
+			std::size_t size,
+			std::int32_t index,
+			const char *decoded,
+			std::size_t decodedSize) {
+			auto &self = *static_cast<FileParser*>(context);
+			const auto value = decodedSize
+				? QByteArray(decoded, decodedSize)
+				: QByteArray();
+			if (self._callback) {
+				self._callback(QLatin1String(data, size), value);
+			} else {
+				self._result.insert(ushort(index), QString::fromUtf8(value));
+			}
+		},
+		&error);
+	const auto key = QLatin1String(
+		_content.constData() + error.keyOffset,
+		error.keySize);
+	switch (status) {
+	case TdLangFileParserOk: break;
+	case TdLangFileParserEmpty:
+		_errors = u"Got empty lang file content"_q;
+		break;
+	case TdLangFileParserBeforeKey:
+		_errors = u"Expected quote before key name!"_q;
+		break;
+	case TdLangFileParserAfterKey:
+		_errors = u"Expected quote after key name '%1'!"_q.arg(key);
+		break;
+	case TdLangFileParserEndOfFile:
+		_errors = u"Unexpected end of file in key '%1'!"_q.arg(key);
+		break;
+	case TdLangFileParserEquals:
+		_errors = u"'=' expected in key '%1'!"_q.arg(key);
+		break;
+	case TdLangFileParserBeforeValue:
+		_errors = u"Expected string after '=' in key '%1'!"_q.arg(key);
+		break;
+	case TdLangFileParserEndOfString:
+		_errors = u"Unexpected end of string in key '%1'!"_q.arg(key);
+		break;
+	case TdLangFileParserSemicolon:
+		_errors = u"';' expected after \"value\" in key '%1'!"_q.arg(key);
+		break;
 	}
 }
 
 const QString &FileParser::errors() const {
-	if (_errors.isEmpty() && !_errorsList.isEmpty()) {
-		_errors = _errorsList.join('\n');
-	}
 	return _errors;
 }
 
 const QString &FileParser::warnings() const {
-	if (_warnings.isEmpty() && !_warningsList.isEmpty()) {
-		_warnings = _warningsList.join('\n');
-	}
 	return _warnings;
-}
-
-bool FileParser::readKeyValue(const char *&from, const char *end) {
-	using base::parse::skipWhitespaces;
-	if (!skipWhitespaces(from, end)) return false;
-
-	if (*from != '"') {
-		return error("Expected quote before key name!");
-	}
-	++from;
-	const char *nameStart = from;
-	while (from < end && ((*from >= 'a' && *from <= 'z') || (*from >= 'A' && *from <= 'Z') || *from == '_' || (*from >= '0' && *from <= '9') || *from == '#')) {
-		++from;
-	}
-
-	auto key = QLatin1String(nameStart, from - nameStart);
-
-	if (from == end || *from != '"') {
-		return error(u"Expected quote after key name '%1'!"_q.arg(key));
-	}
-	++from;
-
-	if (!skipWhitespaces(from, end)) {
-		return error(u"Unexpected end of file in key '%1'!"_q.arg(key));
-	}
-	if (*from != '=') {
-		return error(u"'=' expected in key '%1'!"_q.arg(key));
-	}
-	if (!skipWhitespaces(++from, end)) {
-		return error(u"Unexpected end of file in key '%1'!"_q.arg(key));
-	}
-	if (*from != '"') {
-		return error(u"Expected string after '=' in key '%1'!"_q.arg(key));
-	}
-
-	auto skipping = false;
-	auto keyIndex = kKeysCount;
-	if (!_callback) {
-		keyIndex = GetKeyIndex(key);
-		skipping = (_request.find(keyIndex) == _request.end());
-	}
-
-	auto value = QByteArray();
-	auto appendValue = [&value, skipping](auto&&... args) {
-		if (!skipping) {
-			value.append(std::forward<decltype(args)>(args)...);
-		}
-	};
-	const char *start = ++from;
-	while (from < end && *from != '"') {
-		if (*from == '\n') {
-			return error(u"Unexpected end of string in key '%1'!"_q.arg(key));
-		}
-		if (*from == '\\') {
-			if (from + 1 >= end) {
-				return error(u"Unexpected end of file in key '%1'!"_q.arg(key));
-			}
-			if (*(from + 1) == '"' || *(from + 1) == '\\') {
-				if (from > start) appendValue(start, from - start);
-				start = ++from;
-			} else if (*(from + 1) == 'n') {
-				if (from > start) appendValue(start, from - start);
-				appendValue('\n');
-				start = (++from) + 1;
-			}
-		}
-		++from;
-	}
-	if (from >= end) {
-		return error(u"Unexpected end of file in key '%1'!"_q.arg(key));
-	}
-	if (from > start) {
-		appendValue(start, from - start);
-	}
-
-	if (!skipWhitespaces(++from, end)) {
-		return error(u"Unexpected end of file in key '%1'!"_q.arg(key));
-	}
-	if (*from != ';') {
-		return error(u"';' expected after \"value\" in key '%1'!"_q.arg(key));
-	}
-
-	skipWhitespaces(++from, end);
-
-	if (_callback) {
-		_callback(key, value);
-	} else if (!skipping) {
-		_result.insert(keyIndex, QString::fromUtf8(value));
-	}
-
-	return true;
 }
 
 QByteArray FileParser::ReadFile(const QString &absolutePath, const QString &relativePath) {

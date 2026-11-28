@@ -2,17 +2,21 @@
 import argparse
 from collections import deque
 from contextlib import closing
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
 import re
 import sqlite3
+import subprocess
 import time
 import webbrowser
 
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
+REPO = ROOT.parent
+BASE = "f799b4f5261d82b36e64f1984f9527d305ec0f79"
 BUILD = Path(os.environ.get("TELEGRAM_BUILD_LOG_DIR") or ROOT / ".pilot-win64")
 T3 = Path(os.environ.get("T3CODE_HOME") or (Path.home() / ".t3")) / "userdata"
 THREADS = tuple(value.strip() for value in (
@@ -107,6 +111,35 @@ class BuildProgress:
         return rows
 
 
+def git_output(*args):
+    return subprocess.check_output(
+        ["git", "-C", str(REPO), *args], stderr=subprocess.DEVNULL,
+        timeout=8, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+@lru_cache(maxsize=1)
+def touched_at(commit):
+    paths = git_output("diff", "--name-only", "-z", "--no-renames",
+                       "--diff-filter=MDT", BASE, commit, "--", "Telegram/SourceFiles/")
+    count = 0
+    for path in paths.split(b"\0"):
+        parts = path.split(b"/")
+        stem, dot, ext = parts[-1].rpartition(b".")
+        if dot and ext in (b"cpp", b"cc", b"c", b"mm", b"m"):
+            if not ({b"test", b"tests"} & set(parts[:-1]) or
+                    stem.startswith(b"test_") or stem.endswith(b"_tests")):
+                count += 1
+    return count
+
+
+def published_coverage():
+    try:
+        commit = git_output("rev-parse", "--verify", "refs/remotes/origin/rust").strip().decode("ascii")
+        return touched_at(commit)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
 def progress():
     report = (ROOT / "MIGRATION_PROGRESS.md").read_text(encoding="utf-8-sig")
     sections = dict(re.findall(r"^##[ 	]+([^\n]+)\n(.*?)(?=^#{1,2}[ 	]|\Z)",
@@ -134,6 +167,7 @@ def progress():
         match = re.match(r"[\d\s\u202f\xa0]+", value)
         return int("".join(match[0].split())) if match and match[0].strip() else None
     return {"scope": count("Исходная база"),
+            "touched": published_coverage(),
             "verified": count("Полностью заменены и проверены в штатной сборке"),
             "pilot": fields.get("Пилот"),
             "pilotVerified": bool(sections.get("Проверенный пилот") and

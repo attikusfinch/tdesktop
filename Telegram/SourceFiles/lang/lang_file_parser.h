@@ -33,17 +33,7 @@ public:
 private:
 	void parse();
 
-	bool error(const QString &text) {
-		_errorsList.push_back(text);
-		return false;
-	}
-	void warning(const QString &text) {
-		_warningsList.push_back(text);
-	}
-	bool readKeyValue(const char *&from, const char *end);
-
-	mutable QStringList _errorsList, _warningsList;
-	mutable QString _errors, _warnings;
+	QString _errors, _warnings;
 
 	const QByteArray _content;
 	const std::set<ushort> _request;
