@@ -144,6 +144,7 @@ mod user_photos_builder;
 mod user_privacy;
 mod voice_codec;
 mod voice_record_bar;
+mod voice_transcription;
 mod wallpaper;
 mod wallpaper_gallery;
 mod wallpaper_preview;
