@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "data/data_message_reactions.h"
 
+#include "data/data_message_reactions_rust.h"
+
 #include "api/api_global_privacy.h"
 #include "apiwrap.h"
 #include "base/call_delayed.h"
@@ -116,6 +118,87 @@ constexpr auto kPaidAccumulatePeriod = 5 * crl::time(1000) + 500;
 	return session->premium()
 		? config->get<int>("reactions_user_max_premium", 3)
 		: config->get<int>("reactions_user_max_default", 1);
+}
+
+namespace ReactionsRust = MessageReactionsRust;
+
+struct ReactionCountBatch {
+	ReactionCountBatch(
+		const std::vector<MessageReaction> &current,
+		const QVector<MTPReactionCount> &incoming);
+
+	std::vector<ReactionId> ids;
+	std::vector<ReactionsRust::Count> current;
+	std::vector<ReactionsRust::Count> incoming;
+};
+
+ReactionCountBatch::ReactionCountBatch(
+		const std::vector<MessageReaction> &current,
+		const QVector<MTPReactionCount> &incoming) {
+	auto indices = base::flat_map<ReactionId, std::size_t>();
+	const auto index = [&](const ReactionId &id) {
+		const auto [i, inserted] = indices.emplace(id, ids.size());
+		if (inserted) {
+			ids.push_back(id);
+		}
+		return i->second;
+	};
+	this->current.reserve(current.size() + incoming.size());
+	for (const auto &entry : current) {
+		this->current.push_back({
+			.id = index(entry.id),
+			.count = entry.count,
+			.order = 0,
+			.my = entry.my,
+			.present = 0,
+		});
+	}
+	this->incoming.reserve(incoming.size());
+	for (const auto &entry : incoming) {
+		const auto &data = entry.data();
+		const auto chosen = data.vchosen_order();
+		this->incoming.push_back({
+			.id = index(ReactionFromMTP(data.vreaction())),
+			.count = data.vcount().v,
+			.order = chosen ? chosen->v : 0,
+			.my = chosen.has_value(),
+			.present = 0,
+		});
+	}
+}
+
+[[nodiscard]] std::vector<ReactionsRust::Recent> PackRecent(
+		const std::vector<RecentReaction> &list) {
+	auto result = std::vector<ReactionsRust::Recent>();
+	result.reserve(list.size());
+	for (const auto &entry : list) {
+		result.push_back({
+			.peer = entry.peer->id.value,
+			.my = entry.my,
+			.big = entry.big,
+		});
+	}
+	return result;
+}
+
+int FilterRecent(
+		std::vector<RecentReaction> &list,
+		PeerId peer,
+		bool mine) {
+	const auto packed = PackRecent(list);
+	auto remove = std::vector<std::uint8_t>(packed.size());
+	const auto removed = ReactionsRust::td_message_reactions_filter_recent(
+		packed.data(),
+		packed.size(),
+		peer.value,
+		mine,
+		remove.data());
+	if (removed) {
+		list.erase(ranges::remove_if(list, [&](const RecentReaction &entry) {
+			return remove[&entry - list.data()] != 0;
+		}), end(list));
+	}
+	return int(removed);
 }
 
 [[nodiscard]] bool IsMyRecent(
@@ -1929,39 +2012,35 @@ void MessageReactions::add(const ReactionId &id, bool addToRecent) {
 
 	const auto history = _item->history();
 	const auto myLimit = SentReactionsLimit(_item);
-	if (ranges::contains(chosen(), id)) {
+	auto plan = std::vector<ReactionsRust::LocalCount>();
+	plan.reserve(_list.size());
+	for (const auto &entry : _list) {
+		plan.push_back({
+			.count = entry.count,
+			.chosen = entry.my && !entry.id.paid(),
+			.target = entry.id == id,
+			.evict = 0,
+		});
+	}
+	auto addedCount = std::int32_t(0);
+	if (!ReactionsRust::td_message_reactions_plan_add(
+			plan.data(), plan.size(), myLimit, &addedCount)) {
 		return;
 	}
-	auto my = 0;
 	const auto tags = _item->reactionsAreTags();
 	if (tags) {
 		const auto sublist = _item->savedSublist();
 		history->owner().reactions().incrementMyTag(id, sublist);
 	}
 	_list.erase(ranges::remove_if(_list, [&](MessageReaction &one) {
-		if (one.id.paid()) {
-			return false;
-		}
-		const auto removing = one.my && (my == myLimit || ++my == myLimit);
-		if (!removing) {
+		const auto &step = plan[&one - _list.data()];
+		if (!step.evict) {
 			return false;
 		}
 		one.my = false;
-		const auto removed = !--one.count;
-		const auto j = _recent.find(one.id);
-		if (j != end(_recent)) {
-			if (removed) {
-				j->second.clear();
-				_recent.erase(j);
-			} else {
-				j->second.erase(
-					ranges::remove(j->second, true, &RecentReaction::my),
-					end(j->second));
-				if (j->second.empty()) {
-					_recent.erase(j);
-				}
-			}
-		}
+		one.count = step.count;
+		const auto removed = !one.count;
+		removeMyRecent(one.id, removed);
 		if (tags) {
 			const auto sublist = _item->savedSublist();
 			history->owner().reactions().decrementMyTag(one.id, sublist);
@@ -1980,10 +2059,10 @@ void MessageReactions::add(const ReactionId &id, bool addToRecent) {
 	const auto i = ranges::find(_list, id, &MessageReaction::id);
 	if (i != end(_list)) {
 		i->my = true;
-		++i->count;
+		i->count = addedCount;
 		std::rotate(i, i + 1, end(_list));
 	} else {
-		_list.push_back({ .id = id, .count = 1, .my = true });
+		_list.push_back({ .id = id, .count = addedCount, .my = true });
 	}
 	auto &owner = history->owner();
 	owner.reactions().send(_item, addToRecent);
@@ -2007,23 +2086,13 @@ void MessageReactions::remove(const ReactionId &id) {
 	}
 	i->my = false;
 	const auto tags = _item->reactionsAreTags();
-	const auto removed = !--i->count;
+	i->count = ReactionsRust::td_message_reactions_decrement(
+		i->count, 1, false);
+	const auto removed = !i->count;
 	if (removed) {
 		_list.erase(i);
 	}
-	if (j != end(_recent)) {
-		if (removed) {
-			j->second.clear();
-			_recent.erase(j);
-		} else {
-			j->second.erase(
-				ranges::remove(j->second, true, &RecentReaction::my),
-				end(j->second));
-			if (j->second.empty()) {
-				_recent.erase(j);
-			}
-		}
-	}
+	removeMyRecent(id, removed);
 	if (tags) {
 		const auto sublist = _item->savedSublist();
 		history->owner().reactions().decrementMyTag(id, sublist);
@@ -2031,6 +2100,21 @@ void MessageReactions::remove(const ReactionId &id) {
 	auto &owner = history->owner();
 	owner.reactions().send(_item, false);
 	owner.notifyItemDataChange(_item);
+}
+
+void MessageReactions::removeMyRecent(const ReactionId &id, bool removed) {
+	const auto i = _recent.find(id);
+	if (i == end(_recent)) {
+		return;
+	}
+	if (removed) {
+		i->second.clear();
+	} else {
+		FilterRecent(i->second, PeerId(), true);
+	}
+	if (i->second.empty()) {
+		_recent.erase(i);
+	}
 }
 
 bool MessageReactions::removeFromParticipant(
@@ -2043,20 +2127,18 @@ bool MessageReactions::removeFromParticipant(
 		if (i == end(_list)) {
 			return false;
 		}
-		if (i->count <= count) {
+		const auto remaining = ReactionsRust::td_message_reactions_decrement(
+			i->count, count, true);
+		if (!remaining) {
 			_list.erase(i);
 		} else {
-			i->count -= count;
+			i->count = remaining;
 		}
 		return true;
 	};
 	for (auto i = begin(_recent); i != end(_recent);) {
 		auto &list = i->second;
-		const auto was = int(list.size());
-		list.erase(
-			ranges::remove(list, participant, &RecentReaction::peer),
-			end(list));
-		if (const auto removed = was - int(list.size())) {
+		if (const auto removed = FilterRecent(list, participant->id, false)) {
 			changed = true;
 			participantFound = true;
 			decrementReactionCount(i->first, removed);
@@ -2107,27 +2189,13 @@ bool MessageReactions::checkIfChanged(
 		// We'll apply non-stale data from the request response.
 		return false;
 	}
-	auto existing = base::flat_set<ReactionId>();
-	for (const auto &count : list) {
-		const auto changed = count.match([&](const MTPDreactionCount &data) {
-			const auto id = ReactionFromMTP(data.vreaction());
-			const auto nowCount = data.vcount().v;
-			const auto i = ranges::find(_list, id, &MessageReaction::id);
-			const auto wasCount = (i != end(_list)) ? i->count : 0;
-			if (wasCount != nowCount) {
-				return true;
-			}
-			existing.emplace(id);
-			return false;
-		});
-		if (changed) {
-			return true;
-		}
-	}
-	for (const auto &reaction : _list) {
-		if (!existing.contains(reaction.id)) {
-			return true;
-		}
+	const auto batch = ReactionCountBatch(_list, list);
+	if (ReactionsRust::td_message_reactions_counts_changed(
+			batch.current.data(),
+			batch.current.size(),
+			batch.incoming.data(),
+			batch.incoming.size())) {
+		return true;
 	}
 	auto parsed = base::flat_map<ReactionId, std::vector<RecentReaction>>();
 	for (const auto &reaction : recent) {
@@ -2150,11 +2218,14 @@ bool MessageReactions::checkIfChanged(
 	return !ranges::equal(_recent, parsed, [](
 			const auto &a,
 			const auto &b) {
-		return ranges::equal(a.second, b.second, [](
-				const RecentReaction &a,
-				const RecentReaction &b) {
-			return (a.peer == b.peer) && (a.big == b.big) && (a.my == b.my);
-		});
+		if (a.second.size() != b.second.size()) {
+			return false;
+		}
+		// The fork compares group contents in map order and ignores unread.
+		const auto before = PackRecent(a.second);
+		const auto after = PackRecent(b.second);
+		return ReactionsRust::td_message_reactions_same_recent(
+			before.data(), after.data(), before.size()) != 0;
 	});
 }
 
@@ -2168,65 +2239,40 @@ bool MessageReactions::change(
 		// We'll apply non-stale data from the request response.
 		return false;
 	}
-	auto changed = false;
-	auto existing = base::flat_set<ReactionId>();
-	auto order = base::flat_map<ReactionId, int>();
-	for (const auto &count : list) {
-		count.match([&](const MTPDreactionCount &data) {
-			const auto id = ReactionFromMTP(data.vreaction());
-			const auto &chosen = data.vchosen_order();
-			if (!min && chosen) {
-				order[id] = chosen->v;
-			}
-			const auto i = ranges::find(_list, id, &MessageReaction::id);
-			const auto nowCount = data.vcount().v;
-			if (i == end(_list)) {
-				changed = true;
-				_list.push_back({
-					.id = id,
-					.count = nowCount,
-					.my = (!min && chosen)
-				});
-			} else {
-				const auto nowMy = min ? i->my : chosen.has_value();
-				if (i->count != nowCount || i->my != nowMy) {
-					i->count = nowCount;
-					i->my = nowMy;
-					changed = true;
-				}
-			}
-			existing.emplace(id);
-		});
-	}
-	if (!min && !order.empty()) {
-		const auto minimal = std::numeric_limits<int>::min();
-		const auto proj = [&](const MessageReaction &reaction) {
-			return reaction.my ? order[reaction.id] : minimal;
-		};
-		const auto correctOrder = [&] {
-			auto previousOrder = minimal;
-			for (const auto &reaction : _list) {
-				const auto nowOrder = proj(reaction);
-				if (nowOrder < previousOrder) {
-					return false;
-				}
-				previousOrder = nowOrder;
-			}
-			return true;
-		}();
-		if (!correctOrder) {
-			changed = true;
-			ranges::sort(_list, std::less(), proj);
-		}
-	}
-	if (_list.size() != existing.size()) {
+	auto batch = ReactionCountBatch(_list, list);
+	const auto currentSize = batch.current.size();
+	batch.current.resize(currentSize + batch.incoming.size());
+	auto resultSize = std::size_t(0);
+	auto presentSize = std::size_t(0);
+	auto changed = ReactionsRust::td_message_reactions_merge_counts(
+		batch.current.data(),
+		currentSize,
+		batch.incoming.data(),
+		batch.incoming.size(),
+		min,
+		&resultSize,
+		&presentSize) != 0;
+	batch.current.resize(resultSize);
+	const auto order = &ReactionsRust::Count::order;
+	if (!ranges::is_sorted(batch.current, std::less(), order)) {
 		changed = true;
-		for (auto i = begin(_list); i != end(_list);) {
-			if (!existing.contains(i->id)) {
-				i = _list.erase(i);
-			} else {
-				++i;
-			}
+		// Sort before removing stale IDs, as in the native merge.
+		ranges::sort(batch.current, std::less(), order);
+	}
+	if (resultSize != presentSize) {
+		batch.current.erase(
+			ranges::remove(batch.current, false, &ReactionsRust::Count::present),
+			end(batch.current));
+	}
+	if (changed) {
+		_list.clear();
+		_list.reserve(batch.current.size());
+		for (const auto &entry : batch.current) {
+			_list.push_back({
+				.id = batch.ids[entry.id],
+				.count = entry.count,
+				.my = entry.my != 0,
+			});
 		}
 	}
 	auto parsed = base::flat_map<ReactionId, std::vector<RecentReaction>>();

@@ -790,6 +790,7 @@ PRIVATE
     data/data_download_manager.h
     data/data_drafts.cpp
     data/data_drafts.h
+    data/data_drafts_rust.h
     data/data_emoji_statuses.cpp
     data/data_emoji_statuses.h
     data/data_folder.cpp
@@ -829,6 +830,7 @@ PRIVATE
     data/data_message_reaction_id.h
     data/data_message_reactions.cpp
     data/data_message_reactions.h
+    data/data_message_reactions_rust.h
     data/data_msg_id.h
     data/data_peer.cpp
     data/data_peer.h
