@@ -3779,6 +3779,12 @@ auto HtmlWriter::Wrap::pushMessage(
 	const auto isChannel = (dialog.type == DialogType::PrivateChannel)
 		|| (dialog.type == DialogType::PublicChannel);
 	const auto serviceFrom = peers.wrapPeerName(message.fromId);
+	using GiftAction = HtmlRust::GiftAction;
+	const auto formatGiftAction = [](const HtmlRust::GiftActionInput &input) {
+		auto result = QByteArray();
+		HtmlRust::tg_export_html_gift_action(input, &result, WriteHtmlBytes);
+		return result;
+	};
 	const auto serviceText = v::match(message.action.content, [&](
 			const ActionChatCreate &data) {
 		return serviceFrom
@@ -3842,17 +3848,13 @@ auto HtmlWriter::Wrap::pushMessage(
 			+ wrapReplyToLink("this game");
 	}, [&](const ActionPaymentSent &data) {
 		const auto amount = FormatMoneyAmount(data.amount, data.currency);
-		if (data.recurringUsed) {
-			return "You were charged " + amount + " via recurring payment";
-		}
-		auto result = "You have successfully transferred "
-			+ amount
-			+ " for "
-			+ wrapReplyToLink("this invoice");
-		if (data.recurringInit) {
-			result += " and allowed future recurring payments";
-		}
-		return result;
+		return formatGiftAction({
+			.amount = amount,
+			.invoice = data.recurringUsed ? QByteArray() : wrapReplyToLink("this invoice"),
+			.action = GiftAction::PaymentSent,
+			.recurringInit = data.recurringInit,
+			.recurringUsed = data.recurringUsed,
+		});
 	}, [&](const ActionPhoneCall &data) {
 		return QByteArray();
 	}, [&](const ActionScreenshotTaken &data) {
@@ -3980,15 +3982,12 @@ auto HtmlWriter::Wrap::pushMessage(
 			+ SerializeString(data.text)
 			+ "&raquo; button to the bot";
 	}, [&](const ActionGiftPremium &data) {
-		if (!data.days || data.cost.isEmpty()) {
-			return serviceFrom + " sent you a gift.";
-		}
-		return serviceFrom
-			+ " sent you a gift for "
-			+ SerializeString(data.cost)
-			+ ": Telegram Premium for "
-			+ QString::number(data.days).toUtf8()
-			+ " days.";
+		return formatGiftAction({
+			.peer = serviceFrom,
+			.cost = data.cost,
+			.count = data.days,
+			.action = GiftAction::GiftPremium,
+		});
 	}, [&](const ActionTopicCreate &data) {
 		return serviceFrom
 			+ " created topic &laquo;"
@@ -4019,38 +4018,24 @@ auto HtmlWriter::Wrap::pushMessage(
 					+ " for this chat")
 				: " set a new background for this chat");
 	}, [&](const ActionGiftCode &data) {
-		return data.unclaimed
-			? ("This is an unclaimed Telegram Premium for "
-				+ NumberToString(data.days)
-				+ (data.days > 1 ? " days" : " day")
-				+ " prize in a giveaway organized by a channel.")
-			: data.viaGiveaway
-			? ("You won a Telegram Premium for "
-				+ NumberToString(data.days)
-				+ (data.days > 1 ? " days" : " day")
-				+ " prize in a giveaway organized by a channel.")
-			: ("You've received a Telegram Premium for "
-				+ NumberToString(data.days)
-				+ (data.days > 1 ? " days" : " day")
-				+ " gift from a channel.");
-	}, [&](const ActionGiveawayLaunch &data) {
-		return serviceFrom + " just started a giveaway "
-			"of Telegram Premium subscriptions to its followers.";
+		return formatGiftAction({
+			.count = data.days,
+			.action = GiftAction::GiftCode,
+			.unclaimed = data.unclaimed,
+			.viaGiveaway = data.viaGiveaway,
+		});
+	}, [&](const ActionGiveawayLaunch &) {
+		return formatGiftAction({
+			.peer = serviceFrom,
+			.action = GiftAction::GiveawayLaunch,
+		});
 	}, [&](const ActionGiveawayResults &data) {
-		return !data.winners
-			? "No winners of the giveaway could be selected."
-			: (data.credits && data.unclaimed)
-			? "Some winners of the giveaway were randomly selected by "
-				"Telegram and received their prize."
-			: (!data.credits && data.unclaimed)
-			? "Some winners of the giveaway were randomly selected by "
-				"Telegram and received private messages with giftcodes."
-			: (data.credits && !data.unclaimed)
-			? NumberToString(data.winners) + " of the giveaway was randomly "
-				"selected by Telegram and received their prize."
-			: NumberToString(data.winners) + " of the giveaway was randomly "
-				"selected by Telegram and received private messages with "
-				"giftcodes.";
+		return formatGiftAction({
+			.count = data.winners,
+			.action = GiftAction::GiveawayResults,
+			.unclaimed = (data.unclaimed != 0),
+			.credits = data.credits,
+		});
 	}, [&](const ActionBoostApply &data) {
 		return serviceFrom
 			+ " boosted the group "
@@ -4058,26 +4043,31 @@ auto HtmlWriter::Wrap::pushMessage(
 			+ (data.boosts > 1 ? " times" : " time");
 	}, [&](const ActionPaymentRefunded &data) {
 		const auto amount = FormatMoneyAmount(data.amount, data.currency);
-		auto result = peers.wrapPeerName(data.peerId)
-			+ " refunded back "
-			+ amount;
-		return result;
+		const auto peer = peers.wrapPeerName(data.peerId);
+		return formatGiftAction({
+			.peer = peer,
+			.amount = amount,
+			.action = GiftAction::PaymentRefunded,
+		});
 	}, [&](const ActionGiftCredits &data) {
-		if (!data.amount || data.cost.isEmpty()) {
-			return serviceFrom + " sent you a gift.";
-		}
-		return serviceFrom
-			+ " sent you a gift for "
-			+ SerializeString(data.cost)
-			+ ": "
-			+ QString::number(data.amount.value()).toUtf8()
-			+ (data.amount.ton() ? " TON." : " Telegram Stars.");
+		const auto amount = (!data.amount || data.cost.isEmpty())
+			? QByteArray()
+			: QString::number(data.amount.value()).toUtf8();
+		return formatGiftAction({
+			.peer = serviceFrom,
+			.amount = amount,
+			.cost = data.cost,
+			.action = GiftAction::GiftCredits,
+			.ton = data.amount.ton(),
+		});
 	}, [&](const ActionPrizeStars &data) {
-		return "You won a prize in a giveaway organized by "
-			+ peers.wrapPeerName(data.peerId)
-			+ ".\n Your prize is "
-			+ QString::number(data.amount).toUtf8()
-			+ " Telegram Stars.";
+		const auto peer = peers.wrapPeerName(data.peerId);
+		const auto amount = QString::number(data.amount).toUtf8();
+		return formatGiftAction({
+			.peer = peer,
+			.amount = amount,
+			.action = GiftAction::PrizeStars,
+		});
 	}, [&](const ActionStarGift &data) {
 		if (data.offer) {
 			const auto other = message.out ? dialog.peerId : message.fromId;
@@ -5525,6 +5515,94 @@ Result HtmlWriter::writeUserpicsStart(const Data::UserpicsInfo &data) {
 	return Result::Success();
 }
 
+namespace {
+
+struct ProfileMediaRow {
+	QByteArray path;
+	QByteArray size;
+	QByteArray expires;
+
+	HtmlRust::ProfileMediaInput prepare(
+			const Data::File &file,
+			HtmlRust::ProfileMediaKind kind,
+			TimeId expiration = 0) {
+		using SkipReason = Data::File::SkipReason;
+		using Reason = HtmlRust::ProfileMediaSkipReason;
+		Assert(!file.relativePath.isEmpty()
+			|| file.skipReason != SkipReason::None);
+		expires = (expiration > 0)
+			? Data::FormatDateTime(expiration)
+			: QByteArray();
+		const auto reason = [&] {
+			switch (file.skipReason) {
+			case SkipReason::None: return Reason::None;
+			case SkipReason::Unavailable: return Reason::Unavailable;
+			case SkipReason::FileType: return Reason::FileType;
+			case SkipReason::FileSize: return Reason::FileSize;
+			}
+			switch (kind) {
+			case HtmlRust::ProfileMediaKind::Photo:
+				Unexpected("Skip reason while writing photo path.");
+			case HtmlRust::ProfileMediaKind::Story:
+				Unexpected("Skip reason while writing story path.");
+			case HtmlRust::ProfileMediaKind::Music:
+				Unexpected("Skip reason while writing profile music path.");
+			}
+			Unexpected("Profile media kind.");
+		}();
+		size = (reason == Reason::None)
+			? Data::FormatFileSize(file.size)
+			: QByteArray();
+		path = file.relativePath.toUtf8();
+		return {
+			.path = path,
+			.size = size,
+			.expires = (expiration > 0)
+				? HtmlRust::Bytes(expires)
+				: HtmlRust::Bytes(),
+			.title = {},
+			.filename = {},
+			.performer = {},
+			.skipReason = reason,
+			.pinned = false,
+		};
+	}
+};
+
+QByteArray ProfileMediaBytes(HtmlRust::Bytes value) {
+	return QByteArray(value.data, qsizetype(value.size));
+}
+
+QByteArrayList ProfileMediaDetails(const HtmlRust::ProfileMediaEntry &entry) {
+	auto result = QByteArrayList();
+	for (auto i = std::size_t(0); i != entry.detailCount; ++i) {
+		result.append(ProfileMediaBytes(entry.details[i]));
+	}
+	return result;
+}
+
+template <typename Read, typename Write>
+void WriteProfileMediaRows(
+		HtmlRust::ProfileMediaKind kind,
+		std::size_t count,
+		Read read,
+		Write write) {
+	auto context = std::pair(&read, &write);
+	using Context = decltype(context);
+	HtmlRust::tg_export_html_profile_media_entries(
+		kind,
+		count,
+		&context,
+		[](void *context, std::size_t index, HtmlRust::ProfileMediaInput *row) {
+			return (*static_cast<Context*>(context)->first)(index, *row);
+		},
+		[](void *context, std::size_t index, const HtmlRust::ProfileMediaEntry *row) {
+			(*static_cast<Context*>(context)->second)(index, *row);
+		});
+}
+
+} // namespace
+
 Result HtmlWriter::writeUserpicsSlice(const Data::UserpicsSlice &data) {
 	Expects(_userpics != nullptr);
 	Expects(!data.list.empty());
@@ -5535,38 +5613,31 @@ Result HtmlWriter::writeUserpicsSlice(const Data::UserpicsSlice &data) {
 	}
 
 	auto block = QByteArray();
-	for (const auto &userpic : data.list) {
-		auto data = UserpicData{ _selfColorIndex, kEntryUserpicSize };
-		using SkipReason = Data::File::SkipReason;
-		const auto &file = userpic.image.file;
-		Assert(!file.relativePath.isEmpty()
-			|| file.skipReason != SkipReason::None);
-		const auto status = [&]() -> Data::Utf8String {
-			switch (file.skipReason) {
-			case SkipReason::Unavailable:
-				return "(Photo unavailable, please try again later)";
-			case SkipReason::FileSize:
-				return "(Photo exceeds maximum size. "
-					"Change data exporting settings to download.)";
-			case SkipReason::FileType:
-				return "(Photo not included. "
-					"Change data exporting settings to download.)";
-			case SkipReason::None: return Data::FormatFileSize(file.size);
-			}
-			Unexpected("Skip reason while writing photo path.");
-		}();
-		const auto &path = userpic.image.file.relativePath;
-		data.imageLink = WriteUserpicThumb(_settings.path, path, data);
-		data.firstName = path.toUtf8();
-		block.append(_userpics->pushListEntry(
-			data,
-			(path.isEmpty() ? QString("Photo unavailable") : path).toUtf8(),
-			status,
-			(userpic.date > 0
-				? Data::FormatDateTime(userpic.date)
-				: QByteArray()),
-			path));
-	}
+	auto row = ProfileMediaRow();
+	WriteProfileMediaRows(
+		HtmlRust::ProfileMediaKind::Photo,
+		data.list.size(),
+		[&](std::size_t index, HtmlRust::ProfileMediaInput &input) {
+			input = row.prepare(
+				data.list[index].image.file,
+				HtmlRust::ProfileMediaKind::Photo);
+			return true;
+		},
+		[&](std::size_t index, const HtmlRust::ProfileMediaEntry &entry) {
+			const auto &userpic = data.list[index];
+			const auto &path = userpic.image.file.relativePath;
+			auto data = UserpicData{ _selfColorIndex, kEntryUserpicSize };
+			data.imageLink = WriteUserpicThumb(_settings.path, path, data);
+			data.firstName = ProfileMediaBytes(entry.path);
+			block.append(_userpics->pushListEntry(
+				data,
+				ProfileMediaBytes(entry.name),
+				ProfileMediaBytes(entry.details[0]),
+				(userpic.date > 0
+					? Data::FormatDateTime(userpic.date)
+					: QByteArray()),
+				path));
+		});
 	return _userpics->writeBlock(block);
 }
 
@@ -5621,54 +5692,43 @@ Result HtmlWriter::writeStoriesSlice(const Data::StoriesSlice &data) {
 		return Result::Success();
 	}
 	auto block = QByteArray();
-	for (const auto &story : data.list) {
-		auto data = StoryData{};
-		using SkipReason = Data::File::SkipReason;
-		const auto &file = story.file();
-		Assert(!file.relativePath.isEmpty()
-			|| file.skipReason != SkipReason::None);
-		auto status = QByteArrayList();
-		if (story.pinned) {
-			status.append("Saved to Profile");
-		}
-		if (story.expires > 0) {
-			status.append("Expiring: " + Data::FormatDateTime(story.expires));
-		}
-		status.append([&]() -> Data::Utf8String {
-			switch (file.skipReason) {
-			case SkipReason::Unavailable:
-				return "(Story unavailable, please try again later)";
-			case SkipReason::FileSize:
-				return "(Story exceeds maximum size. "
-					"Change data exporting settings to download.)";
-			case SkipReason::FileType:
-				return "(Story not included. "
-					"Change data exporting settings to download.)";
-			case SkipReason::None: return Data::FormatFileSize(file.size);
-			}
-			Unexpected("Skip reason while writing story path.");
-		}());
-		const auto &path = story.file().relativePath;
-		const auto &image = story.thumb().file.relativePath.isEmpty()
-			? story.file().relativePath
-			: story.thumb().file.relativePath;
-		data.imageLink = Data::WriteImageThumb(
-			_settings.path,
-			image,
-			kStoryThumbWidth * 2,
-			kStoryThumbHeight * 2);
-		const auto info = (story.date > 0)
-			? Data::FormatDateTime(story.date)
-			: QByteArray();
-		block.append(_stories->pushStoriesListEntry(
-			data,
-			(path.isEmpty() ? QString("Story unavailable") : path).toUtf8(),
-			status,
-			info,
-			story.caption,
-			_environment.internalLinksDomain,
-			path));
-	}
+	auto row = ProfileMediaRow();
+	WriteProfileMediaRows(
+		HtmlRust::ProfileMediaKind::Story,
+		data.list.size(),
+		[&](std::size_t index, HtmlRust::ProfileMediaInput &input) {
+			const auto &story = data.list[index];
+			input = row.prepare(
+				story.file(),
+				HtmlRust::ProfileMediaKind::Story,
+				story.expires);
+			input.pinned = story.pinned;
+			return true;
+		},
+		[&](std::size_t index, const HtmlRust::ProfileMediaEntry &entry) {
+			const auto &story = data.list[index];
+			const auto &path = story.file().relativePath;
+			const auto &image = story.thumb().file.relativePath.isEmpty()
+				? path
+				: story.thumb().file.relativePath;
+			auto data = StoryData{};
+			data.imageLink = Data::WriteImageThumb(
+				_settings.path,
+				image,
+				kStoryThumbWidth * 2,
+				kStoryThumbHeight * 2);
+			const auto info = (story.date > 0)
+				? Data::FormatDateTime(story.date)
+				: QByteArray();
+			block.append(_stories->pushStoriesListEntry(
+				data,
+				ProfileMediaBytes(entry.name),
+				ProfileMediaDetails(entry),
+				info,
+				story.caption,
+				_environment.internalLinksDomain,
+				path));
+		});
 	return _stories->writeBlock(block);
 }
 
@@ -5709,53 +5769,40 @@ Result HtmlWriter::writeProfileMusicSlice(const Data::ProfileMusicSlice &data) {
 		return Result::Success();
 	}
 	auto block = QByteArray();
-	for (const auto &message : data.list) {
-		if (!v::is<Data::Document>(message.media.content)) {
-			continue;
-		}
-		const auto &doc = v::get<Data::Document>(message.media.content);
-		if (!doc.isAudioFile) {
-			continue;
-		}
-		using SkipReason = Data::File::SkipReason;
-		const auto &file = doc.file;
-		Assert(!file.relativePath.isEmpty()
-			|| file.skipReason != SkipReason::None);
-		auto status = QByteArrayList();
-		status.append([&]() -> Data::Utf8String {
-			switch (file.skipReason) {
-			case SkipReason::Unavailable:
-				return "(File unavailable, please try again later)";
-			case SkipReason::FileSize:
-				return "(File exceeds maximum size. "
-					"Change data exporting settings to download.)";
-			case SkipReason::FileType:
-				return "(File not included. "
-					"Change data exporting settings to download.)";
-			case SkipReason::None: return Data::FormatFileSize(file.size);
+	auto row = ProfileMediaRow();
+	WriteProfileMediaRows(
+		HtmlRust::ProfileMediaKind::Music,
+		data.list.size(),
+		[&](std::size_t index, HtmlRust::ProfileMediaInput &input) {
+			const auto &content = data.list[index].media.content;
+			if (!v::is<Data::Document>(content)) {
+				return false;
 			}
-			Unexpected("Skip reason while writing profile music path.");
-		}());
-		const auto &path = file.relativePath;
-		const auto title = !doc.songTitle.isEmpty()
-			? doc.songTitle
-			: !doc.name.isEmpty()
-			? doc.name
-			: Data::Utf8String("Unknown Track");
-		const auto performer = !doc.songPerformer.isEmpty()
-			? doc.songPerformer
-			: Data::Utf8String("Unknown Artist");
-		const auto info = performer + " - " + title;
-		const auto duration = doc.duration > 0
-			? Data::FormatDuration(doc.duration)
-			: QByteArray();
-		block.append(_profileMusic->pushAudioEntry(
-			(path.isEmpty() ? QString("File unavailable") : path).toUtf8(),
-			info,
-			status,
-			duration,
-			path));
-	}
+			const auto &doc = v::get<Data::Document>(content);
+			if (!doc.isAudioFile) {
+				return false;
+			}
+			input = row.prepare(
+				doc.file,
+				HtmlRust::ProfileMediaKind::Music);
+			input.title = doc.songTitle;
+			input.filename = doc.name;
+			input.performer = doc.songPerformer;
+			return true;
+		},
+		[&](std::size_t index, const HtmlRust::ProfileMediaEntry &entry) {
+			const auto &content = data.list[index].media.content;
+			const auto &doc = v::get<Data::Document>(content);
+			const auto duration = doc.duration > 0
+				? Data::FormatDuration(doc.duration)
+				: QByteArray();
+			block.append(_profileMusic->pushAudioEntry(
+				ProfileMediaBytes(entry.name),
+				ProfileMediaBytes(entry.info),
+				ProfileMediaDetails(entry),
+				duration,
+				doc.file.relativePath));
+		});
 	return _profileMusic->writeBlock(block);
 }
 

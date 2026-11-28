@@ -338,6 +338,64 @@ struct ContactEntry {
 	Bytes tooltip;
 };
 
+enum class GiftAction : std::uint8_t {
+	PaymentSent,
+	PaymentRefunded,
+	GiftPremium,
+	GiftCredits,
+	GiftCode,
+	GiveawayLaunch,
+	GiveawayResults,
+	PrizeStars,
+};
+
+struct GiftActionInput {
+	Bytes peer;
+	Bytes amount;
+	Bytes cost;
+	Bytes invoice;
+	std::int32_t count = 0;
+	GiftAction action;
+	bool recurringInit = false;
+	bool recurringUsed = false;
+	bool unclaimed = false;
+	bool viaGiveaway = false;
+	bool credits = false;
+	bool ton = false;
+};
+
+enum class ProfileMediaKind : std::uint32_t {
+	Photo = 0,
+	Story = 1,
+	Music = 2,
+};
+
+enum class ProfileMediaSkipReason : std::uint32_t {
+	None = 0,
+	Unavailable = 1,
+	FileType = 2,
+	FileSize = 3,
+};
+
+struct ProfileMediaInput {
+	Bytes path;
+	Bytes size;
+	Bytes expires;
+	Bytes title;
+	Bytes filename;
+	Bytes performer;
+	ProfileMediaSkipReason skipReason;
+	bool pinned;
+};
+
+struct ProfileMediaEntry {
+	Bytes path;
+	Bytes name;
+	Bytes info;
+	const Bytes *details;
+	std::size_t detailCount;
+};
+
 using Write = void (*)(void *, const char *, std::size_t);
 
 // All buffers are borrowed for the duration of the call. The sink consumes
@@ -445,6 +503,18 @@ void tg_export_html_frequent_contact_entries(
 	ContactCategory category,
 	void *context,
 	void (*write)(void *, std::size_t, const ContactEntry *));
+
+void tg_export_html_gift_action(
+	const GiftActionInput &input,
+	void *context,
+	Write write);
+
+void tg_export_html_profile_media_entries(
+	ProfileMediaKind kind,
+	std::size_t count,
+	void *context,
+	bool (*read)(void *, std::size_t, ProfileMediaInput *),
+	void (*write)(void *, std::size_t, const ProfileMediaEntry *));
 
 void tg_export_html_escape(
 	Bytes value, bool linkify, void *context, Write write);
