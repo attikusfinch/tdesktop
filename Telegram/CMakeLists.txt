@@ -631,6 +631,7 @@ PRIVATE
     chat_helpers/stickers_list_footer_bridge.h
     chat_helpers/stickers_list_widget.cpp
     chat_helpers/stickers_list_widget.h
+    chat_helpers/sticker_grid_bridge.h
     chat_helpers/stickers_lottie.cpp
     chat_helpers/stickers_lottie.h
     chat_helpers/tabbed_panel.cpp

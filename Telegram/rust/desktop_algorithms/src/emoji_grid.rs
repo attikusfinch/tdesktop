@@ -125,3 +125,29 @@ pub extern "C" fn td_emoji_grid_emoji_hit(
         -1
     }
 }
+
+#[repr(C)]
+pub struct Range {
+    from: i32,
+    till: i32,
+}
+
+#[no_mangle]
+pub extern "C" fn td_picker_grid_range(
+    top: i32,
+    bottom: i32,
+    size: i32,
+    count: i32,
+    reverse: bool,
+) -> Range {
+    let from = (top / size).clamp(0, count);
+    let till = ((bottom + size - 1) / size).clamp(0, count);
+    if reverse {
+        Range {
+            from: count - till,
+            till: count - from,
+        }
+    } else {
+        Range { from, till }
+    }
+}
