@@ -150,16 +150,126 @@ pub extern "C" fn tdesktop_editor_shape_bubble(
     }
 }
 
-#[no_mangle]
-pub extern "C" fn tdesktop_editor_shape_arrow_aspect(width: f64, stroke: f64, bend: f64) -> f64 {
-    let middle = bend.abs() * MAX_BEND_RATIO * width;
-    let padding = head_side(width, stroke) * 0.75 + stroke;
-    2.0 * (middle + padding) / width
+#[repr(u8)]
+pub enum DragAction {
+    Wait,
+    Bend,
+    Stretch,
+    Delegate,
 }
 
 #[no_mangle]
-pub extern "C" fn tdesktop_editor_shape_arrow_bend(width: f64, center_y: f64, y: f64) -> f64 {
-    (y - center_y) / (MAX_BEND_RATIO * width)
+pub extern "C" fn tdesktop_editor_shape_direction(flipped: bool) -> f64 {
+    if flipped {
+        -1.0
+    } else {
+        1.0
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn tdesktop_editor_shape_clamp_bend(bend: f64) -> f64 {
+    bend.clamp(-1.0, 1.0)
+}
+
+#[no_mangle]
+pub extern "C" fn tdesktop_editor_shape_frame_height(
+    arrow: bool,
+    height: f64,
+    current_height: f64,
+) -> f64 {
+    if arrow {
+        current_height
+    } else {
+        height
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn tdesktop_editor_shape_below_minimum(draft: bool, fits: bool) -> bool {
+    draft && !fits
+}
+
+#[no_mangle]
+pub extern "C" fn tdesktop_editor_shape_frame_aspect(
+    width: f64,
+    height: f64,
+    aspect: &mut f64,
+) -> bool {
+    if width > 0.0 {
+        *aspect = height / width;
+        true
+    } else {
+        false
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn tdesktop_editor_shape_arrow_aspect(
+    arrow: bool,
+    width: f64,
+    stroke: f64,
+    bend: f64,
+    aspect: &mut f64,
+) -> bool {
+    if !arrow || width <= 0.0 {
+        return false;
+    }
+    let middle = bend.abs() * MAX_BEND_RATIO * width;
+    let padding = head_side(width, stroke) * 0.75 + stroke;
+    *aspect = 2.0 * (middle + padding) / width;
+    true
+}
+
+#[no_mangle]
+pub extern "C" fn tdesktop_editor_shape_arrow_bend(
+    width: f64,
+    center_y: f64,
+    y: f64,
+    bend: &mut f64,
+) -> bool {
+    let limit = MAX_BEND_RATIO * width;
+    if limit <= 0.0 {
+        return false;
+    }
+    *bend = (y - center_y) / limit;
+    true
+}
+
+#[no_mangle]
+pub extern "C" fn tdesktop_editor_shape_bend_handle_enabled(arrow: bool, selected: bool) -> bool {
+    arrow && selected
+}
+
+#[no_mangle]
+pub extern "C" fn tdesktop_editor_shape_drag_action(
+    threshold_passed: bool,
+    bend_dragging: bool,
+    handling: bool,
+    shift: bool,
+    control: bool,
+) -> DragAction {
+    if !threshold_passed {
+        DragAction::Wait
+    } else if bend_dragging {
+        DragAction::Bend
+    } else if handling && !shift && control {
+        DragAction::Stretch
+    } else {
+        DragAction::Delegate
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn tdesktop_editor_shape_drag_size(
+    arrow: bool,
+    position: Point,
+    current_height: f64,
+) -> Point {
+    Point {
+        x: (2.0 * position.x).abs(),
+        y: tdesktop_editor_shape_frame_height(arrow, (2.0 * position.y).abs(), current_height),
+    }
 }
 
 #[no_mangle]

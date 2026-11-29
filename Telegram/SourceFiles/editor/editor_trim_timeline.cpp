@@ -27,11 +27,7 @@ namespace {
 
 constexpr auto kZoomStep = 1.2;
 constexpr auto kCompactHandleSpans = 3;
-constexpr auto kEdgeScrollFrame = crl::time(16);
-constexpr auto kEdgeScrollSpeed = 9.; // Per second per pixel of overshoot.
-constexpr auto kEdgeScrollMaxSpeed = 3.; // Strip widths per second.
 constexpr auto kScrollIndicatorOpacity = 0.5;
-constexpr auto kScrollIndicatorFadeZoom = 0.25;
 constexpr auto kOverviewTrackOpacity = 0.18;
 constexpr auto kHintBgOpacityBoost = 1.6;
 constexpr auto kHintDuration = crl::time(150);
@@ -433,17 +429,17 @@ void TrimTimeline::applyDurationText(const QString &text) {
 }
 
 float64 TrimTimeline::visibleSpan() const {
-	return _duration / _zoom;
+	return TrimRust::tdesktop_editor_trim_visible_span(_duration, _zoom);
 }
 
 crl::time TrimTimeline::visibleFrom() const {
-	return crl::time(base::SafeRound(_visibleFrom));
+	return TrimRust::tdesktop_editor_trim_visible_from(_visibleFrom);
 }
 
 crl::time TrimTimeline::visibleTill() const {
-	return std::min(
-		crl::time(base::SafeRound(_visibleFrom + visibleSpan())),
-		_duration);
+	return TrimRust::tdesktop_editor_trim_visible_till(
+		_duration,
+		{ _zoom, _visibleFrom });
 }
 
 crl::time TrimTimeline::timeAt(int x) const {
@@ -552,13 +548,9 @@ bool TrimTimeline::scrollBy(float64 pixels) {
 
 void TrimTimeline::updateEdgeScroll(QPoint position) {
 	const auto strip = stripRect();
-	const auto x = position.x();
-	const auto right = rect::right(strip);
-	_edgeOvershoot = (x < strip.x())
-		? (x - strip.x())
-		: (x > right)
-		? (x - right)
-		: 0;
+	_edgeOvershoot = TrimRust::tdesktop_editor_trim_edge_overshoot(
+		position.x() - strip.x(),
+		strip.width());
 	const auto active = _edgeOvershoot
 		&& (_zoom > 1.)
 		&& grabMovesSelection();
@@ -571,20 +563,15 @@ void TrimTimeline::updateEdgeScroll(QPoint position) {
 }
 
 bool TrimTimeline::edgeScrollStep(crl::time now) {
-	const auto dt = std::min(now - _edgeScrollLast, kEdgeScrollFrame);
+	const auto elapsed = now - _edgeScrollLast;
 	_edgeScrollLast = now;
-	if (dt <= 0) {
+	if (elapsed <= 0) {
 		return true;
 	}
-	const auto strip = stripRect();
-	const auto seconds = dt / 1000.;
-	const auto limit = std::max(
-		strip.width() * kEdgeScrollMaxSpeed * seconds,
-		1.);
-	const auto pixels = std::clamp(
-		_edgeOvershoot * kEdgeScrollSpeed * seconds,
-		-limit,
-		limit);
+	const auto pixels = TrimRust::tdesktop_editor_trim_edge_pixels(
+		elapsed,
+		stripRect().width(),
+		_edgeOvershoot);
 	return !grabClamped(pixels > 0.) && scrollBy(pixels);
 }
 
@@ -602,12 +589,17 @@ void TrimTimeline::visibleRangeChanged() {
 }
 
 bool TrimTimeline::selectionHiddenLeft() const {
-	return (_zoom > 1.) && (xAt(_till) <= stripRect().x());
+	return TrimRust::tdesktop_editor_trim_selection_hidden(
+		{ _duration, { _zoom, _visibleFrom }, stripRect().width() },
+		_till,
+		true);
 }
 
 bool TrimTimeline::selectionHiddenRight() const {
-	const auto strip = stripRect();
-	return (_zoom > 1.) && (xAt(_from) >= rect::right(strip));
+	return TrimRust::tdesktop_editor_trim_selection_hidden(
+		{ _duration, { _zoom, _visibleFrom }, stripRect().width() },
+		_from,
+		false);
 }
 
 QRect TrimTimeline::hintRect(bool left) const {
@@ -1017,14 +1009,14 @@ void TrimTimeline::paintSelection(QPainter &p, const QRect &strip) {
 }
 
 void TrimTimeline::paintOverview(QPainter &p, const QRect &strip) {
-	const auto shown = std::clamp(
-		(_zoom - 1.) / kScrollIndicatorFadeZoom,
-		0.,
-		1.);
+	const auto overview = TrimRust::tdesktop_editor_trim_overview(
+		{ _duration, { _zoom, _visibleFrom }, strip.width() },
+		strip.x(),
+		int(st::videoTimelineScrollMinWidth));
+	const auto shown = overview.shown;
 	if (shown <= 0.) {
 		return;
 	}
-	const auto span = visibleSpan();
 	const auto height = st::videoTimelineScrollHeight;
 	const auto bottom = rect::bottom(strip);
 	const auto skip = st::videoTimelineScrollSkip;
@@ -1042,19 +1034,13 @@ void TrimTimeline::paintOverview(QPainter &p, const QRect &strip) {
 		radius,
 		radius);
 
-	const auto minWidth = std::min(
-		int(st::videoTimelineScrollMinWidth),
-		strip.width());
-	const auto width = std::clamp(
-		strip.width() * span / _duration,
-		float64(minWidth),
-		float64(strip.width()));
-	const auto ratio = _visibleFrom / std::max(_duration - span, 1.);
-	const auto left = strip.x() + (strip.width() - width) * ratio;
 	auto thumb = st::videoTimelineFg->c;
 	thumb.setAlphaF(thumb.alphaF() * kScrollIndicatorOpacity * shown);
 	p.setBrush(thumb);
-	p.drawRoundedRect(QRectF(left, top, width, height), radius, radius);
+	p.drawRoundedRect(
+		QRectF(overview.left, top, overview.width, height),
+		radius,
+		radius);
 
 	if (_trimOnly && _from == 0 && _till == _duration) {
 		return;

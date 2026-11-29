@@ -53,14 +53,48 @@ extern "C" Bubble tdesktop_editor_shape_bubble(
 	float64 width,
 	float64 height,
 	float64 direction);
-extern "C" float64 tdesktop_editor_shape_arrow_aspect(
+enum class DragAction : uint8 {
+	Wait,
+	Bend,
+	Stretch,
+	Delegate,
+};
+
+extern "C" float64 tdesktop_editor_shape_direction(bool flipped);
+extern "C" float64 tdesktop_editor_shape_clamp_bend(float64 bend);
+extern "C" float64 tdesktop_editor_shape_frame_height(
+	bool arrow,
+	float64 height,
+	float64 currentHeight);
+extern "C" bool tdesktop_editor_shape_below_minimum(bool draft, bool fits);
+extern "C" bool tdesktop_editor_shape_frame_aspect(
+	float64 width,
+	float64 height,
+	float64 *aspect);
+extern "C" bool tdesktop_editor_shape_arrow_aspect(
+	bool arrow,
 	float64 width,
 	float64 stroke,
-	float64 bend);
-extern "C" float64 tdesktop_editor_shape_arrow_bend(
+	float64 bend,
+	float64 *aspect);
+extern "C" bool tdesktop_editor_shape_arrow_bend(
 	float64 width,
 	float64 centerY,
-	float64 y);
+	float64 y,
+	float64 *bend);
+extern "C" bool tdesktop_editor_shape_bend_handle_enabled(
+	bool arrow,
+	bool selected);
+extern "C" DragAction tdesktop_editor_shape_drag_action(
+	bool thresholdPassed,
+	bool bendDragging,
+	bool handling,
+	bool shift,
+	bool control);
+extern "C" Point tdesktop_editor_shape_drag_size(
+	bool arrow,
+	Point position,
+	float64 currentHeight);
 extern "C" Arrow tdesktop_editor_shape_arrow(
 	Point center,
 	float64 width,

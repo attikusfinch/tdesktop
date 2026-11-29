@@ -33,6 +33,12 @@ struct Projection {
 	std::int32_t width;
 };
 
+struct Overview {
+	double shown;
+	double left;
+	double width;
+};
+
 enum class Drag : std::int32_t {
 	Left = 1,
 	Right = 2,
@@ -77,6 +83,29 @@ extern "C" {
 [[nodiscard]] std::int32_t tdesktop_editor_trim_offset_at(
 	Projection projection,
 	std::int64_t time);
+
+[[nodiscard]] double tdesktop_editor_trim_visible_span(
+	std::int64_t duration,
+	double zoom);
+[[nodiscard]] std::int64_t tdesktop_editor_trim_visible_from(double from);
+[[nodiscard]] std::int64_t tdesktop_editor_trim_visible_till(
+	std::int64_t duration,
+	View view);
+[[nodiscard]] std::int32_t tdesktop_editor_trim_edge_overshoot(
+	std::int32_t offset,
+	std::int32_t width);
+[[nodiscard]] double tdesktop_editor_trim_edge_pixels(
+	std::int64_t elapsed,
+	std::int32_t width,
+	std::int32_t overshoot);
+[[nodiscard]] bool tdesktop_editor_trim_selection_hidden(
+	Projection projection,
+	std::int64_t endpoint,
+	bool left);
+[[nodiscard]] Overview tdesktop_editor_trim_overview(
+	Projection projection,
+	std::int32_t origin,
+	std::int32_t minWidth);
 
 } // extern "C"
 } // namespace Editor::TrimRust
