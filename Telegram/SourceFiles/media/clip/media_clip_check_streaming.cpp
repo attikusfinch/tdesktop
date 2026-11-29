@@ -6,12 +6,10 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "media/clip/media_clip_check_streaming.h"
+#include "media/clip/media_clip_check_streaming_rust.h"
 
-#include "base/bytes.h"
 #include "core/file_location.h"
-#include "logs.h"
 
-#include <QtCore/QtEndian>
 #include <QtCore/QBuffer>
 #include <QtCore/QFile>
 
@@ -20,25 +18,14 @@ namespace Clip {
 namespace {
 
 constexpr auto kHeaderSize = 8;
-constexpr auto kFindMoovBefore = 128 * 1024;
-
-template <typename Type>
-Type ReadBigEndian(bytes::const_span data) {
-	const auto bytes = data.subspan(0, sizeof(Type)).data();
-	return qFromBigEndian(*reinterpret_cast<const Type*>(bytes));
-}
-
-bool IsAtom(bytes::const_span header, const char (&atom)[5]) {
-	return bytes::compare(
-		header.subspan(4, 4),
-		bytes::make_span(atom).subspan(0, 4)) == 0;
-}
 
 } // namespace
 
 bool CheckStreamingSupport(
 		const Core::FileLocation &location,
 		QByteArray data) {
+	using namespace StreamingSupportRust;
+
 	QBuffer buffer;
 	QFile file;
 	if (data.isEmpty()) {
@@ -58,39 +45,36 @@ bool CheckStreamingSupport(
 	}
 
 	auto lastReadPosition = 0;
-	char atomHeader[kHeaderSize] = { 0 };
-	auto atomHeaderBytes = bytes::make_span(atomHeader);
+	std::uint8_t atomHeader[kHeaderSize] = { 0 };
 	while (true) {
 		const auto position = device->pos();
-		if (device->read(atomHeader, kHeaderSize) != kHeaderSize) {
+		if (device->read(reinterpret_cast<char*>(atomHeader), kHeaderSize)
+				!= kHeaderSize) {
 			break;
 		}
 
-		if (lastReadPosition >= kFindMoovBefore) {
+		const auto header = tg_clip_streaming_header(
+			atomHeader,
+			lastReadPosition);
+		if (header.action == HeaderAction::Stop) {
 			return false;
-		} else if (IsAtom(atomHeaderBytes, "moov")) {
+		} else if (header.action == HeaderAction::Supported) {
 			return true;
 		}
 
-		auto headerSize = kHeaderSize;
-		const auto length = [&] {
-			const auto result = ReadBigEndian<uint32>(atomHeaderBytes);
-			if (result != 1) {
-				return uint64(result);
-			}
-			headerSize += kHeaderSize;
-			char atomSize64[kHeaderSize] = { 0 };
-			if (device->read(atomSize64, kHeaderSize) != kHeaderSize) {
-				return uint64(-1);
-			}
-			auto atomSize64Bytes = bytes::make_span(atomSize64);
-			return ReadBigEndian<uint64>(atomSize64Bytes);
-		}();
-		if (length < uint64(headerSize)
-			|| position < 0
-			|| position > size
-			|| length > uint64(size - position)
-			|| !device->seek(position + qint64(length))) {
+		std::uint8_t extendedSize[kHeaderSize] = { 0 };
+		const auto extended = (header.action == HeaderAction::ReadExtended);
+		if (extended
+			&& device->read(reinterpret_cast<char*>(extendedSize), kHeaderSize)
+				!= kHeaderSize) {
+			break;
+		}
+		const auto next = tg_clip_streaming_next_position(
+			position,
+			size,
+			header.length,
+			extended ? extendedSize : nullptr);
+		if (next < 0 || !device->seek(next)) {
 			break;
 		}
 		lastReadPosition = position;

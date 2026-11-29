@@ -323,6 +323,7 @@ PRIVATE
 
     media/clip/media_clip_check_streaming.cpp
     media/clip/media_clip_check_streaming.h
+    media/clip/media_clip_check_streaming_rust.h
     media/clip/media_clip_ffmpeg.cpp
     media/clip/media_clip_ffmpeg.h
     media/clip/media_clip_implementation.cpp
