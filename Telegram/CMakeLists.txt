@@ -1055,6 +1055,7 @@ PRIVATE
     editor/editor_message_source.h
     editor/editor_message_video.cpp
     editor/editor_message_video.h
+    editor/editor_message_video_rust.h
     editor/editor_paint.cpp
     editor/editor_paint.h
     editor/editor_paint_canvas_rust.h

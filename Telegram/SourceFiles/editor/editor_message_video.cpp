@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "editor/editor_message_video.h"
+#include "editor/editor_message_video_rust.h"
 
 #include "core/mime_type.h"
 #include "data/data_document.h"
@@ -27,6 +28,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <QtCore/QTemporaryFile>
 
 namespace Editor {
+using namespace MessageVideoRust;
+
 namespace {
 
 constexpr auto kMaxExtensionLength = 5;
@@ -74,9 +77,10 @@ DocumentData *MessageVideo::Find(not_null<HistoryItem*> item) {
 	const auto video = document->isVideoFile()
 		|| document->isGifv()
 		|| document->isVideoMessage();
-	const auto fits = (document->size > 0)
-		&& (document->size <= Images::kReadBytesLimit);
-	return (video && fits) ? document : nullptr;
+	return tdesktop_editor_message_video_eligible(
+		video,
+		document->size,
+		Images::kReadBytesLimit) ? document : nullptr;
 }
 
 MessageVideo::MessageVideo(not_null<HistoryItem*> item)
@@ -102,17 +106,24 @@ not_null<DocumentData*> MessageVideo::document() const {
 }
 
 void MessageVideo::load() {
-	if (_source || _loader || _waiting || _reading || _failed) {
+	if (state() != State::Idle) {
 		return;
 	}
 	_media = _document->createMediaView();
-	if (_media->loaded(true)) {
+	const auto loaded = _media->loaded(true);
+	switch (tdesktop_editor_message_video_load(
+			loaded,
+			!loaded && _document->loading())) {
+	case LoadAction::ReadLocal: {
 		const auto path = _document->filepath(true);
 		readSource(path, path.isEmpty() ? _media->bytes() : QByteArray());
 		return;
-	} else if (_document->loading()) {
+	}
+	case LoadAction::WaitForDocument:
 		waitForLoader();
 		return;
+	case LoadAction::Stream:
+		break;
 	}
 	auto reader = _document->owner().streaming().sharedReader(
 		_document,
@@ -143,18 +154,29 @@ void MessageVideo::load() {
 	_changes.fire({});
 }
 
+State MessageVideo::state() const {
+	return tdesktop_editor_message_video_state(
+		_loader != nullptr,
+		_waiting,
+		_reading,
+		_source != nullptr,
+		_failed);
+}
+
 bool MessageVideo::loading() const {
-	return (_loader != nullptr) || _waiting || _reading;
+	const auto current = state();
+	return current != State::Idle && current != State::Settled;
 }
 
 float64 MessageVideo::progress() const {
-	return _loader
-		? _loader->currentProgress()
-		: _waiting
-		? _document->progress()
-		: _reading
-		? 1.
-		: 0.;
+	switch (state()) {
+	case State::Streaming: return _loader->currentProgress();
+	case State::Waiting: return _document->progress();
+	case State::Reading: return 1.;
+	case State::Idle:
+	case State::Settled: return 0.;
+	}
+	Unexpected("Message video state.");
 }
 
 std::shared_ptr<VideoClipSource> MessageVideo::source() const {
@@ -194,7 +216,11 @@ void MessageVideo::readSource(
 			Storage::PhotoEditorMedia &&media) {
 		_reading = false;
 		_loader = nullptr;
-		if (!media.video()) {
+		const auto hasPath = !media.videoPath.isEmpty();
+		const auto action = tdesktop_editor_message_video_read_finished(
+			hasPath,
+			!hasPath && !media.videoContent.isEmpty());
+		if (action == ReadAction::Fail) {
 			fail();
 			return;
 		}

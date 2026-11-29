@@ -10,6 +10,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "base/weak_ptr.h"
 #include "data/data_file_origin.h"
 
+#include <cstdint>
+
 class DocumentData;
 class FileLoader;
 class HistoryItem;
@@ -21,6 +23,10 @@ class DocumentMedia;
 namespace Editor {
 
 struct VideoClipSource;
+
+namespace MessageVideoRust {
+enum class State : std::uint8_t;
+} // namespace MessageVideoRust
 
 class MessageVideo final : public base::has_weak_ptr {
 public:
@@ -42,6 +48,7 @@ public:
 	[[nodiscard]] rpl::producer<> changes() const;
 
 private:
+	[[nodiscard]] MessageVideoRust::State state() const;
 	void waitForLoader();
 	void readSource(const QString &path, const QByteArray &content);
 	void fail();
