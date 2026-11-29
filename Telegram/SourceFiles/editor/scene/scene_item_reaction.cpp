@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "editor/scene/scene_item_reaction.h"
 
+#include "editor/scene/scene_item_reaction_rust.h"
+
 #include "data/data_document.h"
 #include "data/data_document_media.h"
 #include "data/data_message_reactions.h"
@@ -27,17 +29,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace Editor {
 namespace {
 
-constexpr auto kTailBigSize = 0.264;
-constexpr auto kTailBigOffset = 0.464;
-constexpr auto kTailSmallSize = 0.110;
-constexpr auto kTailSmallOffset = 0.697;
-constexpr auto kTailBigRotation = -42.29;
-constexpr auto kTailSmallRotation = -40.87;
-constexpr auto kReactionSize = 0.7;
-constexpr auto kTailExtent = 0.12;
-constexpr auto kBackgroundCacheSide = 600.;
 constexpr auto kIconSide = 512;
-constexpr auto kClickSlop = 10.;
 
 [[nodiscard]] DocumentData *ReactionDocument(
 		not_null<Main::Session*> session,
@@ -144,7 +136,8 @@ bool ItemReaction::createIcon() {
 }
 
 QRectF ItemReaction::boundingRect() const {
-	const auto extent = contentRect().width() * kTailExtent;
+	const auto extent = ItemReactionRust::tdesktop_editor_reaction_extent(
+		contentRect().width());
 	return ItemBase::boundingRect().adjusted(
 		-extent,
 		-extent,
@@ -154,9 +147,10 @@ QRectF ItemReaction::boundingRect() const {
 
 void ItemReaction::cacheBackground() {
 	const auto ratio = style::DevicePixelRatio();
-	const auto bubble = kBackgroundCacheSide / (1. + 2 * kTailExtent);
-	const auto extent = bubble * kTailExtent;
-	const auto side = int(std::ceil(bubble + 2 * extent));
+	const auto geometry = ItemReactionRust::tdesktop_editor_reaction_background(
+		flipped(),
+		_dark);
+	const auto side = geometry.side;
 	_background = QImage(
 		QSize(side, side) * ratio,
 		QImage::Format_ARGB32_Premultiplied);
@@ -170,39 +164,24 @@ void ItemReaction::cacheBackground() {
 		p.setCompositionMode(QPainter::CompositionMode_Source);
 		p.setBrush(color);
 		const auto center = QPointF(side / 2., side / 2.);
-		p.drawEllipse(center, bubble / 2., bubble / 2.);
+		p.drawEllipse(center, geometry.radius, geometry.radius);
 
 		p.translate(center);
-		auto previous = 0.;
-		const auto rotate = [&](float64 initial) {
-			if (flipped()) {
-				initial = 180 - initial;
-			}
-			auto rotation = -initial;
-			while (rotation < 0) {
-				rotation += 360;
-			}
-			while (rotation >= 360) {
-				rotation -= 360;
-			}
-			p.rotate(rotation - previous);
-			previous = rotation;
-		};
-		const auto paintTailPart = [&](float64 offset, float64 size) {
+		const auto paintTailPart = [&](ItemReactionRust::TailPart tail) {
+			const auto size = tail.size;
 			const auto part = QRectF(-size / 2., -size / 2., size, size);
-			p.drawEllipse(part.translated(offset * bubble, 0));
+			p.rotate(tail.rotation);
+			p.drawEllipse(part.translated(tail.offset, 0));
 		};
-		rotate(kTailBigRotation);
-		paintTailPart(kTailBigOffset, bubble * kTailBigSize);
-		rotate(kTailSmallRotation);
-		paintTailPart(kTailSmallOffset, bubble * kTailSmallSize);
+		paintTailPart(geometry.big);
+		paintTailPart(geometry.small);
 	};
 	const auto dark = QColor(0, 0, 0, 128);
-	if (!_dark) {
+	if (geometry.blurShadow) {
 		paintShape(dark);
 		_background = Images::Blur(std::move(_background), true);
 	}
-	paintShape(_dark ? dark : QColor(255, 255, 255));
+	paintShape(geometry.blurShadow ? QColor(255, 255, 255) : dark);
 	_backgroundReady = true;
 }
 
@@ -211,18 +190,20 @@ void ItemReaction::paint(
 		const QStyleOptionGraphicsItem *option,
 		QWidget *w) {
 	const auto rect = contentRect();
-	const auto bubble = rect.width();
-	if (bubble > 0.) {
-		if (!_backgroundReady) {
+	const auto geometry = ItemReactionRust::tdesktop_editor_reaction_paint_geometry(
+		rect.width(),
+		_backgroundReady);
+	if (geometry.visible) {
+		if (geometry.rebuildBackground) {
 			cacheBackground();
 		}
 		auto hq = PainterHighQualityEnabler(*p);
-		const auto extent = bubble * kTailExtent;
+		const auto extent = geometry.extent;
 		p->drawImage(
 			rect.adjusted(-extent, -extent, extent, extent),
 			_background);
 		if (iconReady()) {
-			const auto side = bubble * kReactionSize;
+			const auto side = geometry.iconSide;
 			const auto center = rect.center();
 			p->drawImage(
 				QRectF(
@@ -245,9 +226,10 @@ void ItemReaction::mousePressEvent(QGraphicsSceneMouseEvent *event) {
 void ItemReaction::mouseReleaseEvent(QGraphicsSceneMouseEvent *event) {
 	ItemBase::mouseReleaseEvent(event);
 	const auto moved = (event->scenePos() - _pressPosition).manhattanLength();
-	if (_pressedSelected
-		&& (event->button() == Qt::LeftButton)
-		&& (moved < kClickSlop)) {
+	if (ItemReactionRust::tdesktop_editor_reaction_release_picks(
+			_pressedSelected,
+			event->button() == Qt::LeftButton,
+			moved)) {
 		requestPick();
 	}
 	_pressedSelected = false;
