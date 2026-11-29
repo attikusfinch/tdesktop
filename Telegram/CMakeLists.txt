@@ -1797,6 +1797,7 @@ PRIVATE
     media/streaming/media_streaming_document_rust.h
     media/streaming/media_streaming_file.cpp
     media/streaming/media_streaming_file.h
+    media/streaming/media_streaming_file_rust.h
     media/streaming/media_streaming_file_delegate.h
     media/streaming/media_streaming_instance.cpp
     media/streaming/media_streaming_instance.h
