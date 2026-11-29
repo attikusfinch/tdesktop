@@ -329,6 +329,7 @@ PRIVATE
     media/clip/media_clip_implementation.h
     media/clip/media_clip_reader.cpp
     media/clip/media_clip_reader.h
+    media/clip/media_clip_reader_rust.h
 
     media/player/media_player_button.cpp
     media/player/media_player_button.h

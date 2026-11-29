@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
+#include <cstdint>
+
 #include "base/timer.h"
 #include "media/streaming/media_streaming_player.h"
 #include "ui/effects/animations.h"
@@ -19,9 +21,13 @@ namespace Media::Streaming {
 class Instance;
 class Loader;
 
+namespace DocumentRust {
+enum class QualityCheck : std::int32_t;
+} // namespace DocumentRust
+
 struct QualityDescriptor {
-	uint32 sizeInBytes = 0;
-	uint32 height = 0;
+	std::uint32_t sizeInBytes = 0;
+	std::uint32_t height = 0;
 };
 
 class Document {
@@ -65,8 +71,7 @@ private:
 
 	void waitingCallback();
 	void checkForQualitySwitch(SpeedEstimate estimate);
-	bool checkSwitchToHigherQuality();
-	bool checkSwitchToLowerQuality();
+	void checkQuality(DocumentRust::QualityCheck check);
 
 	void handleUpdate(Update &&update);
 	void handleError(Error &&error);

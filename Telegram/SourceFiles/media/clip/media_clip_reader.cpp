@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "media/clip/media_clip_reader.h"
 
+#include "media/clip/media_clip_reader_rust.h"
+
 #include "base/invoke_queued.h"
 #include "base/random.h"
 #include "core/file_location.h"
@@ -35,7 +37,7 @@ namespace {
 
 constexpr auto kClipThreadsCount = 8;
 constexpr auto kAverageGifSize = 320 * 240;
-constexpr auto kWaitBeforeGifPause = crl::time(200);
+using ReaderRust::RingAction;
 
 QImage PrepareFrame(
 		const FrameRequest &request,
@@ -238,77 +240,50 @@ void Reader::init(const Core::FileLocation &location, const QByteArray &data) {
 	Workers[_threadIndex]->manager.append(this, location, data);
 }
 
-Reader::Frame *Reader::frameToShow(int32 *index) const { // 0 means not ready
-	int step = _step.loadAcquire(), i;
-	if (step == kWaitingForDimensionsStep) {
-		if (index) *index = 0;
-		return nullptr;
-	} else if (step == kWaitingForRequestStep) {
-		i = 0;
-	} else if (step == kWaitingForFirstFrameStep) {
-		i = 0;
-	} else {
-		i = (step / 2) % 3;
-	}
-	if (index) *index = i;
-	return _frames + i;
+Reader::Frame *Reader::frameAtSlot(int slot, int *index) const {
+	if (index) *index = (slot < 0) ? 0 : slot;
+	return (slot < 0) ? nullptr : (_frames + slot);
 }
 
-Reader::Frame *Reader::frameToWrite(int32 *index) const { // 0 means not ready
-	int32 step = _step.loadAcquire(), i;
-	if (step == kWaitingForDimensionsStep) {
-		i = 0;
-	} else if (step == kWaitingForRequestStep) {
-		if (index) *index = 0;
-		return nullptr;
-	} else if (step == kWaitingForFirstFrameStep) {
-		i = 0;
-	} else {
-		i = ((step + 2) / 2) % 3;
-	}
-	if (index) *index = i;
-	return _frames + i;
+Reader::Frame *Reader::frameToShow(int32 *index) const {
+	return frameAtSlot(ReaderRust::tg_clip_reader_ring(
+		_step.loadAcquire(),
+		RingAction::ShowSlot), index);
+}
+
+Reader::Frame *Reader::frameToWrite(int32 *index) const {
+	return frameAtSlot(ReaderRust::tg_clip_reader_ring(
+		_step.loadAcquire(),
+		RingAction::WriteSlot), index);
 }
 
 Reader::Frame *Reader::frameToWriteNext(bool checkNotWriting, int32 *index) const {
-	int32 step = _step.loadAcquire(), i;
-	if (step == kWaitingForDimensionsStep
-		|| step == kWaitingForRequestStep
-		|| (checkNotWriting && (step % 2))) {
-		if (index) *index = 0;
-		return nullptr;
-	}
-	i = ((step + 4) / 2) % 3;
-	if (index) *index = i;
-	return _frames + i;
+	return frameAtSlot(ReaderRust::tg_clip_reader_ring(
+		_step.loadAcquire(),
+		checkNotWriting ? RingAction::IdleNextWriteSlot : RingAction::NextWriteSlot),
+		index);
 }
 
 bool Reader::moveToNextShow() const {
 	const auto step = _step.loadAcquire();
-	if (step == kWaitingForDimensionsStep) {
-	} else if (step == kWaitingForRequestStep) {
-		_step.storeRelease(kWaitingForFirstFrameStep);
-		return true;
-	} else if (step == kWaitingForFirstFrameStep) {
-	} else if (!(step % 2)) {
-		_step.storeRelease(step + 1);
-		return true;
+	const auto next = ReaderRust::tg_clip_reader_ring(step, RingAction::AdvanceShow);
+	if (next == step) {
+		return false;
 	}
-	return false;
+	_step.storeRelease(next);
+	return true;
 }
 
 void Reader::moveToNextWrite() const {
-	int32 step = _step.loadAcquire();
-	if (step == kWaitingForDimensionsStep) {
-		_step.storeRelease(kWaitingForRequestStep);
-	} else if (step == kWaitingForRequestStep) {
-	} else if (step == kWaitingForFirstFrameStep) {
-		_step.storeRelease(0);
-
+	const auto step = _step.loadAcquire();
+	const auto next = ReaderRust::tg_clip_reader_ring(step, RingAction::AdvanceWrite);
+	if (next == step) {
+		return;
+	}
+	_step.storeRelease(next);
+	if (step == kWaitingForFirstFrameStep) {
 		// Force paint the first frame so moveToNextShow() is called.
 		_frames[0].displayed.storeRelease(0);
-	} else if (step % 2) {
-		_step.storeRelease((step + 1) % 6);
 	}
 }
 
@@ -351,9 +326,8 @@ Reader::FrameInfo Reader::frameInfo(FrameRequest request, crl::time now) {
 	const auto frame = frameToShow();
 	Assert(frame != nullptr);
 
-	const auto shouldBePaused = !now;
-	if (!shouldBePaused) {
-		frame->displayed.storeRelease(1);
+	frame->displayed.storeRelease(now ? 1 : -1);
+	if (now) {
 		if (_autoPausedGif.loadAcquire()) {
 			_autoPausedGif.storeRelease(0);
 			if (Workers.size() <= _threadIndex) {
@@ -362,8 +336,6 @@ Reader::FrameInfo Reader::frameInfo(FrameRequest request, crl::time now) {
 				Workers[_threadIndex]->manager.update(this);
 			}
 		}
-	} else {
-		frame->displayed.storeRelease(-1);
 	}
 
 	const auto factor = style::DevicePixelRatio();
@@ -378,8 +350,13 @@ Reader::FrameInfo Reader::frameInfo(FrameRequest request, crl::time now) {
 	Assert(frame->request.radius == request.radius
 		&& frame->request.corners == request.corners
 		&& frame->request.keepAlpha == request.keepAlpha);
-	if (frame->prepared.size() != size
-		|| frame->preparedColored != request.colored) {
+	const auto preparedSize = frame->prepared.size();
+	if (ReaderRust::tg_clip_reader_reprepare(
+			preparedSize.width(),
+			preparedSize.height(),
+			size.width(),
+			size.height(),
+			frame->preparedColored == request.colored)) {
 		frame->request.frame = request.frame;
 		frame->request.outer = request.outer;
 		frame->request.colored = request.colored;
@@ -545,7 +522,11 @@ public:
 			_started = true;
 		}
 
-		if (!_autoPausedGif && !_videoPausedAtMs && ms >= _nextFrameWhen) {
+		if (ReaderRust::tg_clip_reader_repaint(
+				_autoPausedGif,
+				_videoPausedAtMs,
+				ms,
+				_nextFrameWhen)) {
 			return ProcessResult::Repaint;
 		}
 		return ProcessResult::Wait;
@@ -614,20 +595,14 @@ public:
 		_animationStarted = _nextFrameWhen = ms;
 	}
 
-	void pauseVideo(crl::time ms) {
-		if (_videoPausedAtMs) return; // Paused already.
-
-		_videoPausedAtMs = ms;
-	}
-
-	void resumeVideo(crl::time ms) {
-		if (!_videoPausedAtMs) return; // Not paused.
-
-		auto delta = ms - _videoPausedAtMs;
-		_animationStarted += delta;
-		_nextFrameWhen += delta;
-
-		_videoPausedAtMs = 0;
+	void updateVideoPause(bool requested, crl::time ms) {
+		const auto update = ReaderRust::tg_clip_reader_video_pause(
+			requested,
+			ms,
+			_videoPausedAtMs);
+		_animationStarted += update.delay;
+		_nextFrameWhen += update.delay;
+		_videoPausedAtMs = update.pausedAt;
 	}
 
 	ProcessResult error() {
@@ -818,12 +793,20 @@ bool Manager::handleProcessResult(ReaderPrivate *reader, ProcessResult result, c
 		int32 ishowing, iprevious;
 		auto showing = it.key()->frameToShow(&ishowing), previous = it.key()->frameToWriteNext(false, &iprevious);
 		Assert(previous != nullptr && showing != nullptr && ishowing >= 0 && iprevious >= 0);
-		if (reader->_frames[ishowing].when > 0 && showing->displayed.loadAcquire() <= 0) { // current frame was not shown
-			if (reader->_frames[ishowing].when + kWaitBeforeGifPause < ms || (reader->_frames[iprevious].when && previous->displayed.loadAcquire() <= 0)) {
-				reader->_autoPausedGif = true;
-				it.key()->_autoPausedGif.storeRelease(1);
-				result = ProcessResult::Paused;
-			}
+		const auto shownAt = reader->_frames[ishowing].when;
+		const auto pause = (shownAt > 0)
+			? ReaderRust::tg_clip_reader_gif_pause(
+				shownAt,
+				showing->displayed.loadAcquire(),
+				ms)
+			: ReaderRust::GifPauseAction::KeepPlaying;
+		if (pause == ReaderRust::GifPauseAction::Pause
+			|| (pause == ReaderRust::GifPauseAction::CheckPrevious
+				&& reader->_frames[iprevious].when
+				&& previous->displayed.loadAcquire() <= 0)) {
+			reader->_autoPausedGif = true;
+			it.key()->_autoPausedGif.storeRelease(1);
+			result = ProcessResult::Paused;
 		}
 	}
 	if (result == ProcessResult::Started || result == ProcessResult::CopyFrame) {
@@ -912,11 +895,9 @@ void Manager::process() {
 					if (i.key()->_autoPausedGif && !it.key()->_autoPausedGif.loadAcquire()) {
 						i.key()->_autoPausedGif = false;
 					}
-					if (it.key()->_videoPauseRequest.loadAcquire()) {
-						i.key()->pauseVideo(ms);
-					} else {
-						i.key()->resumeVideo(ms);
-					}
+					i.key()->updateVideoPause(
+						it.key()->_videoPauseRequest.loadAcquire() != 0,
+						ms);
 				}
 				auto frame = it.key()->frameToWrite();
 				if (frame) it.key()->_private->_request = frame->request;
@@ -938,13 +919,11 @@ void Manager::process() {
 				return;
 			}
 			ms = crl::now();
-			if (reader->_videoPausedAtMs) {
-				i.value() = ms + 86400 * 1000ULL;
-			} else if (reader->_nextFrameWhen && reader->_started) {
-				i.value() = reader->_nextFrameWhen;
-			} else {
-				i.value() = (ms + 86400 * 1000ULL);
-			}
+			i.value() = ReaderRust::tg_clip_reader_wake_at(
+				reader->_videoPausedAtMs,
+				reader->_started,
+				reader->_nextFrameWhen,
+				ms);
 		} else if (checkAllReaders) {
 			QMutexLocker lock(&_readerPointersMutex);
 			auto it = constUnsafeFindReaderPointer(reader);

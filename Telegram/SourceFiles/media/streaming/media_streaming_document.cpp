@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "media/streaming/media_streaming_document.h"
 
+#include "media/streaming/media_streaming_document_rust.h"
+
 #include "data/data_document.h"
 #include "data/data_document_media.h"
 #include "data/data_file_origin.h"
@@ -27,12 +29,7 @@ namespace Media {
 namespace Streaming {
 namespace {
 
-constexpr auto kWaitingFastDuration = crl::time(200);
-constexpr auto kWaitingShowDuration = crl::time(500);
-constexpr auto kWaitingShowDelay = crl::time(500);
 constexpr auto kGoodThumbQuality = 87;
-constexpr auto kSwitchQualityUpPreloadedThreshold = 4 * crl::time(1000);
-constexpr auto kSwitchQualityUpSpeedMultiplier = 1.2;
 
 } // namespace
 
@@ -132,7 +129,9 @@ void Document::refreshPlayerPriority() {
 }
 
 bool Document::waitingShown() const {
-	if (!_fading.animating() && !_waiting) {
+	if (!DocumentRust::tg_streaming_document_waiting_active(
+			_waiting,
+			_fading.animating())) {
 		_radial.stop(anim::type::instant);
 		return false;
 	}
@@ -156,7 +155,7 @@ void Document::handleUpdate(Update &&update) {
 		ready(std::move(update));
 	}, [&](PreloadedVideo update) {
 		_info.video.state.receivedTill = update.till;
-		checkSwitchToHigherQuality();
+		checkQuality(DocumentRust::QualityCheck::Higher);
 	}, [&](UpdateVideo update) {
 		_info.video.state.position = update.position;
 	}, [&](PreloadedAudio update) {
@@ -184,67 +183,30 @@ void Document::setOtherQualities(std::vector<QualityDescriptor> value) {
 
 void Document::checkForQualitySwitch(SpeedEstimate estimate) {
 	_lastSpeedEstimate = estimate;
-	if (!checkSwitchToHigherQuality()) {
-		checkSwitchToLowerQuality();
-	}
+	checkQuality(DocumentRust::QualityCheck::HigherThenLower);
 }
 
-bool Document::checkSwitchToHigherQuality() {
-	if (_otherQualities.empty()
-		|| (_info.video.state.duration == kTimeUnknown)
-		|| (_info.video.state.duration == kDurationUnavailable)
-		|| (_info.video.state.position == kTimeUnknown)
-		|| (_info.video.state.receivedTill == kTimeUnknown)
-		|| !_lastSpeedEstimate.bytesPerSecond
-		|| _lastSpeedEstimate.unreliable
-		|| (_info.video.state.receivedTill
-			< std::min(
-				_info.video.state.duration,
-				(_info.video.state.position
-					+ kSwitchQualityUpPreloadedThreshold)))) {
-		return false;
+void Document::checkQuality(DocumentRust::QualityCheck check) {
+	const auto &video = _info.video.state;
+	const auto height = DocumentRust::tg_streaming_document_quality(
+		check,
+		{
+			.duration = video.duration,
+			.position = video.position,
+			.receivedTill = video.receivedTill,
+			.fileSize = _player.fileSize(),
+			.playbackSpeed = _player.speed(),
+			.bytesPerSecond = _lastSpeedEstimate.bytesPerSecond,
+			.unreliable = _lastSpeedEstimate.unreliable,
+			.waiting = _waiting,
+			.radialAnimating = _waiting && _radial.animating(),
+		},
+		_otherQualities.data(),
+		_otherQualities.size());
+	Assert(height >= 0);
+	if (height) {
+		_switchQualityRequests.fire_copy(int(height));
 	}
-	const auto size = _player.fileSize();
-	Assert(size >= 0 && size <= std::numeric_limits<uint32>::max());
-	auto to = QualityDescriptor{ .sizeInBytes = uint32(size) };
-	const auto duration = _info.video.state.duration / 1000.;
-	const auto speed = _player.speed();
-	const auto multiplier = speed * kSwitchQualityUpSpeedMultiplier;
-	for (const auto &descriptor : _otherQualities) {
-		const auto perSecond = descriptor.sizeInBytes / duration;
-		if (descriptor.sizeInBytes > to.sizeInBytes
-			&& _lastSpeedEstimate.bytesPerSecond >= perSecond * multiplier) {
-			to = descriptor;
-		}
-	}
-	if (!to.height) {
-		return false;
-	}
-	_switchQualityRequests.fire_copy(to.height);
-	return true;
-}
-
-bool Document::checkSwitchToLowerQuality() {
-	if (_otherQualities.empty()
-		|| !_waiting
-		|| !_radial.animating()
-		|| !_lastSpeedEstimate.bytesPerSecond) {
-		return false;
-	}
-	const auto size = _player.fileSize();
-	Assert(size >= 0 && size <= std::numeric_limits<uint32>::max());
-	auto to = QualityDescriptor();
-	for (const auto &descriptor : _otherQualities) {
-		if (descriptor.sizeInBytes < size
-			&& descriptor.sizeInBytes > to.sizeInBytes) {
-			to = descriptor;
-		}
-	}
-	if (!to.height) {
-		return false;
-	}
-	_switchQualityRequests.fire_copy(to.height);
-	return true;
 }
 
 void Document::handleError(Error &&error) {
@@ -275,36 +237,33 @@ void Document::ready(Information &&info) {
 }
 
 void Document::waitingChange(bool waiting) {
-	if (_waiting == waiting) {
+	const auto action = DocumentRust::tg_streaming_document_waiting_change(
+		_waiting,
+		waiting,
+		_waiting != waiting && _radial.animating());
+	_waiting = waiting;
+	if (action.cancelTimer) {
+		_timer.cancel();
+	}
+	if (!action.fadeDuration) {
 		return;
 	}
-	_waiting = waiting;
-	const auto fade = [=](crl::time duration) {
+	const auto fade = [=] {
 		if (!_radial.animating()) {
 			_radial.start(
 				st::defaultInfiniteRadialAnimation.sineDuration);
 		}
 		_fading.start([=] {
 			waitingCallback();
-		}, _waiting ? 0. : 1., _waiting ? 1. : 0., duration);
+		}, _waiting ? 0. : 1., _waiting ? 1. : 0., action.fadeDuration);
 
-		checkSwitchToLowerQuality();
+		checkQuality(DocumentRust::QualityCheck::Lower);
 	};
-	if (waiting) {
-		if (_radial.animating()) {
-			_timer.cancel();
-			fade(kWaitingFastDuration);
-		} else {
-			_timer.callOnce(kWaitingShowDelay);
-			_timer.setCallback([=] {
-				fade(kWaitingShowDuration);
-			});
-		}
+	if (action.delay) {
+		_timer.callOnce(action.delay);
+		_timer.setCallback(fade);
 	} else {
-		_timer.cancel();
-		if (_radial.animating()) {
-			fade(kWaitingFastDuration);
-		}
+		fade();
 	}
 }
 

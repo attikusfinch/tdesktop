@@ -143,7 +143,7 @@ private:
 	mutable int _width = 0;
 	mutable int _height = 0;
 
-	// -2, -1 - init, 0-5 - work, show ((state + 1) / 2) % 3 state, write ((state + 3) / 2) % 3
+	// Negative steps initialize the reader. Steps 0?5 cycle through three slots.
 	mutable QAtomicInt _step = kWaitingForDimensionsStep;
 	struct Frame {
 		void clear() {
@@ -164,6 +164,7 @@ private:
 		crl::time positionMs = 0;
 	};
 	mutable Frame _frames[3];
+	Frame *frameAtSlot(int slot, int *index) const;
 	Frame *frameToShow(int *index = nullptr) const; // 0 means not ready
 	Frame *frameToWrite(int *index = nullptr) const; // 0 means not ready
 	Frame *frameToWriteNext(bool check, int *index = nullptr) const;
