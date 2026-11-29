@@ -226,6 +226,7 @@ PRIVATE
     editor/editor_trim_timeline.h
     editor/photo_editor_common.cpp
     editor/photo_editor_common.h
+    editor/photo_editor_common_rust.h
     editor/photo_editor_inner_common.h
     editor/editor_round_record_button.cpp
     editor/editor_round_record_button.h

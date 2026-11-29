@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "editor/photo_editor_common.h"
 
+#include "editor/photo_editor_common_rust.h"
+
 #include "editor/scene/scene.h"
 #include "editor/scene/scene_item_animated.h"
 #include "editor/video/video_clip.h"
@@ -17,9 +19,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace Editor {
 namespace {
 
-constexpr auto kAnimatedMaxSide = 854;
 constexpr auto kAnimatedFps = 30.;
-constexpr auto kAnimatedMinDuration = crl::time(1000);
 
 [[nodiscard]] QImage ExpandCanvas(
 		const QImage &image,
@@ -54,11 +54,14 @@ void FillCanvasBackground(
 } // namespace
 
 void ApplyShapeMask(QImage &image, const PhotoModifications &mods) {
-	if (mods.cropMode != EditorData::CropMode::Mask) {
-		return;
-	}
-	const auto type = mods.cropType;
-	if (type == EditorData::CropType::Rect) {
+	using namespace PhotoModificationsRust;
+	const auto enabled = (mods.cropMode == EditorData::CropMode::Mask);
+	const auto type = enabled ? mods.cropType : EditorData::CropType::Rect;
+	const auto shape = tdesktop_editor_photo_mask(
+		enabled,
+		type == EditorData::CropType::Rect,
+		type == EditorData::CropType::Ellipse);
+	if (shape == Mask::None) {
 		return;
 	}
 	const auto multiplier = (type == EditorData::CropType::RoundedRect)
@@ -78,11 +81,13 @@ void ApplyShapeMask(QImage &image, const PhotoModifications &mods) {
 		p.setPen(Qt::NoPen);
 		p.setBrush(Qt::white);
 		const auto rect = QRectF(QPointF(), QSizeF(image.size()));
-		if (type == EditorData::CropType::Ellipse) {
+		if (shape == Mask::Ellipse) {
 			p.drawEllipse(rect);
 		} else {
-			const auto radius = std::min(rect.width(), rect.height())
-				* multiplier;
+			const auto radius = tdesktop_editor_photo_mask_radius(
+				rect.width(),
+				rect.height(),
+				multiplier);
 			p.drawRoundedRect(rect, radius, radius);
 		}
 	}
@@ -111,8 +116,11 @@ QImage ImageModified(QImage image, const PhotoModifications &mods) {
 	if (mods.enhance > 0) {
 		image = EnhanceImage(std::move(image), mods.enhance);
 	}
-	const auto expanded = mods.crop.isValid()
-		&& !image.rect().contains(mods.crop);
+	using namespace PhotoModificationsRust;
+	const auto valid = mods.crop.isValid();
+	const auto expanded = (tdesktop_editor_photo_crop(
+		valid,
+		valid && image.rect().contains(mods.crop)) == Crop::Expand);
 	if (mods.paint && !expanded) {
 		if (image.format() != QImage::Format_ARGB32_Premultiplied) {
 			image = image.convertToFormat(
@@ -124,6 +132,7 @@ QImage ImageModified(QImage image, const PhotoModifications &mods) {
 
 		mods.paint->renderBaked(&p, image.rect());
 	}
+	// Painting can run scene callbacks before the copy decision.
 	auto cropped = expanded
 		? ExpandCanvas(image, mods.crop, mods.paint.get())
 		: mods.crop.isValid()
@@ -157,13 +166,7 @@ Media::Encode::Job ComposeAnimatedJob(
 	Expects(mods.paint != nullptr);
 	Expects(!image.isNull());
 
-	const auto maxSide = options.maxSide
-		? float64(options.maxSide)
-		: kAnimatedMaxSide;
-	const auto maxDuration = options.maxDuration
-		? options.maxDuration
-		: crl::time(0);
-
+	using namespace PhotoModificationsRust;
 	const auto scene = mods.paint.get();
 	const auto crop = mods.crop.isValid()
 		? mods.crop
@@ -181,23 +184,18 @@ Media::Encode::Job ComposeAnimatedJob(
 		crop.height());
 	const auto rotated = matrix.mapRect(
 		QRectF(QPointF(), QSizeF(crop.size()))).size();
-	if (rotated.isEmpty()) {
+	const auto geometry = tdesktop_editor_photo_animated_geometry(
+		rotated.width(),
+		rotated.height(),
+		options.maxSide);
+	const auto target = QSize(geometry.width, geometry.height);
+	if (target.isEmpty()) {
 		return {};
 	}
-	const auto fit = std::min({
-		maxSide / rotated.width(),
-		maxSide / rotated.height(),
-		1.,
-	});
-	const auto target = QSize(
-		std::max(int(rotated.width() * fit) & ~1, 2),
-		std::max(int(rotated.height() * fit) & ~1, 2));
 	const auto sceneToCanvas = QTransform::fromTranslate(
 		-crop.x(),
 		-crop.y()
-	) * matrix * QTransform::fromScale(
-		target.width() / rotated.width(),
-		target.height() / rotated.height());
+	) * matrix * QTransform::fromScale(geometry.scaleX, geometry.scaleY);
 
 	const auto bake = [&](const QImage &canvas) {
 		return canvas.transformed(transform, Qt::SmoothTransformation)
@@ -301,9 +299,9 @@ Media::Encode::Job ComposeAnimatedJob(
 		Media::Encode::DominantCanvasBackground(image));
 	job.source = Media::Encode::StillSource{
 		.base = std::move(base),
-		.duration = maxDuration
-			? std::clamp(longest, kAnimatedMinDuration, maxDuration)
-			: std::max(longest, kAnimatedMinDuration),
+		.duration = tdesktop_editor_photo_animated_duration(
+			longest,
+			options.maxDuration),
 		.fps = kAnimatedFps,
 		.music = std::move(music),
 	};
