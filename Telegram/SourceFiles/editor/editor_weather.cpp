@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "editor/editor_weather.h"
 
+#include "editor/editor_weather_rust.h"
+
 #include "apiwrap.h"
 #include "base/platform/base_platform_info.h"
 #include "base/algorithm.h"
@@ -144,25 +146,34 @@ std::optional<WeatherInfo> CachedWeather() {
 
 bool WeatherInCelsius() {
 	const auto saved = Core::App().settings().weatherInCelsius();
-	return saved.value_or(!ranges::contains(
-		std::array{ u"US"_q, u"BS"_q, u"KY"_q, u"LR"_q, u"BZ"_q },
-		Platform::SystemCountry().toUpper()));
+	// value_or previously evaluated the country even with a saved preference.
+	const auto country = Platform::SystemCountry().toUpper();
+	const auto code = (country.size() == 2)
+		? (std::uint32_t(country[0].unicode()) << 16) | country[1].unicode()
+		: 0;
+	return WeatherRust::tdesktop_editor_weather_celsius(
+		saved.has_value(),
+		saved.value_or(false),
+		code);
 }
 
 QString WeatherTemperatureText(float64 celsius) {
-	const auto format = [](float64 value) {
-		return QString::number(int(base::SafeRound(value)));
-	};
-	return WeatherInCelsius()
-		? format(celsius) + QChar(0xb0) + QChar('C')
-		: format(celsius * 9. / 5. + 32) + QChar(0xb0) + QChar('F');
+	const auto inCelsius = WeatherInCelsius();
+	const auto temperature = WeatherRust::tdesktop_editor_weather_temperature(
+		celsius,
+		inCelsius);
+	return QString::number(int(base::SafeRound(temperature)))
+		+ QChar(0xb0)
+		+ QChar(inCelsius ? 'C' : 'F');
 }
 
 QColor WeatherTextColor(QColor background) {
-	const auto luminance = (0.2126 * background.redF())
-		+ (0.7152 * background.greenF())
-		+ (0.0722 * background.blueF());
-	return (luminance > 0.705) ? QColor(0, 0, 0) : QColor(255, 255, 255);
+	return WeatherRust::tdesktop_editor_weather_dark_text(
+		background.redF(),
+		background.greenF(),
+		background.blueF())
+		? QColor(0, 0, 0)
+		: QColor(255, 255, 255);
 }
 
 void FetchWeather(
