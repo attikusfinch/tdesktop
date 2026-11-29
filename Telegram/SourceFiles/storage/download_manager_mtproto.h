@@ -25,6 +25,10 @@ namespace Storage {
 // fixed part size download for hash checking.
 constexpr auto kDownloadPartSize = 128 * 1024;
 
+namespace DownloadSessionsRust {
+struct Scheduler;
+} // namespace DownloadSessionsRust
+
 class DownloadMtprotoTask;
 
 class DownloadManagerMtproto final : public base::has_weak_ptr {
@@ -65,70 +69,23 @@ public:
 	}
 
 private:
-	class Queue final {
-	public:
-		void enqueue(not_null<Task*> task, int priority);
-		void remove(not_null<Task*> task);
-		void resetGeneration();
-		[[nodiscard]] bool empty() const;
-		[[nodiscard]] Task *nextTask(bool onlyHighestPriority) const;
-		void removeSession(int index);
-
-	private:
-		struct Enqueued {
-			not_null<Task*> task;
-			int priority = 0;
-		};
-		std::vector<Enqueued> _tasks;
-
-	};
-	struct DcSessionBalanceData {
-		DcSessionBalanceData();
-
-		int requested = 0;
-		int successes = 0; // Since last timeout in this dc in any session.
-		int maxWaitedAmount = 0;
-	};
-	struct DcBalanceData {
-		DcBalanceData();
-
-		std::vector<DcSessionBalanceData> sessions;
-		crl::time lastSessionRemove = 0;
-		int sessionRemoveIndex = 0;
-		int sessionRemoveTimes = 0;
-		int timeouts = 0; // Since all sessions had successes >= required.
-		int totalRequested = 0;
-	};
-	struct KillSessionsWhen {
-		crl::time when = 0;
-		bool retry = false;
-	};
-
-	void checkSendNext();
-	void checkSendNext(MTP::DcId dcId, Queue &queue);
-	bool trySendNextPart(MTP::DcId dcId, Queue &queue);
+	void checkSendNext(MTP::DcId dcId);
 
 	void killSessionsSchedule(MTP::DcId dcId, bool retry = false);
-	void killSessionsCancel(MTP::DcId dcId);
 	void killSessions();
 	[[nodiscard]] bool killSessions(MTP::DcId dcId, bool retry);
 
 	void resetGeneration();
 	void sessionTimedOut(MTP::DcId dcId, int index);
-	void removeSession(MTP::DcId dcId);
 
 	const not_null<ApiWrap*> _api;
 
 	rpl::event_stream<> _taskFinished;
 	rpl::event_stream<DocumentId> _nonPremiumDelays;
 
-	base::flat_map<MTP::DcId, DcBalanceData> _balanceData;
+	DownloadSessionsRust::Scheduler *const _scheduler;
 	base::Timer _resetGenerationTimer;
-
-	base::flat_map<MTP::DcId, KillSessionsWhen> _killSessionsWhen;
 	base::Timer _killSessionsTimer;
-
-	base::flat_map<MTP::DcId, Queue> _queues;
 	rpl::lifetime _lifetime;
 
 };

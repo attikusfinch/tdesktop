@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "storage/download_manager_mtproto.h"
 
+#include "storage/download_manager_mtproto_rust.h"
+
 #include "apiwrap.h"
 #include "base/openssl_help.h"
 #include "data/data_document.h"
@@ -19,106 +21,13 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace Storage {
 namespace {
 
-constexpr auto kKillSessionTimeout = 15 * crl::time(1000);
-constexpr auto kStartWaitedInSession = 4 * kDownloadPartSize;
-constexpr auto kMaxWaitedInSession = 16 * kDownloadPartSize;
-constexpr auto kStartSessionsCount = 1;
-constexpr auto kMaxSessionsCount = 8;
-constexpr auto kMaxTrackedSessionRemoves = 64;
-constexpr auto kRetryAddSessionTimeout = 8 * crl::time(1000);
-constexpr auto kRetryAddSessionSuccesses = 3;
-constexpr auto kMaxTrackedSuccesses = kRetryAddSessionSuccesses
-	* kMaxTrackedSessionRemoves;
-constexpr auto kRemoveSessionAfterTimeouts = 4;
-constexpr auto kResetDownloadPrioritiesTimeout = crl::time(200);
-constexpr auto kBadRequestDurationThreshold = 8 * crl::time(1000);
-
-// Each (session remove by timeouts) we wait for time:
-// kRetryAddSessionTimeout * max(removesCount, kMaxTrackedSessionRemoves)
-// and for successes in all remaining sessions:
-// kRetryAddSessionSuccesses * max(removesCount, kMaxTrackedSessionRemoves)
+using namespace DownloadSessionsRust;
 
 } // namespace
 
-void DownloadManagerMtproto::Queue::enqueue(
-		not_null<Task*> task,
-		int priority) {
-	const auto position = ranges::find_if(_tasks, [&](const Enqueued &task) {
-		return task.priority <= priority;
-	}) - begin(_tasks);
-	const auto now = ranges::find(_tasks, task, &Enqueued::task);
-	const auto i = [&] {
-		if (now != end(_tasks)) {
-			(now->priority = priority);
-			return now;
-		}
-		_tasks.push_back({ task, priority });
-		return end(_tasks) - 1;
-	}();
-	const auto j = begin(_tasks) + position;
-	if (j < i) {
-		std::rotate(j, i, i + 1);
-	} else if (j > i + 1) {
-		std::rotate(i, i + 1, j);
-	}
-}
-
-void DownloadManagerMtproto::Queue::remove(not_null<Task*> task) {
-	_tasks.erase(ranges::remove(_tasks, task, &Enqueued::task), end(_tasks));
-}
-
-void DownloadManagerMtproto::Queue::resetGeneration() {
-	const auto from = ranges::find(_tasks, 0, &Enqueued::priority);
-	for (auto &task : ranges::make_subrange(from, end(_tasks))) {
-		if (task.priority) {
-			Assert(task.priority == -1);
-			break;
-		}
-		task.priority = -1;
-	}
-}
-
-bool DownloadManagerMtproto::Queue::empty() const {
-	return _tasks.empty();
-}
-
-auto DownloadManagerMtproto::Queue::nextTask(bool onlyHighestPriority) const
--> Task* {
-	if (_tasks.empty()) {
-		return nullptr;
-	}
-	const auto highestPriority = _tasks.front().priority;
-	const auto notHighestPriority = [&](const Enqueued &enqueued) {
-		return (enqueued.priority != highestPriority);
-	};
-	const auto till = (onlyHighestPriority && highestPriority > 0)
-		? ranges::find_if(_tasks, notHighestPriority)
-		: end(_tasks);
-	const auto readyToRequest = [&](const Enqueued &enqueued) {
-		return enqueued.task->readyToRequest();
-	};
-	const auto first = ranges::find_if(
-		ranges::make_subrange(begin(_tasks), till),
-		readyToRequest);
-	return (first != till) ? first->task.get() : nullptr;
-}
-
-void DownloadManagerMtproto::Queue::removeSession(int index) {
-	for (const auto &enqueued : _tasks) {
-		enqueued.task->removeSession(index);
-	}
-}
-
-DownloadManagerMtproto::DcSessionBalanceData::DcSessionBalanceData()
-: maxWaitedAmount(kStartWaitedInSession) {
-}
-
-DownloadManagerMtproto::DcBalanceData::DcBalanceData()
-: sessions(kStartSessionsCount) {
-}
-
 DownloadManagerMtproto::DownloadManagerMtproto(not_null<ApiWrap*> api)
 : _api(api)
+, _scheduler(tg_download_sessions_new(kDownloadPartSize))
 , _resetGenerationTimer([=] { resetGeneration(); })
 , _killSessionsTimer([=] { killSessions(); }) {
 	_api->instance().restartsByTimeout(
@@ -133,97 +42,64 @@ DownloadManagerMtproto::DownloadManagerMtproto(not_null<ApiWrap*> api)
 
 DownloadManagerMtproto::~DownloadManagerMtproto() {
 	killSessions();
+	tg_download_sessions_drop(_scheduler);
 }
 
 void DownloadManagerMtproto::enqueue(not_null<Task*> task, int priority) {
 	const auto dcId = task->dcId();
-	auto &queue = _queues[dcId];
-	queue.enqueue(task, priority);
+	tg_download_sessions_enqueue(_scheduler, dcId, task.get(), priority);
 	if (!_resetGenerationTimer.isActive()) {
-		_resetGenerationTimer.callOnce(kResetDownloadPrioritiesTimeout);
+		_resetGenerationTimer.callOnce(kResetGenerationDelay);
 	}
-	checkSendNext(dcId, queue);
+	checkSendNext(dcId);
 }
 
 void DownloadManagerMtproto::remove(not_null<Task*> task) {
 	const auto dcId = task->dcId();
-	auto &queue = _queues[dcId];
-	queue.remove(task);
-	checkSendNext(dcId, queue);
+	tg_download_sessions_remove(_scheduler, dcId, task.get());
+	checkSendNext(dcId);
 }
 
 void DownloadManagerMtproto::resetGeneration() {
 	_resetGenerationTimer.cancel();
-	for (auto &[dcId, queue] : _queues) {
-		queue.resetGeneration();
-	}
+	tg_download_sessions_reset_generation(_scheduler);
 }
 
-void DownloadManagerMtproto::checkSendNext() {
-	for (auto &[dcId, queue] : _queues) {
-		if (queue.empty()) {
-			continue;
+void DownloadManagerMtproto::checkSendNext(MTP::DcId dcId) {
+	while (true) {
+		auto index = 0;
+		const auto task = static_cast<Task*>(tg_download_sessions_next(
+			_scheduler,
+			dcId,
+			[](const void *task) {
+				return static_cast<const Task*>(task)->readyToRequest();
+			},
+			&index));
+		if (!task) {
+			return;
 		}
-		checkSendNext(dcId, queue);
-	}
-}
-
-void DownloadManagerMtproto::checkSendNext(MTP::DcId dcId, Queue &queue) {
-	while (trySendNextPart(dcId, queue)) {
+		task->loadPart(index);
 	}
 }
 
 void DownloadManagerMtproto::checkSendNextAfterSuccess(MTP::DcId dcId) {
-	checkSendNext(dcId, _queues[dcId]);
-}
-
-bool DownloadManagerMtproto::trySendNextPart(MTP::DcId dcId, Queue &queue) {
-	const auto &balanceData = _balanceData[dcId];
-	const auto &sessions = balanceData.sessions;
-	const auto bestIndex = [&] {
-		const auto proj = [](const DcSessionBalanceData &data) {
-			return (data.requested < data.maxWaitedAmount)
-				? data.requested
-				: kMaxWaitedInSession;
-		};
-		const auto j = ranges::min_element(sessions, ranges::less(), proj);
-		return (j->requested + kDownloadPartSize <= j->maxWaitedAmount)
-			? (j - begin(sessions))
-			: -1;
-	}();
-	if (bestIndex < 0) {
-		return false;
-	}
-	const auto onlyHighestPriority = (balanceData.totalRequested > 0);
-	if (const auto task = queue.nextTask(onlyHighestPriority)) {
-		task->loadPart(bestIndex);
-		return true;
-	}
-	return false;
+	checkSendNext(dcId);
 }
 
 int DownloadManagerMtproto::changeRequestedAmount(
 		MTP::DcId dcId,
 		int index,
 		int delta) {
-	const auto i = _balanceData.find(dcId);
-	Assert(i != _balanceData.end());
-	Assert(index < i->second.sessions.size());
-	const auto result = (i->second.sessions[index].requested += delta);
-	i->second.totalRequested += delta;
-	const auto findNonEmptySession = [](const DcBalanceData &data) {
-		using namespace rpl::mappers;
-		return ranges::find_if(
-			data.sessions,
-			_1 > 0,
-			&DcSessionBalanceData::requested);
-	};
-	if (delta > 0) {
-		killSessionsCancel(dcId);
-	} else if (findNonEmptySession(i->second) == end(i->second.sessions)) {
+	const auto change = tg_download_sessions_change(
+		_scheduler, dcId, index, delta);
+	if (change.idle == IdleAction::Cancel) {
+		if (tg_download_sessions_cancel_idle(_scheduler, dcId)) {
+			_killSessionsTimer.cancel();
+		}
+	} else if (change.idle == IdleAction::Schedule) {
 		killSessionsSchedule(dcId);
 	}
-	return result;
+	return change.amount;
 }
 
 void DownloadManagerMtproto::requestSucceeded(
@@ -231,17 +107,10 @@ void DownloadManagerMtproto::requestSucceeded(
 		int index,
 		int amountAtRequestStart,
 		crl::time timeAtRequestStart) {
-	using namespace rpl::mappers;
-
-	const auto i = _balanceData.find(dcId);
-	Assert(i != end(_balanceData));
-	auto &dc = i->second;
-	Assert(index < dc.sessions.size());
-	auto &data = dc.sessions[index];
-	const auto overloaded = (timeAtRequestStart <= dc.lastSessionRemove)
-		|| (amountAtRequestStart > data.maxWaitedAmount);
+	const auto overloaded = tg_download_sessions_overloaded(
+		_scheduler, dcId, index, amountAtRequestStart, timeAtRequestStart);
 	const auto parts = amountAtRequestStart / kDownloadPartSize;
-	const auto duration = (crl::now() - timeAtRequestStart);
+	const auto duration = crl::now() - timeAtRequestStart;
 	DEBUG_LOG(("Download (%1,%2) request done, duration: %3, parts: %4%5"
 		).arg(dcId
 		).arg(index
@@ -252,179 +121,107 @@ void DownloadManagerMtproto::requestSucceeded(
 		return;
 	}
 
-	if (duration >= kBadRequestDurationThreshold) {
+	const auto limit = tg_download_sessions_success_limit(
+		_scheduler, dcId, index, amountAtRequestStart, duration);
+	if (limit < 0) {
 		DEBUG_LOG(("Duration too large, signaling time out."));
 		crl::on_main(this, [=] {
 			sessionTimedOut(dcId, index);
 		});
 		return;
 	}
-	if (amountAtRequestStart == data.maxWaitedAmount
-		&& data.maxWaitedAmount < kMaxWaitedInSession) {
-		data.maxWaitedAmount = std::min(
-			data.maxWaitedAmount + kDownloadPartSize,
-			kMaxWaitedInSession);
+	if (limit > 0) {
 		DEBUG_LOG(("Download (%1,%2) increased max waited amount %3."
 			).arg(dcId
 			).arg(index
-			).arg(data.maxWaitedAmount));
+			).arg(limit));
 	}
-	data.successes = std::min(data.successes + 1, kMaxTrackedSuccesses);
-	const auto notEnough = ranges::any_of(
-		dc.sessions,
-		_1 < (dc.sessionRemoveTimes + 1) * kRetryAddSessionSuccesses,
-		&DcSessionBalanceData::successes);
-	if (notEnough) {
-		return;
+	if (tg_download_sessions_record_success(_scheduler, dcId, index)) {
+		const auto count = tg_download_sessions_try_add(
+			_scheduler, dcId, crl::now());
+		if (count) {
+			DEBUG_LOG(("Download (%1,%2) adding, now sessions: %3"
+				).arg(dcId
+				).arg(count - 1
+				).arg(count));
+		}
 	}
-	for (auto &session : dc.sessions) {
-		session.successes = 0;
-	}
-	if (dc.timeouts > 0) {
-		--dc.timeouts;
-		return;
-	} else if (dc.sessions.size() == kMaxSessionsCount) {
-		return;
-	}
-	const auto now = crl::now();
-	const auto delay = (dc.sessionRemoveTimes + 1) * kRetryAddSessionTimeout;
-	if (dc.lastSessionRemove && now < dc.lastSessionRemove + delay) {
-		return;
-	}
-	dc.sessions.emplace_back();
-	DEBUG_LOG(("Download (%1,%2) adding, now sessions: %3"
-		).arg(dcId
-		).arg(dc.sessions.size() - 1
-		).arg(dc.sessions.size()));
 }
 
 int DownloadManagerMtproto::chooseSessionIndex(MTP::DcId dcId) const {
-	const auto i = _balanceData.find(dcId);
-	Assert(i != end(_balanceData));
-	const auto &sessions = i->second.sessions;
-	const auto j = ranges::min_element(
-		sessions,
-		ranges::less(),
-		&DcSessionBalanceData::requested);
-	return (j - begin(sessions));
+	return tg_download_sessions_choose(_scheduler, dcId);
 }
 
 void DownloadManagerMtproto::sessionTimedOut(MTP::DcId dcId, int index) {
-	const auto i = _balanceData.find(dcId);
-	if (i == end(_balanceData)) {
-		return;
-	}
-	auto &dc = i->second;
-	if (index >= dc.sessions.size()) {
+	if (!tg_download_sessions_has_session(_scheduler, dcId, index)) {
 		return;
 	}
 	DEBUG_LOG(("Download (%1,%2) session timed-out.").arg(dcId).arg(index));
-	for (auto &session : dc.sessions) {
-		session.successes = 0;
-	}
-	if (dc.sessions.size() == kStartSessionsCount
-		|| ++dc.timeouts < kRemoveSessionAfterTimeouts) {
+	const auto removed = tg_download_sessions_timeout(_scheduler, dcId);
+	if (removed < 0) {
 		return;
 	}
-	dc.timeouts = 0;
-	removeSession(dcId);
-}
-
-void DownloadManagerMtproto::removeSession(MTP::DcId dcId) {
-	auto &dc = _balanceData[dcId];
-	Assert(dc.sessions.size() > kStartSessionsCount);
-	const auto index = int(dc.sessions.size() - 1);
 	DEBUG_LOG(("Download (%1,%2) removing, now sessions: %3"
 		).arg(dcId
-		).arg(index
-		).arg(index));
-	auto &queue = _queues[dcId];
-	if (dc.sessionRemoveIndex == index) {
-		dc.sessionRemoveTimes = std::min(
-			dc.sessionRemoveTimes + 1,
-			kMaxTrackedSessionRemoves);
-	} else {
-		dc.sessionRemoveIndex = index;
-		dc.sessionRemoveTimes = 1;
+		).arg(removed
+		).arg(removed));
+	tg_download_sessions_begin_remove(_scheduler, dcId, removed);
+	for (auto position = std::size_t(0); ; ++position) {
+		const auto task = static_cast<Task*>(tg_download_sessions_task_at(
+			_scheduler, dcId, position));
+		if (!task) {
+			break;
+		}
+		task->removeSession(removed);
 	}
-	auto &session = dc.sessions.back();
-
-	// Make sure we don't send anything to that session while redirecting.
-	session.requested += kMaxWaitedInSession * kMaxSessionsCount;
-	queue.removeSession(index);
-	Assert(session.requested == kMaxWaitedInSession * kMaxSessionsCount);
-
-	dc.sessions.pop_back();
+	tg_download_sessions_finish_remove(_scheduler, dcId, removed);
 	// A part migrated here from another datacenter keeps the session alive.
-	if (!api().instance().killSessionIfIdle(MTP::downloadDcId(dcId, index))
-		&& !dc.totalRequested) {
+	if (!api().instance().killSessionIfIdle(MTP::downloadDcId(dcId, removed))
+		&& tg_download_sessions_is_idle(_scheduler, dcId)) {
 		killSessionsSchedule(dcId, true);
 	}
-
-	dc.lastSessionRemove = crl::now();
+	tg_download_sessions_mark_removed(_scheduler, dcId, crl::now());
 }
 
 void DownloadManagerMtproto::killSessionsSchedule(MTP::DcId dcId, bool retry) {
-	if (!_killSessionsWhen.contains(dcId)) {
-		_killSessionsWhen.emplace(dcId, KillSessionsWhen{
-			.when = crl::now() + kKillSessionTimeout,
-			.retry = retry,
-		});
+	if (!tg_download_sessions_has_idle_deadline(_scheduler, dcId)) {
+		tg_download_sessions_schedule_idle(_scheduler, dcId, crl::now(), retry);
 	}
 	if (!_killSessionsTimer.isActive()) {
-		_killSessionsTimer.callOnce(kKillSessionTimeout + 5);
-	}
-}
-
-void DownloadManagerMtproto::killSessionsCancel(MTP::DcId dcId) {
-	_killSessionsWhen.erase(dcId);
-	if (_killSessionsWhen.empty()) {
-		_killSessionsTimer.cancel();
+		_killSessionsTimer.callOnce(kIdleTimeout + 5);
 	}
 }
 
 void DownloadManagerMtproto::killSessions() {
 	const auto now = crl::now();
-	auto left = kKillSessionTimeout;
-	for (auto i = begin(_killSessionsWhen); i != end(_killSessionsWhen); ) {
-		auto &entry = i->second;
+	auto left = kIdleTimeout;
+	auto cursor = std::int64_t(INT32_MIN) - 1;
+	auto entry = IdleEntry();
+	while (tg_download_sessions_next_idle(_scheduler, cursor, &entry)) {
+		cursor = entry.dcId;
 		if (entry.when <= now) {
-			if (killSessions(i->first, entry.retry)) {
-				i = _killSessionsWhen.erase(i);
+			const auto retired = killSessions(entry.dcId, entry.retry);
+			if (!tg_download_sessions_finish_idle(
+					_scheduler, entry.dcId, now, retired, &entry.when)) {
 				continue;
 			}
-			entry.when = now + kKillSessionTimeout;
-			entry.retry = true;
 		}
-		if (entry.when - now < left) {
-			left = entry.when - now;
-		}
-		++i;
+		left = std::min(left, entry.when - now);
 	}
-	if (!_killSessionsWhen.empty()) {
+	if (tg_download_sessions_has_idle_deadlines(_scheduler)) {
 		_killSessionsTimer.callOnce(left);
 	}
 }
 
 bool DownloadManagerMtproto::killSessions(MTP::DcId dcId, bool retry) {
-	const auto i = _balanceData.find(dcId);
-	if (i == end(_balanceData)) {
+	const auto count = tg_download_sessions_prepare_idle(
+		_scheduler, dcId, retry);
+	if (!count) {
 		return true;
-	}
-	auto &dc = i->second;
-	Assert(dc.totalRequested == 0);
-	if (!retry) {
-		auto sessions = base::take(dc.sessions);
-		dc = DcBalanceData();
-		for (auto &session : sessions) {
-			Assert(session.requested == 0);
-			session = DcSessionBalanceData();
-		}
-		dc.sessions = base::take(sessions);
 	}
 	auto &instance = api().instance();
 	auto allRetired = true;
-	for (auto j = 0; j != kMaxSessionsCount; ++j) {
+	for (auto j = 0; j != count; ++j) {
 		if (!instance.killSessionIfIdle(MTP::downloadDcId(dcId, j))) {
 			allRetired = false;
 		}
