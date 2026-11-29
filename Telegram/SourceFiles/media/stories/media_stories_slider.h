@@ -22,6 +22,9 @@ struct TrackState;
 namespace Media::Stories {
 
 class Controller;
+namespace SliderRust {
+struct Segment;
+} // namespace SliderRust
 
 struct SliderData {
 	int index = 0;
@@ -52,7 +55,7 @@ private:
 	const std::unique_ptr<Media::View::PlaybackProgress> _progress;
 
 	std::unique_ptr<Ui::RpWidget> _widget;
-	std::vector<QRectF> _rects;
+	std::vector<SliderRust::Segment> _segments;
 	QRect _activeBoundingRect;
 
 	SliderData _data;

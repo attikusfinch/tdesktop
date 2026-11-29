@@ -9,6 +9,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "media/audio/media_audio.h"
 #include "media/stories/media_stories_controller.h"
+#include "media/stories/media_stories_slider_rust.h"
 #include "media/view/media_view_playback_progress.h"
 #include "ui/painter.h"
 #include "ui/rp_widget.h"
@@ -33,8 +34,11 @@ Slider::~Slider() {
 
 void Slider::show(SliderData data) {
 	resetProgress();
-	data.total = std::max(data.total, 1);
-	data.index = std::clamp(data.index, 0, data.total - 1);
+	const auto selection = SliderRust::tdesktop_story_slider_normalize(
+		data.index,
+		data.total);
+	data.index = selection.index;
+	data.total = selection.total;
 
 	if (_data == data) {
 		return;
@@ -45,7 +49,7 @@ void Slider::show(SliderData data) {
 	auto widget = std::make_unique<Ui::RpWidget>(parent);
 	const auto raw = widget.get();
 
-	_rects.resize(_data.total);
+	_segments.resize(_data.total);
 
 	raw->widthValue() | rpl::filter([=](int width) {
 		return (width >= st::storiesSliderWidth);
@@ -91,25 +95,18 @@ void Slider::resetProgress() {
 void Slider::layout(int width) {
 	const auto single = st::storiesSliderWidth;
 	const auto skip = st::storiesSliderSkip;
-	// width == single * max + skip * (max - 1);
-	// max == (width + skip) / (single + skip);
-	const auto max = (width + skip) / (single + skip);
-	Assert(max > 0);
-	const auto count = std::clamp(_data.total, 1, max);
-	const auto one = (width - (count - 1) * skip) / float64(count);
-	auto left = 0.;
-	for (auto i = 0; i != count; ++i) {
-		_rects[i] = QRectF(left, 0, one, single);
-		if (i == _data.index) {
-			const auto from = int(std::floor(left));
-			const auto size = int(std::ceil(left + one)) - from;
-			_activeBoundingRect = QRect(from, 0, size, single);
-		}
-		left += one + skip;
+	const auto [count, activeLeft, activeWidth] =
+		SliderRust::tdesktop_story_slider_layout(
+			{ _data.index, _data.total },
+			width,
+			single,
+			skip,
+			_segments.data());
+	Assert(count > 0);
+	if (_data.index < count) {
+		_activeBoundingRect = QRect(activeLeft, 0, activeWidth, single);
 	}
-	for (auto i = count; i != _rects.size(); ++i) {
-		_rects[i] = QRectF();
-	}
+	std::fill(_segments.begin() + count, _segments.end(), SliderRust::Segment{});
 }
 
 void Slider::paint(QRectF clip) {
@@ -119,20 +116,24 @@ void Slider::paint(QRectF clip) {
 	p.setBrush(st::mediaviewControlFg);
 	p.setPen(Qt::NoPen);
 	const auto radius = st::storiesSliderWidth / 2.;
-	for (auto i = 0; i != int(_rects.size()); ++i) {
-		if (_rects[i].isEmpty()) {
+	for (auto i = 0; i != int(_segments.size()); ++i) {
+		const auto &segment = _segments[i];
+		const auto rect = QRectF(segment.left, 0., segment.width, segment.height);
+		if (rect.isEmpty()) {
 			break;
-		} else if (!_rects[i].intersects(clip)) {
+		} else if (!rect.intersects(clip)) {
 			continue;
 		} else if (i == _data.index) {
 			const auto progress = _progress->value();
-			const auto full = _rects[i].width();
-			const auto height = _rects[i].height();
-			const auto min = height;
-			const auto activeWidth = std::max(full * progress, min);
-			const auto inactiveWidth = full - activeWidth + min;
-			const auto activeLeft = _rects[i].left();
-			const auto inactiveLeft = activeLeft + activeWidth - min;
+			const auto full = rect.width();
+			const auto height = rect.height();
+			const auto activeLeft = rect.left();
+			const auto [activeWidth, inactiveLeft, inactiveWidth] =
+				SliderRust::tdesktop_story_slider_fill(
+					progress,
+					activeLeft,
+					full,
+					height);
 			p.setOpacity(kOpacityInactive);
 			p.drawRoundedRect(
 				QRectF(inactiveLeft, 0, inactiveWidth, height),
@@ -149,7 +150,7 @@ void Slider::paint(QRectF clip) {
 			p.setOpacity((i < _data.index)
 				? kOpacityActive
 				: kOpacityInactive);
-			p.drawRoundedRect(_rects[i], radius, radius);
+			p.drawRoundedRect(rect, radius, radius);
 		}
 	}
 }
