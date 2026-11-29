@@ -20,6 +20,30 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 namespace Ui {
 
+using namespace SingleFilePreviewRust;
+
+namespace {
+
+Controls FileControls(AttachControls::Type type) {
+	return tdesktop_attach_single_file_controls(
+		type == AttachControls::Type::Full,
+		type == AttachControls::Type::EditOnly);
+}
+
+template <typename Layout>
+Geometry FileGeometry(int width, const Layout &layout, int checkSize = 0) {
+	return tdesktop_attach_single_file_geometry(
+		width,
+		st::boxPhotoPadding.left(),
+		st::boxPhotoPadding.right(),
+		layout.thumbSize,
+		layout.thumbSkip,
+		checkSize,
+		st::attachPreviewCaptionTopOffset);
+}
+
+} // namespace
+
 AbstractSingleFilePreview::AbstractSingleFilePreview(
 	QWidget *parent,
 	const style::ComposeControls &st,
@@ -48,16 +72,9 @@ AbstractSingleFilePreview::AbstractSingleFilePreview(
 	_editMedia->setIconOverride(&_st.files.buttonFileEdit);
 	_deleteMedia->setIconOverride(&_st.files.buttonFileDelete);
 
-	if (type == AttachControls::Type::Full) {
-		_deleteMedia->show();
-		_editMedia->show();
-	} else if (type == AttachControls::Type::EditOnly) {
-		_deleteMedia->hide();
-		_editMedia->show();
-	} else if (type == AttachControls::Type::None) {
-		_deleteMedia->hide();
-		_editMedia->hide();
-	}
+	const auto controls = FileControls(type);
+	_deleteMedia->setVisible(controls.showDelete);
+	_editMedia->setVisible(controls.showEdit);
 	setMouseTracking(true);
 }
 
@@ -84,22 +101,20 @@ rpl::producer<> AbstractSingleFilePreview::modifyRequests() const {
 }
 
 void AbstractSingleFilePreview::setRenameEnabled(bool enabled) {
-	if (_renameEnabled == enabled) {
-		return;
-	}
-	_renameEnabled = enabled;
-	if (!_renameEnabled) {
-		_namePressed = false;
+	if (tdesktop_attach_single_file_set_rename(&_interaction, enabled)) {
 		applyCursor(style::cur_default);
 	}
 }
 
 void AbstractSingleFilePreview::setSelectable(bool selectable) {
-	_selectable = selectable && (_type == AttachControls::Type::Full);
+	tdesktop_attach_single_file_set_selectable(
+		&_interaction,
+		selectable,
+		_type == AttachControls::Type::Full);
 }
 
 void AbstractSingleFilePreview::setSelectionMode(bool enabled) {
-	_selectionMode = enabled;
+	_interaction.selectionMode = enabled;
 }
 
 void AbstractSingleFilePreview::setSelected(
@@ -142,13 +157,11 @@ void AbstractSingleFilePreview::prepareThumbFor(
 		return;
 	}
 
-	auto originalWidth = preview.width();
-	auto originalHeight = preview.height();
 	const auto &st = st::attachPreviewThumbLayout;
-	auto thumbWidth = st.thumbSize;
-	if (originalWidth > originalHeight) {
-		thumbWidth = (originalWidth * st.thumbSize) / originalHeight;
-	}
+	const auto thumbWidth = tdesktop_attach_single_file_thumb_width(
+		preview.width(),
+		preview.height(),
+		st.thumbSize);
 	const auto options = Images::Option::RoundSmall;
 	data.fileThumb = PixmapFromImage(Images::Prepare(
 		preview,
@@ -159,20 +172,17 @@ void AbstractSingleFilePreview::prepareThumbFor(
 void AbstractSingleFilePreview::paintEvent(QPaintEvent *e) {
 	Painter p(this);
 
-	const auto w = width()
-		- st::boxPhotoPadding.left()
-		- st::boxPhotoPadding.right();
-	const auto &st = !isThumbedLayout(_data)
-		? st::attachPreviewLayout
-		: st::attachPreviewThumbLayout;
-	const auto nameleft = st.thumbSize + st.thumbSkip;
-	const auto nametop = st.nameTop;
-	const auto statustop = st.statusTop;
-	const auto x = (width() - w) / 2, y = 0;
+	const auto thumbed = isThumbedLayout(_data);
+	const auto &st = thumbed
+		? st::attachPreviewThumbLayout
+		: st::attachPreviewLayout;
+	const auto checkSize = _st.files.selectCheck.size;
+	const auto geometry = FileGeometry(width(), st, checkSize);
+	const auto x = geometry.left;
 
-	if (!isThumbedLayout(_data)) {
+	if (!thumbed) {
 		QRect inner(
-			style::rtlrect(x, y, st.thumbSize, st.thumbSize, width()));
+			style::rtlrect(x, 0, st.thumbSize, st.thumbSize, width()));
 		p.setPen(Qt::NoPen);
 
 		if (_data.fileIsAudio && !_data.fileThumb.isNull()) {
@@ -192,13 +202,12 @@ void AbstractSingleFilePreview::paintEvent(QPaintEvent *e) {
 		icon.paintInCenter(p, inner);
 	} else {
 		QRect rthumb(
-			style::rtlrect(x, y, st.thumbSize, st.thumbSize, width()));
+			style::rtlrect(x, 0, st.thumbSize, st.thumbSize, width()));
 		p.drawPixmap(rthumb.topLeft(), _data.fileThumb);
 	}
-	const auto checkSize = _st.files.selectCheck.size;
 	const auto check = style::rtlrect(
-		x + st.thumbSize - checkSize,
-		y + st.thumbSize - checkSize,
+		x + geometry.checkOffset,
+		geometry.checkOffset,
 		checkSize,
 		checkSize,
 		width());
@@ -206,28 +215,26 @@ void AbstractSingleFilePreview::paintEvent(QPaintEvent *e) {
 	p.setFont(st::semiboldFont);
 	p.setPen(_st.files.nameFg);
 	p.drawTextLeft(
-		x + nameleft,
-		y + nametop, width(),
+		geometry.nameLeft,
+		st.nameTop,
+		width(),
 		_data.name,
 		_data.nameWidth);
 
 	p.setFont(st::normalFont);
 	p.setPen(_st.files.statusFg);
 	p.drawTextLeft(
-		x + nameleft,
-		y + statustop,
+		geometry.nameLeft,
+		st.statusTop,
 		width(),
 		_data.statusText,
 		_data.statusWidth);
 	if (!_data.caption.isEmpty()) {
 		p.setPen(_st.files.nameFg);
-		const auto captionTop = y
-			+ st.thumbSize
-			+ st::attachPreviewCaptionTopOffset;
 		_data.caption.draw(p, {
 			.position = {
 				x,
-				captionTop,
+				geometry.captionTop,
 			},
 			.outerWidth = width(),
 			.availableWidth = _data.captionAvailableWidth,
@@ -239,62 +246,62 @@ void AbstractSingleFilePreview::paintEvent(QPaintEvent *e) {
 }
 
 void AbstractSingleFilePreview::resizeEvent(QResizeEvent *e) {
-	const auto w = width()
-		- st::boxPhotoPadding.left()
-		- st::boxPhotoPadding.right();
-	const auto x = (width() - w) / 2;
+	const auto controls = FileControls(_type);
 	const auto top = st::sendBoxFileGroupSkipTop;
-	auto right = st::sendBoxFileGroupSkipRight + x;
-	if (_type != AttachControls::Type::EditOnly) {
-		_deleteMedia->moveToRight(right, top);
-		right += st::sendBoxFileGroupEditInternalSkip + _deleteMedia->width();
+	const auto buttons = tdesktop_attach_single_file_buttons(
+		width(),
+		st::boxPhotoPadding.left(),
+		st::boxPhotoPadding.right(),
+		st::sendBoxFileGroupSkipRight,
+		st::sendBoxFileGroupEditInternalSkip,
+		_deleteMedia->width(),
+		controls.moveDelete);
+	if (controls.moveDelete) {
+		_deleteMedia->moveToRight(buttons.deleteRight, top);
 	}
-	_editMedia->moveToRight(right, top);
+	_editMedia->moveToRight(buttons.editRight, top);
 }
 
 bool AbstractSingleFilePreview::isThumbedLayout(const Data &data) const {
-	return (!data.fileThumb.isNull() && !data.fileIsAudio);
+	return tdesktop_attach_single_file_thumbed(
+		!data.fileThumb.isNull(),
+		data.fileIsAudio);
 }
 
 void AbstractSingleFilePreview::updateTextWidthFor(Data &data) {
 	const auto &st = !isThumbedLayout(data)
 		? st::attachPreviewLayout
 		: st::attachPreviewThumbLayout;
-	const auto buttonsCount = (_type == AttachControls::Type::EditOnly)
-		? 1
-		: (_type == AttachControls::Type::Full)
-		? 2
-		: 0;
-	const auto availableFileWidth = st::sendMediaPreviewSize
-		- st.thumbSize
-		- st.thumbSkip
-		// Right buttons.
-		- _st.files.buttonFile.width * buttonsCount
-		- st::sendBoxAlbumGroupEditInternalSkip * buttonsCount
-		- st::sendBoxAlbumGroupSkipRight;
-	const auto availableCaptionWidth = st::sendMediaPreviewSize
-		- _st.files.buttonFile.width * buttonsCount
-		- st::sendBoxAlbumGroupEditInternalSkip * buttonsCount
-		- st::sendBoxAlbumGroupSkipRight;
+	const auto available = tdesktop_attach_single_file_widths(
+		st::sendMediaPreviewSize,
+		st.thumbSize,
+		st.thumbSkip,
+		_st.files.buttonFile.width,
+		st::sendBoxAlbumGroupEditInternalSkip,
+		st::sendBoxAlbumGroupSkipRight,
+		FileControls(_type).count);
 	data.nameWidth = st::semiboldFont->width(data.name);
-	if (data.nameWidth > availableFileWidth) {
+	if (data.nameWidth > available.name) {
 		data.name = st::semiboldFont->elided(
 			data.name,
-			availableFileWidth,
+			available.name,
 			Qt::ElideMiddle);
 		data.nameWidth = st::semiboldFont->width(data.name);
 	}
 	data.statusWidth = st::normalFont->width(data.statusText);
-	data.captionAvailableWidth = availableCaptionWidth;
+	data.captionAvailableWidth = available.caption;
 }
 
 void AbstractSingleFilePreview::updateDataGeometry() {
 	const auto &st = !isThumbedLayout(_data)
 		? st::attachPreviewLayout
 		: st::attachPreviewThumbLayout;
-	const auto height = st.thumbSize + (_data.caption.isEmpty()
-		? 0
-		: (st::attachPreviewCaptionTopOffset + _data.caption.lineHeight()));
+	const auto hasCaption = !_data.caption.isEmpty();
+	const auto height = tdesktop_attach_single_file_height(
+		st.thumbSize,
+		FileGeometry(width(), st).captionTop,
+		hasCaption ? _data.caption.lineHeight() : 0,
+		hasCaption);
 	resize(width(), height);
 }
 
@@ -302,21 +309,15 @@ QRect AbstractSingleFilePreview::captionRect() const {
 	if (_data.caption.isEmpty()) {
 		return {};
 	}
-	const auto w = width()
-		- st::boxPhotoPadding.left()
-		- st::boxPhotoPadding.right();
 	const auto &st = !isThumbedLayout(_data)
 		? st::attachPreviewLayout
 		: st::attachPreviewThumbLayout;
-	const auto x = (width() - w) / 2;
-	const auto captionLineHeight = _data.caption.lineHeight();
-	const auto top = st.thumbSize
-		+ st::attachPreviewCaptionTopOffset;
+	const auto geometry = FileGeometry(width(), st);
 	return QRect(
-		x,
-		top,
+		geometry.left,
+		geometry.captionTop,
 		_data.captionAvailableWidth,
-		captionLineHeight) + st::attachPreviewCaptionRepaintMargin;
+		_data.caption.lineHeight()) + st::attachPreviewCaptionRepaintMargin;
 }
 
 void AbstractSingleFilePreview::setData(Data data) {
@@ -326,13 +327,11 @@ void AbstractSingleFilePreview::setData(Data data) {
 }
 
 void AbstractSingleFilePreview::mousePressEvent(QMouseEvent *e) {
-	if (e->button() != Qt::LeftButton) {
-		return;
-	} else if (selectingByClick(e->modifiers())) {
-		_selectPressed = true;
-	} else if (isOverName(e->pos())) {
-		_namePressed = true;
-	}
+	tdesktop_attach_single_file_press(
+		&_interaction,
+		e->button() == Qt::LeftButton,
+		e->modifiers().testFlag(Qt::ControlModifier),
+		isOverName(e->pos()));
 }
 
 void AbstractSingleFilePreview::mouseMoveEvent(QMouseEvent *e) {
@@ -342,43 +341,34 @@ void AbstractSingleFilePreview::mouseMoveEvent(QMouseEvent *e) {
 }
 
 void AbstractSingleFilePreview::mouseReleaseEvent(QMouseEvent *e) {
-	const auto selectPressed = base::take(_selectPressed);
-	const auto namePressed = base::take(_namePressed);
-	if (e->button() != Qt::LeftButton) {
-		return;
-	} else if (selectPressed && rect().contains(e->pos())) {
-		_selectRequests.fire({});
-	} else if (namePressed && isOverName(e->pos())) {
-		_renameRequests.fire({});
+	const auto action = tdesktop_attach_single_file_release(
+		&_interaction,
+		e->button() == Qt::LeftButton,
+		rect().contains(e->pos()),
+		isOverName(e->pos()));
+	switch (action) {
+	case Release::Select: _selectRequests.fire({}); break;
+	case Release::Rename: _renameRequests.fire({}); break;
+	case Release::None: break;
 	}
 }
 
 QRect AbstractSingleFilePreview::nameRect() const {
-	const auto w = width()
-		- st::boxPhotoPadding.left()
-		- st::boxPhotoPadding.right();
 	const auto &st = !isThumbedLayout(_data)
 		? st::attachPreviewLayout
 		: st::attachPreviewThumbLayout;
-	const auto nameleft = st.thumbSize + st.thumbSkip;
-	const auto nametop = st.nameTop;
-	const auto x = (width() - w) / 2, y = 0;
 	return style::rtlrect(
-		x + nameleft,
-		y + nametop,
+		FileGeometry(width(), st).nameLeft,
+		st.nameTop,
 		_data.nameWidth,
 		st::semiboldFont->height,
 		width());
 }
 
 bool AbstractSingleFilePreview::isOverName(QPoint point) const {
-	return _renameEnabled && !_selectionMode && nameRect().contains(point);
-}
-
-bool AbstractSingleFilePreview::selectingByClick(
-		Qt::KeyboardModifiers modifiers) const {
-	return _selectable
-		&& (_selectionMode || modifiers.testFlag(Qt::ControlModifier));
+	return tdesktop_attach_single_file_over_name(
+		&_interaction,
+		nameRect().contains(point));
 }
 
 void AbstractSingleFilePreview::applyCursor(style::cursor cursor) {
