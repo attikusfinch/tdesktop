@@ -62,7 +62,6 @@ private:
 	[[nodiscard]] int sizeControlShapeBottom() const;
 	[[nodiscard]] int sizeControlTop() const;
 	[[nodiscard]] int sizeControlBottom() const;
-	[[nodiscard]] float sizeControlRatioFromY(int y) const;
 	[[nodiscard]] int sizeControlYFromRatio(float ratio) const;
 	[[nodiscard]] QRectF sizeControlHandleRect(float64 progress) const;
 	[[nodiscard]] QRectF sizeControlHitRect(float64 progress) const;

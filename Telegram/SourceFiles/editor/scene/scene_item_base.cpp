@@ -9,6 +9,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "editor/editor_snapping_rust.h"
 #include "editor/scene/scene.h"
+#include "editor/scene/scene_item_base_rust.h"
 #include "lang/lang_keys.h"
 #include "ui/widgets/popup_menu.h"
 #include "ui/painter.h"
@@ -21,7 +22,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <QGraphicsSceneMouseEvent>
 #include <QStyleOptionGraphicsItem>
 #include <QtWidgets/QApplication>
-#include <QtMath>
 
 namespace Editor {
 namespace {
@@ -32,15 +32,8 @@ const auto kDuplicateSequence = QKeySequence("ctrl+d");
 const auto kDeleteSequence = QKeySequence("delete");
 const auto kBackspaceSequence = QKeySequence("backspace");
 
-constexpr auto kMinSizeRatio = 0.05;
-
 constexpr auto kStickyDuration = crl::time(150);
 constexpr auto kStickyLines = 5;
-
-auto Normalized(float64 angle) {
-	return angle
-		+ ((std::abs(angle) < 360) ? 0 : (-360 * (angle < 0 ? -1 : 1)));
-}
 
 [[nodiscard]] float64 StickyStart(
 		const QRectF &rect,
@@ -227,14 +220,12 @@ void ItemBase::mouseMoveEvent(QGraphicsSceneMouseEvent *event) {
 		const auto isLeft = (_handle == HandleType::Left);
 		if (!shift) {
 			// Resize.
-			const auto p = isLeft ? (mousePos * -1) : mousePos;
-			const auto dx = int(2.0 * p.x());
-			const auto dy = int(2.0 * p.y());
 			prepareGeometryChange();
-			_horizontalSize = std::clamp(
-				(dx > dy ? dx : dy),
-				_sizeLimits.min,
-				_sizeLimits.max);
+			_horizontalSize = ItemBaseRust::tdesktop_editor_item_resize_width(
+				mousePos.x(),
+				mousePos.y(),
+				isLeft,
+				{ _sizeLimits.min, _sizeLimits.max });
 			updateVerticalSize();
 		}
 
@@ -243,8 +234,10 @@ void ItemBase::mouseMoveEvent(QGraphicsSceneMouseEvent *event) {
 		const auto pos = mapToScene(mousePos);
 
 		const auto diff = pos - origin;
-		const auto angle = Normalized((isLeft ? 180 : 0)
-			+ (std::atan2(diff.y(), diff.x()) * 180 / M_PI));
+		const auto angle = ItemBaseRust::tdesktop_editor_item_rotation(
+			diff.x(),
+			diff.y(),
+			isLeft);
 		setRotation(shift
 			? (base::SafeRound(angle / kSnapAngle) * kSnapAngle)
 			: angle);
@@ -629,19 +622,19 @@ void ItemBase::handleActionKey(not_null<QKeyEvent*> e) {
 }
 
 QRectF ItemBase::rightHandleRect() const {
-	return QRectF(
-		(_horizontalSize / 2) - (_scaledHandleSize / 2),
-		0 - (_scaledHandleSize / 2),
-		_scaledHandleSize,
-		_scaledHandleSize);
+	return handleRect(false);
 }
 
 QRectF ItemBase::leftHandleRect() const {
-	return QRectF(
-		(-_horizontalSize / 2) - (_scaledHandleSize / 2),
-		0 - (_scaledHandleSize / 2),
+	return handleRect(true);
+}
+
+QRectF ItemBase::handleRect(bool left) const {
+	const auto rect = ItemBaseRust::tdesktop_editor_item_handle_rect(
+		_horizontalSize,
 		_scaledHandleSize,
-		_scaledHandleSize);
+		left);
+	return QRectF(rect.x, rect.y, rect.size, rect.size);
 }
 
 bool ItemBase::isHandling() const {
@@ -655,10 +648,14 @@ void ItemBase::resetDragging() {
 bool ItemBase::dragThresholdPassed(
 		not_null<QGraphicsSceneMouseEvent*> event) {
 	if (!_dragging) {
-		const auto delta = event->screenPos()
-			- event->buttonDownScreenPos(Qt::LeftButton);
-		const auto distance = QApplication::startDragDistance();
-		_dragging = (delta.manhattanLength() >= distance);
+		const auto current = event->screenPos();
+		const auto pressed = event->buttonDownScreenPos(Qt::LeftButton);
+		_dragging = ItemBaseRust::tdesktop_editor_item_drag_threshold(
+			current.x(),
+			current.y(),
+			pressed.x(),
+			pressed.y(),
+			QApplication::startDragDistance());
 	}
 	return _dragging;
 }
@@ -675,17 +672,14 @@ float64 ItemBase::verticalSize() const {
 	return _verticalSize;
 }
 
-float64 ItemBase::verticalMinimum() const {
-	return _verticalMinimumEnabled ? float64(_sizeLimits.min) : 1.;
-}
-
 void ItemBase::updateVerticalSize() {
-	const auto verticalSize = _horizontalSize * _aspectRatio;
-	const auto minimum = verticalMinimum();
-	_verticalSize = std::max(verticalSize, minimum);
-	if (verticalSize < minimum) {
-		_horizontalSize = _verticalSize / _aspectRatio;
-	}
+	const auto size = ItemBaseRust::tdesktop_editor_item_aspect_size(
+		_horizontalSize,
+		_aspectRatio,
+		_sizeLimits.min,
+		_verticalMinimumEnabled);
+	_verticalSize = size.vertical;
+	_horizontalSize = size.horizontal;
 }
 
 void ItemBase::setVerticalMinimumEnabled(bool enabled) {
@@ -706,20 +700,23 @@ void ItemBase::applyStretch(
 		float64 vertical,
 		bool allowBelowMinimum) {
 	prepareGeometryChange();
-	_horizontalSize = std::clamp(
+	const auto stretch = ItemBaseRust::tdesktop_editor_item_stretch(
 		horizontal,
-		allowBelowMinimum ? 1. : float64(_sizeLimits.min),
-		float64(_sizeLimits.max));
-	_verticalSize = std::clamp(
 		vertical,
-		allowBelowMinimum ? 1. : verticalMinimum(),
-		float64(_sizeLimits.max));
-	_aspectRatio = _verticalSize / _horizontalSize;
+		{ _sizeLimits.min, _sizeLimits.max },
+		_verticalMinimumEnabled,
+		allowBelowMinimum);
+	_horizontalSize = stretch.horizontal;
+	_verticalSize = stretch.vertical;
+	_aspectRatio = stretch.aspectRatio;
 }
 
 bool ItemBase::fitsMinimumSize() const {
-	return (_horizontalSize >= _sizeLimits.min)
-		&& (_verticalSize >= verticalMinimum());
+	return ItemBaseRust::tdesktop_editor_item_fits_minimum(
+		_horizontalSize,
+		_verticalSize,
+		_sizeLimits.min,
+		_verticalMinimumEnabled);
 }
 
 float64 ItemBase::scaledHandleSize() const {
@@ -758,17 +755,14 @@ void ItemBase::updateZoom(float64 zoom) {
 		_scaledHandleSize,
 		_scaledHandleSize) * 0.5;
 
-	const auto maxSide = std::max(
+	const auto limits = ItemBaseRust::tdesktop_editor_item_size_limits(
 		_imageSize.width(),
-		_imageSize.height());
-	_sizeLimits = {
-		.min = std::max(int(maxSide * kMinSizeRatio), 1),
-		.max = std::max(int(maxSide * _maxSizeRatio), 1),
-	};
-	_horizontalSize = std::clamp(
+		_imageSize.height(),
+		_maxSizeRatio);
+	_sizeLimits = { .min = limits.min, .max = limits.max };
+	_horizontalSize = ItemBaseRust::tdesktop_editor_item_limit_width(
 		_horizontalSize,
-		float64(_sizeLimits.min),
-		float64(_sizeLimits.max));
+		limits);
 	updateVerticalSize();
 
 	updatePens(QPen(
