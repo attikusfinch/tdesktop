@@ -1035,6 +1035,7 @@ PRIVATE
     editor/audio_track_timeline.h
     editor/color_picker.cpp
     editor/color_picker.h
+    editor/color_picker_rust.h
     editor/controllers/controllers.h
     editor/controllers/stickers_panel_controller.cpp
     editor/controllers/stickers_panel_controller.h

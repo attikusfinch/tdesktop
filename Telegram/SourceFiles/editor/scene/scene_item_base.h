@@ -196,9 +196,9 @@ private:
 	};
 
 	HandleType handleType(const QPointF &pos) const;
+	QRectF handleRect(bool left) const;
 	QRectF rightHandleRect() const;
 	QRectF leftHandleRect() const;
-	[[nodiscard]] float64 verticalMinimum() const;
 	void updateVerticalSize();
 	void updatePens(QPen pen);
 	void handleActionKey(not_null<QKeyEvent*> e);

@@ -239,6 +239,7 @@ PRIVATE
     editor/scene/scene_item_animated.h
     editor/scene/scene_item_base.cpp
     editor/scene/scene_item_base.h
+    editor/scene/scene_item_base_rust.h
     editor/scene/scene_item_canvas.cpp
     editor/scene/scene_item_canvas.h
     editor/scene/scene_item_image.cpp

@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "editor/color_picker.h"
 
+#include "editor/color_picker_rust.h"
+
 #include "base/basic_types.h"
 #include "lang/lang_keys.h"
 #include "lottie/lottie_icon.h"
@@ -26,46 +28,25 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace Editor {
 namespace {
 
-constexpr auto kMinBrushSize = 0.1;
-constexpr auto kMinBrushWidth = 1.;
-constexpr auto kMaxBrushWidth = 25.;
-
 constexpr auto kCircleDuration = crl::time(200);
 constexpr auto kSizeControlSwitchDuration = crl::time(140);
 constexpr auto kColorButtonSwitchDuration = crl::time(140);
 
-inline float64 InterpolateF(float64 a, float64 b, float64 b_ratio) {
-	return a + float64(b - a) * b_ratio;
-};
+using namespace ColorPickerRust;
 
-inline float64 InterpolationRatio(int from, int to, int result) {
-	return (result - from) / float64(to - from);
-};
+// Rust uses the enum values, which differ from the palette's tool order.
+static_assert(static_cast<uint8>(Brush::Tool::Pen) == 0);
+static_assert(static_cast<uint8>(Brush::Tool::Arrow) == 1);
+static_assert(static_cast<uint8>(Brush::Tool::Marker) == 2);
+static_assert(static_cast<uint8>(Brush::Tool::Eraser) == 3);
+static_assert(static_cast<uint8>(Brush::Tool::Blur) == 4);
 
 [[nodiscard]] int ToolIndex(Brush::Tool tool) {
-	switch (tool) {
-	case Brush::Tool::Pen: return 0;
-	case Brush::Tool::Arrow: return 1;
-	case Brush::Tool::Marker: return 2;
-	case Brush::Tool::Blur: return 3;
-	case Brush::Tool::Eraser: return 4;
-	}
-	return 0;
+	return tdesktop_color_picker_tool_index(static_cast<uint8>(tool));
 }
 
 [[nodiscard]] Brush::Tool ToolFromIndex(int index) {
-	switch (index) {
-	case 0: return Brush::Tool::Pen;
-	case 1: return Brush::Tool::Arrow;
-	case 2: return Brush::Tool::Marker;
-	case 3: return Brush::Tool::Blur;
-	case 4: return Brush::Tool::Eraser;
-	}
-	return Brush::Tool::Pen;
-}
-
-[[nodiscard]] bool FixedColorTool(Brush::Tool tool) {
-	return (tool == Brush::Tool::Eraser) || (tool == Brush::Tool::Blur);
+	return static_cast<Brush::Tool>(tdesktop_color_picker_tool_from_index(index));
 }
 
 [[nodiscard]] QColor FixedToolColor() {
@@ -73,7 +54,7 @@ inline float64 InterpolationRatio(int from, int to, int result) {
 }
 
 void NormalizeBrushColor(Brush &brush) {
-	if (FixedColorTool(brush.tool)) {
+	if (tdesktop_color_picker_fixed_color(static_cast<uint8>(brush.tool))) {
 		brush.color = FixedToolColor();
 	}
 }
@@ -453,7 +434,7 @@ ColorPicker::ColorPicker(
 				e->pos());
 			const auto inControl = sizeControlHitRect(progress).contains(
 				e->pos());
-			if (!inHandle && !inControl) {
+			if (!tdesktop_color_picker_press_hits(inHandle, inControl)) {
 				return;
 			}
 			_sizeControlPositionAnimation.stop();
@@ -680,9 +661,10 @@ void ColorPicker::setVisible(bool visible, anim::type animated) {
 
 void ColorPicker::setRowVisible(bool visible) {
 	_colorButton->setVisible(visible && !_paletteVisible);
-	const auto showTools = visible
-		&& !_paletteVisible
-		&& !_toolSelectionSuppressed;
+	const auto showTools = tdesktop_color_picker_show_tools(
+		visible,
+		_paletteVisible,
+		_toolSelectionSuppressed);
 	_toolSelection->setVisible(showTools);
 	for (const auto &button : _toolButtons) {
 		button->setVisible(visible && !_paletteVisible);
@@ -753,7 +735,9 @@ rpl::producer<> ColorPicker::toolClicks() const {
 
 bool ColorPicker::preventHandleKeyPress() const {
 	return _sizeControl->isVisible()
-		&& (_sizeControlAnimation.animating() || _sizeDown.pressed);
+		&& tdesktop_color_picker_blocks_keys(
+			_sizeControlAnimation.animating(),
+			_sizeDown.pressed);
 }
 
 void ColorPicker::rebuildPalette() {
@@ -780,11 +764,8 @@ void ColorPicker::rebuildPalette() {
 			- rect::m::sum::h(padding)
 			- st::photoEditorUndoButton.width
 			- st::photoEditorRedoButton.width;
-		const auto count = int(colors.size());
-		const auto paletteWidth = count * size
-			+ (count - 1) * gap
-			+ (gap + size);
-		if (paletteWidth > barWidth && colors.size() > 2) {
+		if (tdesktop_color_picker_drop_swatch(
+				int(colors.size()), size, gap, barWidth)) {
 			colors.erase(colors.end() - 2);
 		}
 	}
@@ -860,28 +841,24 @@ void ColorPicker::updatePaletteGeometry() {
 	const auto size = st::photoEditorColorPaletteItemSize;
 	const auto gap = st::photoEditorColorPaletteGap;
 	const auto count = int(_paletteButtons.size());
-	const auto plusSize = size;
-	const auto width = (count * size)
-		+ ((count > 0) ? (count - 1) * gap : 0)
-		+ gap + plusSize;
-	const auto height = std::max(size, plusSize);
+	const auto layout = tdesktop_color_picker_palette_layout(count, size, gap);
 
-	_paletteWrap->resize(width, height);
+	_paletteWrap->resize(layout.width, size);
 	auto x = 0;
 	for (const auto &button : _paletteButtons) {
 		button->resize(size, size);
-		button->move(x, (height - size) / 2);
-		x += size + gap;
+		button->move(x, 0);
+		x += layout.step;
 	}
 	if (_palettePlus) {
-		_palettePlus->resize(plusSize, plusSize);
-		_palettePlus->move(x, (height - plusSize) / 2);
+		_palettePlus->resize(size, size);
+		_palettePlus->move(x, 0);
 	}
 
 	if (_colorButtonCenter.isNull()) {
 		return;
 	}
-	_paletteWrap->move(_colorButtonCenter - QPoint(width / 2, height / 2));
+	_paletteWrap->move(_colorButtonCenter - QPoint(layout.width / 2, size / 2));
 }
 
 void ColorPicker::setPaletteVisible(bool visible) {
@@ -891,7 +868,10 @@ void ColorPicker::setPaletteVisible(bool visible) {
 	_paletteVisible = visible;
 	_paletteWrap->setVisible(visible);
 	_colorButton->setVisible(!visible);
-	const auto showTools = !visible && !_toolSelectionSuppressed;
+	const auto showTools = tdesktop_color_picker_show_tools(
+		true,
+		visible,
+		_toolSelectionSuppressed);
 	_toolSelection->setVisible(showTools);
 	for (const auto &button : _toolButtons) {
 		button->setVisible(!visible);
@@ -907,38 +887,29 @@ void ColorPicker::moveSizeControl(const QSize &size) {
 	if (size.isEmpty()) {
 		return;
 	}
-	const auto areaWidth = std::min(
+	const auto area = tdesktop_color_picker_slider_hover_area(
 		size.width(),
+		size.height(),
+		_canvasRect.y(),
+		_canvasRect.height(),
+		_sizeControl->height(),
 		st::photoEditorBrushSizeControlHitPadding);
-	const auto areaTop = (_canvasRect.height() > 0)
-		? _canvasRect.y()
-		: (size.height() - _sizeControl->height()) / 2;
-	const auto areaHeight = (_canvasRect.height() > 0)
-		? _canvasRect.height()
-		: _sizeControl->height();
-	_sizeControlHoverArea->setGeometry(
-		0,
-		std::clamp(areaTop, 0, std::max(0, size.height() - areaHeight)),
-		areaWidth,
-		std::min(areaHeight, size.height()));
+	_sizeControlHoverArea->setGeometry(0, area.top, area.width, area.height);
 
-	const auto collapsedCenterX = sizeControlCurrentCenterX(0.)
-		- st::photoEditorBrushSizeControlLeftSkip;
-	const auto collapsedLeft = collapsedCenterX
-		- (float64(st::photoEditorBrushSizeControlCollapsedWidth) / 2.);
-	const auto y = (_canvasRect.height() > 0)
-		? (rect::center(_canvasRect).y() - _sizeControl->height() / 2)
-		: ((size.height() - _sizeControl->height()) / 2);
-	const auto diff = size.height() - _sizeControl->height();
+	const auto hasCanvas = (_canvasRect.height() > 0);
 	_sizeControl->move(
-		-int(base::SafeRound(collapsedLeft)),
-		std::clamp(y, 0, std::max(0, diff)));
+		st::photoEditorBrushSizeControlLeftSkip
+			- st::photoEditorBrushSizeControlHitPadding,
+		tdesktop_color_picker_slider_y(
+			size.height(),
+			_sizeControl->height(),
+			hasCanvas,
+			hasCanvas ? rect::center(_canvasRect).y() : 0));
 }
 
 void ColorPicker::updateSizeControlExpanded() {
-	const auto expanded = _sizeDown.pressed
-		|| _sizeHoverAreaHovered
-		|| _sizeControlHovered;
+	const auto expanded = tdesktop_color_picker_expanded(
+		_sizeDown.pressed, _sizeHoverAreaHovered, _sizeControlHovered);
 	if (_sizeControlExpanded == expanded
 		&& !_sizeControlAnimation.animating()) {
 		return;
@@ -957,8 +928,10 @@ void ColorPicker::updateSizeControlExpanded() {
 }
 
 void ColorPicker::updateSizeControlMousePosition(int y) {
-	_sizeDown.y = std::clamp(y, sizeControlTop(), sizeControlBottom());
-	_brush.sizeRatio = sizeControlRatioFromY(_sizeDown.y);
+	const auto position = tdesktop_color_picker_mouse_position(
+		y, sizeControlTop(), sizeControlBottom());
+	_sizeDown.y = position.y;
+	_brush.sizeRatio = position.ratio;
 	storeCurrentBrush();
 }
 
@@ -977,7 +950,7 @@ void ColorPicker::updateSizeControlPositionFromRatio(bool animated) {
 	_sizeControlPositionAnimation.stop();
 	_sizeControlPositionAnimation.start([=] {
 		const auto progress = _sizeControlPositionAnimation.value(1.);
-		_sizeDown.y = anim::interpolate(
+		_sizeDown.y = tdesktop_color_picker_interpolate(
 			_sizeControlPositionFrom,
 			_sizeControlPositionTo,
 			progress);
@@ -1004,30 +977,9 @@ int ColorPicker::sizeControlBottom() const {
 		- (st::photoEditorBrushSizeControlExpandedBottomWidth / 2);
 }
 
-float ColorPicker::sizeControlRatioFromY(int y) const {
-	const auto top = sizeControlTop();
-	const auto bottom = sizeControlBottom();
-	if (bottom <= top) {
-		return 1.f;
-	}
-	const auto ratio = 1. - InterpolationRatio(top, bottom, y);
-	return std::clamp(ratio, kMinBrushSize, 1.0);
-}
-
 int ColorPicker::sizeControlYFromRatio(float ratio) const {
-	const auto top = sizeControlTop();
-	const auto bottom = sizeControlBottom();
-	if (bottom <= top) {
-		return top;
-	}
-	const auto normalized = std::clamp(
-		(ratio - kMinBrushSize) / (1.0 - kMinBrushSize),
-		0.0,
-		1.0);
-	return std::clamp(
-		anim::interpolate(bottom, top, normalized),
-		top,
-		bottom);
+	return tdesktop_color_picker_y_from_ratio(
+		ratio, sizeControlTop(), sizeControlBottom());
 }
 
 QRectF ColorPicker::sizeControlHandleRect(float64 progress) const {
@@ -1042,7 +994,7 @@ QRectF ColorPicker::sizeControlHandleRect(float64 progress) const {
 
 QRectF ColorPicker::sizeControlHitRect(float64 progress) const {
 	const auto collapsed = st::photoEditorBrushSizeControlCollapsedWidth;
-	const auto width = float64(anim::interpolate(
+	const auto width = float64(tdesktop_color_picker_interpolate(
 		collapsed,
 		st::photoEditorBrushSizeControlExpandedTopWidth,
 		progress));
@@ -1058,7 +1010,7 @@ QRectF ColorPicker::sizeControlHitRect(float64 progress) const {
 
 QPainterPath ColorPicker::sizeControlShapePath(float64 progress) const {
 	const auto collapsed = st::photoEditorBrushSizeControlCollapsedWidth;
-	const auto topWidth = float64(anim::interpolate(
+	const auto topWidth = float64(tdesktop_color_picker_interpolate(
 		collapsed,
 		st::photoEditorBrushSizeControlExpandedTopWidth,
 		progress));
@@ -1066,7 +1018,7 @@ QPainterPath ColorPicker::sizeControlShapePath(float64 progress) const {
 	const auto adjustedTopWidth = std::max(
 		0.,
 		topWidth - float64(topInset * 2));
-	const auto bottomWidth = float64(anim::interpolate(
+	const auto bottomWidth = float64(tdesktop_color_picker_interpolate(
 		collapsed,
 		st::photoEditorBrushSizeControlExpandedBottomWidth,
 		progress));
@@ -1097,21 +1049,19 @@ QPainterPath ColorPicker::sizeControlShapePath(float64 progress) const {
 }
 
 float64 ColorPicker::sizeControlCurrentCenterX(float64 progress) const {
-	const auto from = float64(st::photoEditorBrushSizeControlCollapsedWidth)
-		/ 2.;
-	const auto to = float64(st::photoEditorBrushSizeControlExpandShift)
-		+ float64(st::photoEditorBrushSizeControlExpandedTopWidth) / 2.;
-	return float64(st::photoEditorBrushSizeControlHitPadding)
-		+ InterpolateF(from, to, progress);
+	return tdesktop_color_picker_center_x(
+		st::photoEditorBrushSizeControlHitPadding,
+		st::photoEditorBrushSizeControlCollapsedWidth,
+		st::photoEditorBrushSizeControlExpandShift,
+		st::photoEditorBrushSizeControlExpandedTopWidth,
+		progress);
 }
 
 float64 ColorPicker::sizeControlHandleSize() const {
-	const auto width = kMinBrushWidth
-		+ (kMaxBrushWidth - kMinBrushWidth) * _brush.sizeRatio;
-	return std::clamp(
-		width,
-		float64(st::photoEditorBrushSizeControlExpandedBottomWidth),
-		float64(st::photoEditorBrushSizeControlExpandedTopWidth));
+	return tdesktop_color_picker_handle_size(
+		_brush.sizeRatio,
+		st::photoEditorBrushSizeControlExpandedBottomWidth,
+		st::photoEditorBrushSizeControlExpandedTopWidth);
 }
 
 } // namespace Editor
