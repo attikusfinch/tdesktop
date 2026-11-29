@@ -1808,6 +1808,7 @@ PRIVATE
     media/streaming/media_streaming_loader_mtproto.h
     media/streaming/media_streaming_player.cpp
     media/streaming/media_streaming_player.h
+    media/streaming/media_streaming_player_rust.h
     media/streaming/media_streaming_reader.cpp
     media/streaming/media_streaming_reader.h
     media/streaming/media_streaming_round_preview.cpp
