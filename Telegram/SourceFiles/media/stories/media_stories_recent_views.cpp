@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "media/stories/media_stories_recent_views.h"
 
+#include "media/stories/media_stories_recent_views_rust.h"
+
 #include "api/api_who_reacted.h" // FormatReadDate.
 #include "chat_helpers/compose/compose_show.h"
 #include "data/stickers/data_custom_emoji.h"
@@ -33,8 +35,34 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace Media::Stories {
 namespace {
 
-constexpr auto kAddPerPage = 50;
-constexpr auto kLoadViewsPages = 2;
+using namespace RecentViewsRust;
+
+static_assert(int(RecentViewsType::Other) == 0);
+static_assert(int(RecentViewsType::Self) == 1);
+static_assert(int(RecentViewsType::Channel) == 2);
+static_assert(int(RecentViewsType::Changelog) == 3);
+
+extern "C" {
+
+static bool ReadRecentViewsPeerFlag(const void *context, PeerFlag flag) {
+	const auto peer = static_cast<const PeerData*>(context);
+	switch (flag) {
+	case PeerFlag::Self: return peer->isSelf();
+	case PeerFlag::Broadcast: return peer->isBroadcast();
+	case PeerFlag::Service: return peer->isServiceUser();
+	}
+	return false;
+}
+
+static bool ReadRecentViewsAdminRights(const void *context) {
+	return static_cast<const ChannelData*>(context)->hasAdminRights();
+}
+
+static bool ReadRecentViewsRepostCaption(const void *context) {
+	return !static_cast<const Data::Story*>(context)->caption().empty();
+}
+
+} // extern "C"
 
 [[nodiscard]] rpl::producer<std::vector<Ui::GroupCallUser>> ContentByUsers(
 		const std::vector<not_null<PeerData*>> &list) {
@@ -129,11 +157,18 @@ constexpr auto kLoadViewsPages = 2;
 [[nodiscard]] QString ComposeRepostStatus(
 		const QString &date,
 		not_null<Data::Story*> repost) {
-	return date + (repost->repostModified()
-		? (' ' + Ui::kQBullet + ' ' + tr::lng_edited(tr::now))
-		: !repost->caption().empty()
-		? (' ' + Ui::kQBullet + ' ' + tr::lng_commented(tr::now))
-		: QString());
+	switch (tdesktop_story_recent_views_repost_status(
+			repost->repostModified(),
+			repost.get(),
+			ReadRecentViewsRepostCaption)) {
+	case RepostStatus::Edited:
+		return date + (' ' + Ui::kQBullet + ' ' + tr::lng_edited(tr::now));
+	case RepostStatus::Commented:
+		return date + (' ' + Ui::kQBullet + ' ' + tr::lng_commented(tr::now));
+	case RepostStatus::Date:
+		return date + QString();
+	}
+	Unexpected("Repost status.");
 }
 
 } // namespace
@@ -141,20 +176,18 @@ constexpr auto kLoadViewsPages = 2;
 RecentViewsType RecentViewsTypeFor(
 		not_null<PeerData*> peer,
 		bool videoStream) {
-	return videoStream
-		? RecentViewsType::Other
-		: peer->isSelf()
-		? RecentViewsType::Self
-		: peer->isBroadcast()
-		? RecentViewsType::Channel
-		: peer->isServiceUser()
-		? RecentViewsType::Changelog
-		: RecentViewsType::Other;
+	return tdesktop_story_recent_views_type(
+		videoStream,
+		peer.get(),
+		ReadRecentViewsPeerFlag);
 }
 
 bool CanViewReactionsFor(not_null<PeerData*> peer) {
 	if (const auto channel = peer->asChannel()) {
-		return channel->amCreator() || channel->hasAdminRights();
+		return tdesktop_story_recent_views_rights(
+			channel->amCreator(),
+			channel,
+			ReadRecentViewsAdminRights);
 	}
 	return false;
 }
@@ -196,10 +229,12 @@ void RecentViews::show(
 		|| (_data.forwards != data.forwards)
 		|| (_data.reactions != data.reactions);
 	const auto usersChanged = !_userpics || (_data.list != data.list);
-	const auto canViewReactions = data.canViewReactions
-		&& (data.reactions > 0 || data.forwards > 0);
 	_data = data;
-	if (_data.type != RecentViewsType::Self && !canViewReactions) {
+	if (!tdesktop_story_recent_views_show_summary(
+			_data.type,
+			data.canViewReactions,
+			data.reactions,
+			data.forwards)) {
 		_text = {};
 		_clickHandlerLifetime.destroy();
 		_userpicsLifetime.destroy();
@@ -221,8 +256,7 @@ void RecentViews::show(
 		refreshClickHandler();
 	}
 
-	if (_data.type != RecentViewsType::Channel
-		&& _data.type != RecentViewsType::Changelog) {
+	if (!tdesktop_story_recent_views_has_footer(_data.type)) {
 		_likeIcon = nullptr;
 		_likeWrap = nullptr;
 		_viewsWrap = nullptr;
@@ -249,8 +283,9 @@ Ui::RpWidget *RecentViews::likeIconWidget() const {
 }
 
 void RecentViews::refreshClickHandler() {
-	const auto nowEmpty = (_data.type != RecentViewsType::Channel)
-		&& _data.list.empty();
+	const auto nowEmpty = !tdesktop_story_recent_views_has_menu(
+		_data.type,
+		_data.list.empty());
 	const auto wasEmpty = !_clickHandlerLifetime;
 	const auto raw = _widget.get();
 	if (wasEmpty == nowEmpty) {
@@ -407,47 +442,63 @@ void RecentViews::updateViewsReactionsGeometry() {
 }
 
 void RecentViews::updatePartsGeometry() {
-	const auto skip = st::storiesRecentViewsSkip;
-	const auto full = _userpicsWidth + skip + _text.maxWidth();
-	const auto add = (_data.type == RecentViewsType::Channel)
-		? st::storiesChannelReactionsTextTop
-		: 0;
-	const auto use = std::min(full, _outer.width());
-	const auto ux = _outer.x() + (_outer.width() - use) / 2;
-	const auto uheight = st::storiesWhoViewed.userpics.size;
-	const auto uy = _outer.y() + (_outer.height() - uheight) / 2 + add;
-	const auto tx = ux + _userpicsWidth + skip;
-	const auto theight = st::normalFont->height;
-	const auto ty = _outer.y() + (_outer.height() - theight) / 2 + add;
-	const auto my = std::min(uy, ty);
-	const auto mheight = std::max(uheight, theight);
-	const auto padding = skip;
-	_userpicsPosition = QPoint(padding, uy - my);
-	_textPosition = QPoint(tx - ux + padding, ty - my);
-	_widget->setGeometry(ux - padding, my, use + 2 * padding, mheight);
+	const auto geometry = tdesktop_story_recent_views_parts_geometry(
+		_outer.x(),
+		_outer.y(),
+		_outer.width(),
+		_outer.height(),
+		_userpicsWidth,
+		st::storiesWhoViewed.userpics.size,
+		_text.maxWidth(),
+		st::normalFont->height,
+		st::storiesRecentViewsSkip,
+		(_data.type == RecentViewsType::Channel)
+			? st::storiesChannelReactionsTextTop
+			: 0);
+	_userpicsPosition = QPoint(geometry.userpicsX, geometry.userpicsY);
+	_textPosition = QPoint(geometry.textX, geometry.textY);
+	_widget->setGeometry(
+		geometry.x,
+		geometry.y,
+		geometry.width,
+		geometry.height);
 	_widget->update();
 }
 
 void RecentViews::updateText() {
-	const auto text = (_data.type == RecentViewsType::Channel)
-		? tr::lng_stories_view_reactions(tr::now)
-		: _data.views
-		? (tr::lng_stories_views(tr::now, lt_count, _data.views)
-			+ (_data.reactions
-				? (u"  "_q + QChar(10084) + QString::number(_data.reactions))
-				: QString()))
-		: tr::lng_stories_no_views(tr::now);
+	const auto summary = tdesktop_story_recent_views_summary_text(
+		_data.type,
+		_data.views,
+		_data.reactions);
+	const auto text = [&]() -> QString {
+		switch (summary) {
+		case SummaryText::Reactions:
+			return tr::lng_stories_view_reactions(tr::now);
+		case SummaryText::Views:
+			return tr::lng_stories_views(tr::now, lt_count, _data.views)
+				+ QString();
+		case SummaryText::ViewsWithReactions:
+			return tr::lng_stories_views(tr::now, lt_count, _data.views)
+				+ u"  "_q + QChar(10084) + QString::number(_data.reactions);
+		case SummaryText::NoViews:
+			return tr::lng_stories_no_views(tr::now);
+		}
+		Unexpected("Recent views summary.");
+	}();
 	_text.setText(st::defaultTextStyle, text);
 	updatePartsGeometry();
 }
 
 void RecentViews::showMenu() {
-	if (_menu
-		|| (_data.type != RecentViewsType::Channel && _data.list.empty())) {
+	if (_menu || !tdesktop_story_recent_views_has_menu(
+			_data.type,
+			_data.list.empty())) {
 		return;
 	}
 
-	const auto views = _controller->views(kAddPerPage * 2, true);
+	const auto views = _controller->views(
+		tdesktop_story_recent_views_initial_limit(),
+		true);
 	if (views.list.empty() && !views.total) {
 		return;
 	}
@@ -457,18 +508,15 @@ void RecentViews::showMenu() {
 	_menu = base::make_unique_q<PopupMenu>(
 		_widget.get(),
 		st::storiesViewsMenu);
-	auto count = 0;
 	const auto session = &_controller->story()->session();
-	const auto added = std::min(int(views.list.size()), kAddPerPage);
-	const auto add = std::min(views.total, kAddPerPage);
+	const auto rows = tdesktop_story_recent_views_initial_rows(
+		views.list.size(),
+		views.total);
 	const auto now = QDateTime::currentDateTime();
-	for (const auto &entry : views.list) {
-		addMenuRow(entry, now);
-		if (++count >= add) {
-			break;
-		}
+	for (auto i = 0; i != rows.entries; ++i) {
+		addMenuRow(views.list[i], now);
 	}
-	while (count++ < add) {
+	for (auto i = 0; i != rows.placeholders; ++i) {
 		addMenuRowPlaceholder(session);
 	}
 	rpl::merge(
@@ -477,12 +525,11 @@ void RecentViews::showMenu() {
 			_menu->scrollTopValue(),
 			_menuEntriesCount.value()
 		) | rpl::filter([=](int scrollTop, int count) {
-			const auto fullHeight = count
-				* (st::defaultWhoRead.photoSkip * 2
-					+ st::defaultWhoRead.photoSize);
-			return fullHeight
-				< (scrollTop
-					+ st::storiesViewsMenu.maxHeight * kLoadViewsPages);
+			return tdesktop_story_recent_views_load_near_end(
+				count,
+				st::defaultWhoRead.photoSkip * 2 + st::defaultWhoRead.photoSize,
+				scrollTop,
+				st::storiesViewsMenu.maxHeight);
 		}) | rpl::to_empty
 	) | rpl::on_next([=] {
 		rebuildMenuTail();
@@ -506,7 +553,7 @@ void RecentViews::showMenu() {
 		geometry.x() + (_widget->width() - size.width()) / 2,
 		geometry.y()));
 
-	_menuEntriesCount = _menuEntriesCount.current() + added;
+	_menuEntriesCount = _menuEntriesCount.current() + rows.counted;
 }
 
 void RecentViews::addMenuRow(Data::StoryView entry, const QDateTime &now) {
@@ -519,12 +566,17 @@ void RecentViews::addMenuRow(Data::StoryView entry, const QDateTime &now) {
 	const auto forward = entry.forwardId
 		? peer->owner().message({ peer->id, entry.forwardId })
 		: nullptr;
+	const auto row = tdesktop_story_recent_views_row(bool(repost), forward != nullptr);
 	const auto date = Api::FormatReadDate(
-		repost ? (*repost)->date() : forward ? forward->date() : entry.date,
+		(row.date == RowSource::Repost)
+			? (*repost)->date()
+			: (row.date == RowSource::Forward)
+			? forward->date()
+			: entry.date,
 		now);
-	const auto type = forward
+	const auto type = (row.type == RowSource::Forward)
 		? Ui::WhoReactedType::Forwarded
-		: repost
+		: (row.type == RowSource::Repost)
 		? Ui::WhoReactedType::Reposted
 		: Ui::WhoReactedType::Viewed;
 	const auto status = repost ? ComposeRepostStatus(date, *repost) : date;
@@ -600,14 +652,17 @@ void RecentViews::addMenuRowPlaceholder(not_null<Main::Session*> session) {
 
 void RecentViews::rebuildMenuTail() {
 	const auto elements = _menuEntries.size() - _menuPlaceholderCount;
-	const auto views = _controller->views(elements + kAddPerPage, false);
+	const auto views = _controller->views(
+		tdesktop_story_recent_views_tail_limit(elements),
+		false);
 	if (views.list.size() <= elements) {
 		return;
 	}
 	const auto now = QDateTime::currentDateTime();
-	const auto added = std::min(
-		_menuPlaceholderCount + kAddPerPage,
-		int(views.list.size() - elements));
+	const auto added = tdesktop_story_recent_views_tail_rows(
+		elements,
+		views.list.size(),
+		_menuPlaceholderCount);
 	const auto height = _menu->height();
 	for (auto i = elements, till = i + added; i != till; ++i) {
 		const auto &entry = views.list[i];
