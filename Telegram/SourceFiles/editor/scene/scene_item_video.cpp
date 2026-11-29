@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "editor/scene/scene_item_video.h"
 
 #include "editor/editor_audio_menu.h"
+#include "editor/video/video_clip_rust.h"
 #include "ui/rect.h"
 
 #include <QtGui/QPainterPath>
@@ -62,18 +63,12 @@ bool ItemVideo::atInitialState() const {
 		return false;
 	}
 	const auto current = _clip->state();
-	if (std::abs(_initialState.volume - current.volume) > 0.01) {
-		return false;
-	}
-	const auto duration = _clip->duration();
-	const auto isUntrimmed = [&](const VideoTrim &trim) {
-		return (trim.from == 0)
-			&& ((trim.till == 0) || (duration > 0 && trim.till >= duration));
-	};
-	if (isUntrimmed(_initialState.trim) && isUntrimmed(current.trim)) {
-		return true;
-	}
-	return (_initialState.trim == current.trim);
+	return VideoClipRust::tdesktop_editor_video_clip_at_initial_state(
+		{ _initialState.trim.from, _initialState.trim.till },
+		_initialState.volume,
+		{ current.trim.from, current.trim.till },
+		current.volume,
+		_clip->duration());
 }
 
 void ItemVideo::setBackground(bool background) {
@@ -92,7 +87,9 @@ void ItemVideo::setBackgroundLocked(bool locked) {
 }
 
 bool ItemVideo::isBackgroundLocked() const {
-	return _isBackground && _isLocked;
+	return VideoClipRust::tdesktop_editor_video_clip_background_locked(
+		_isBackground,
+		_isLocked);
 }
 VideoTrim ItemVideo::trim() const {
 	return _clip->trim();
