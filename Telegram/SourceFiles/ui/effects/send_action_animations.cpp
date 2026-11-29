@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "ui/effects/send_action_animations.h"
 
+#include "ui/effects/send_action_animations_rust.h"
+
 #include "api/api_send_progress.h"
 #include "base/never_freed_pointer.h"
 #include "ui/effects/animation_value.h"
@@ -21,9 +23,27 @@ namespace {
 constexpr int kTypingDotsCount = 3;
 constexpr int kRecordArcsCount = 4;
 constexpr int kUploadArrowsCount = 3;
-constexpr auto kRoundPeriod = 800;
-constexpr auto kSpeakingDuration = 3200;
-constexpr auto kSpeakingFadeDuration = 400;
+using namespace SendActionAnimationsRust;
+
+QPointF ToPoint(Point point) {
+	return QPointF(point.x, point.y);
+}
+
+QRectF ToRect(Rect rect) {
+	return QRectF(rect.x, rect.y, rect.width, rect.height);
+}
+
+double EaseInCirc(double progress) {
+	return anim::easeInCirc(1., progress);
+}
+
+double EaseOutCirc(double progress) {
+	return anim::easeOutCirc(1., progress);
+}
+
+double EaseOutQuint(double progress) {
+	return anim::easeOutQuint(1., progress);
+}
 
 } // namespace
 
@@ -62,16 +82,8 @@ public:
 	virtual ~Impl() = default;
 
 protected:
-	[[nodiscard]] int period() const {
-		return _period;
-	}
-	[[nodiscard]] crl::time started() const {
-		return _started;
-	}
-	[[nodiscard]] int frameTime(crl::time now) const {
-		return anim::Disabled()
-			? 0
-			: (std::max(now - _started, crl::time(0)) % _period);
+	[[nodiscard]] Timing timing(crl::time now) const {
+		return { now, _started, _period, anim::Disabled() };
 	}
 
 private:
@@ -130,35 +142,22 @@ void TypingAnimation::paint(
 	PainterHighQualityEnabler hq(p);
 	p.setPen(Qt::NoPen);
 	p.setBrush(color);
-	auto frameMs = frameTime(now);
-	auto position = QPointF(x + 0.5, y - 0.5)
-		+ st::historySendActionTypingPosition;
-	for (auto i = 0; i != kTypingDotsCount; ++i) {
-		auto r = st::historySendActionTypingSmallNumerator
-			/ st::historySendActionTypingDenominator;
-		if (frameMs < 2 * st::historySendActionTypingHalfPeriod) {
-			const auto delta = (st::historySendActionTypingLargeNumerator
-					- st::historySendActionTypingSmallNumerator)
-				/ st::historySendActionTypingDenominator;
-			if (frameMs < st::historySendActionTypingHalfPeriod) {
-				r += delta
-					* anim::easeOutCirc(
-						1.,
-						float64(frameMs)
-							/ st::historySendActionTypingHalfPeriod);
-			} else {
-				r += delta
-					* (1. - anim::easeOutCirc(
-						1.,
-						float64(frameMs
-								- st::historySendActionTypingHalfPeriod)
-							/ st::historySendActionTypingHalfPeriod));
-			}
-		}
-		p.drawEllipse(position, r, r);
-		position.setX(position.x() + st::historySendActionTypingDelta);
-		frameMs = (frameMs + period() - st::historySendActionTypingDeltaTime)
-			% period();
+	const auto time = timing(now);
+	const auto position = st::historySendActionTypingPosition;
+	const auto frame = tdesktop_send_action_animations_typing(
+		time,
+		x,
+		y,
+		{ float64(position.x()), float64(position.y()) },
+		st::historySendActionTypingDelta,
+		st::historySendActionTypingDeltaTime,
+		st::historySendActionTypingHalfPeriod,
+		st::historySendActionTypingSmallNumerator,
+		st::historySendActionTypingLargeNumerator,
+		st::historySendActionTypingDenominator,
+		&EaseOutCirc);
+	for (const auto &dot : frame.dots) {
+		p.drawEllipse(ToPoint(dot.center), dot.radius, dot.radius);
 	}
 }
 
@@ -203,7 +202,7 @@ void RecordAnimation::paint(
 		int outerWidth,
 		crl::time now) {
 	PainterHighQualityEnabler hq(p);
-	const auto frameMs = frameTime(now);
+	const auto time = timing(now);
 	auto pen = color->p;
 	pen.setWidth(st::historySendActionRecordStrokeNumerator
 		/ st::historySendActionRecordDenominator);
@@ -211,28 +210,26 @@ void RecordAnimation::paint(
 	pen.setCapStyle(Qt::RoundCap);
 	p.setPen(pen);
 	p.setBrush(Qt::NoBrush);
-	auto progress = frameMs / float64(period());
-	auto size = st::historySendActionRecordPosition.x()
-		+ st::historySendActionRecordDelta * progress;
-	y += st::historySendActionRecordPosition.y();
+	const auto position = st::historySendActionRecordPosition;
+	const auto frame = tdesktop_send_action_animations_record(
+		time,
+		x,
+		y,
+		position.x(),
+		position.y(),
+		st::historySendActionRecordDelta);
 	constexpr auto kAngleStart = -arc::kFullLength / 24;
 	constexpr auto kAngleSpan = arc::kFullLength / 12;
-	for (auto i = 0; i != kRecordArcsCount; ++i) {
-		p.setOpacity((i == 0)
-			? progress
-			: (i == kRecordArcsCount - 1)
-			? (1. - progress)
-			: 1.);
-		auto rect = QRectF(x - size, y - size, 2 * size, 2 * size);
-		p.drawArc(rect, kAngleStart, kAngleSpan);
-		size += st::historySendActionRecordDelta;
+	for (const auto &arc : frame.arcs) {
+		p.setOpacity(arc.opacity);
+		p.drawArc(ToRect(arc.rect), kAngleStart, kAngleSpan);
 	}
 	p.setOpacity(1.);
 }
 
 class RoundAnimation : public SendActionAnimation::Impl {
 public:
-	RoundAnimation() : Impl(kRoundPeriod) {
+	RoundAnimation() : Impl(tdesktop_send_action_animations_round_period()) {
 	}
 
 	static const MetaData kMeta;
@@ -275,22 +272,23 @@ void RoundAnimation::paint(
 	p.setPen(Qt::NoPen);
 	p.setBrush(color);
 
-	const auto frameMs = frameTime(now);
-	const auto half = period() / 2;
-	const auto progress = anim::Disabled()
-		? 1.
-		: (frameMs < half)
-		? (frameMs / float64(half))
-		: (1. - (frameMs - half) / float64(half));
-
-	constexpr auto kMinOpacity = 55. / 255.;
-	p.setOpacity(kMinOpacity + (1. - kMinOpacity) * progress);
-
-	const auto radius = float64(st::historySendActionRoundRadius);
-	const auto center = QPointF(
-		x + st::historySendActionRoundPosition.x() + radius,
-		y + st::historySendActionRoundPosition.y());
-	p.drawEllipse(center, radius, radius);
+	const auto time = timing(now);
+	// Round recording samples the setting again for its full-opacity fallback.
+	const auto disabled = anim::Disabled();
+	const auto position = st::historySendActionRoundPosition;
+	const auto frame = tdesktop_send_action_animations_round(
+		time,
+		disabled,
+		x,
+		y,
+		position.x(),
+		position.y(),
+		st::historySendActionRoundRadius);
+	p.setOpacity(frame.opacity);
+	p.drawEllipse(
+		ToPoint(frame.dot.center),
+		frame.dot.radius,
+		frame.dot.radius);
 
 	p.setOpacity(1.);
 }
@@ -336,7 +334,7 @@ void UploadAnimation::paint(
 		int outerWidth,
 		crl::time now) {
 	PainterHighQualityEnabler hq(p);
-	const auto frameMs = frameTime(now);
+	const auto time = timing(now);
 	auto pen = color->p;
 	pen.setWidth(st::historySendActionUploadStrokeNumerator
 		/ st::historySendActionUploadDenominator);
@@ -344,35 +342,28 @@ void UploadAnimation::paint(
 	pen.setCapStyle(Qt::RoundCap);
 	p.setPen(pen);
 	p.setBrush(Qt::NoBrush);
-	auto progress = frameMs / float64(period());
-	auto position = st::historySendActionUploadPosition
-		+ QPointF(x + st::historySendActionUploadDelta * progress, y);
+	const auto position = st::historySendActionUploadPosition;
+	const auto step = st::historySendActionUploadDelta;
+	const auto frame = tdesktop_send_action_animations_upload(
+		time,
+		x,
+		y,
+		{ float64(position.x()), float64(position.y()) },
+		step,
+		st::historySendActionUploadSizeNumerator,
+		st::historySendActionUploadDenominator);
 	auto path = QPainterPath();
-	path.moveTo(
-		0.,
-		-st::historySendActionUploadSizeNumerator
-			/ st::historySendActionUploadDenominator);
-	path.lineTo(
-		st::historySendActionUploadSizeNumerator
-			/ st::historySendActionUploadDenominator,
-		0.);
-	path.lineTo(
-		0.,
-		st::historySendActionUploadSizeNumerator
-			/ st::historySendActionUploadDenominator);
-	p.translate(position);
-	for (auto i = 0; i != kUploadArrowsCount; ++i) {
-		p.setOpacity((i == 0)
-			? progress
-			: (i == kUploadArrowsCount - 1)
-			? (1. - progress)
-			: 1.);
+	path.moveTo(0., -frame.size);
+	path.lineTo(frame.size, 0.);
+	path.lineTo(0., frame.size);
+	p.translate(ToPoint(frame.position));
+	for (const auto opacity : frame.opacity) {
+		p.setOpacity(opacity);
 		p.drawPath(path);
-		position.setX(position.x() + st::historySendActionUploadDelta);
-		p.translate(st::historySendActionUploadDelta, 0);
+		p.translate(step, 0);
 	}
 	p.setOpacity(1.);
-	p.translate(-position);
+	p.translate(ToPoint(frame.restore));
 }
 
 class SpeakingAnimation : public SendActionAnimation::Impl {
@@ -417,12 +408,11 @@ private:
 		style::color color,
 		int x,
 		int y,
-		int outerWidth,
-		int frameMs,
-		float64 started);
+		Timing time,
+		SpeakingFade fade,
+		bool idle);
 
-	crl::time _startStarted = 0;
-	crl::time _finishStarted = 0;
+	SpeakingFade _fade;
 
 };
 
@@ -431,39 +421,21 @@ const SpeakingAnimation::MetaData SpeakingAnimation::kMeta = {
 	&SpeakingAnimation::create };
 
 SpeakingAnimation::SpeakingAnimation()
-: Impl(kSpeakingDuration)
-, _startStarted(crl::now()) {
+: Impl(tdesktop_send_action_animations_speaking_period())
+, _fade{ crl::now(), 0 } {
 }
 
 void SpeakingAnimation::restartedAt(crl::time now) {
-	if (!_finishStarted) {
-		return;
-	}
-	const auto finishFinishes = _finishStarted + kSpeakingFadeDuration;
-	const auto leftToFinish = (finishFinishes - now);
-	if (leftToFinish > 0) {
-		_startStarted = now - leftToFinish;
-	} else {
-		_startStarted = now;
-	}
-	_finishStarted = 0;
+	_fade = tdesktop_send_action_animations_speaking_restart(_fade, now);
 }
 
 bool SpeakingAnimation::finishNow() {
 	const auto now = crl::now();
-	if (_finishStarted) {
-		return (_finishStarted + kSpeakingFadeDuration <= now);
-	} else if (_startStarted >= now) {
-		return true;
-	}
-	const auto startFinishes = _startStarted + kSpeakingFadeDuration;
-	const auto leftToStart = (startFinishes - now);
-	if (leftToStart > 0) {
-		_finishStarted = now - leftToStart;
-	} else {
-		_finishStarted = now;
-	}
-	return false;
+	const auto result = tdesktop_send_action_animations_speaking_finish(
+		_fade,
+		now);
+	_fade.finishStarted = result.finishStarted;
+	return result.finished;
 }
 
 void SpeakingAnimation::PaintIdle(
@@ -472,7 +444,7 @@ void SpeakingAnimation::PaintIdle(
 		int x,
 		int y,
 		int outerWidth) {
-	PaintFrame(p, color, x, y, outerWidth, 0, 0.);
+	PaintFrame(p, color, x, y, {}, {}, true);
 }
 
 void SpeakingAnimation::paint(
@@ -482,11 +454,7 @@ void SpeakingAnimation::paint(
 		int y,
 		int outerWidth,
 		crl::time now) {
-	const auto started = _finishStarted
-		? (1. - ((now - _finishStarted) / float64(kSpeakingFadeDuration)))
-		: (now - _startStarted) / float64(kSpeakingFadeDuration);
-	const auto progress = std::clamp(started, 0., 1.);
-	PaintFrame(p, color, x, y, outerWidth, frameTime(now), progress);
+	PaintFrame(p, color, x, y, timing(now), _fade, false);
 }
 
 void SpeakingAnimation::PaintFrame(
@@ -494,82 +462,31 @@ void SpeakingAnimation::PaintFrame(
 		style::color color,
 		int x,
 		int y,
-		int outerWidth,
-		int frameMs,
-		float64 started) {
+		Timing time,
+		SpeakingFade fade,
+		bool idle) {
 	PainterHighQualityEnabler hq(p);
-
-	const auto line = st::dialogsSpeakingStrokeNumerator
-		/ (2 * st::dialogsSpeakingDenominator);
-
+	const auto frame = tdesktop_send_action_animations_speaking(
+		time,
+		fade,
+		idle,
+		x,
+		y,
+		st::dialogsCallBadgeSize,
+		st::dialogsSpeakingStrokeNumerator,
+		st::dialogsSpeakingDenominator);
 	p.setPen(Qt::NoPen);
 	p.setBrush(color);
-
-	const auto duration = kSpeakingDuration;
-	const auto stageDuration = duration / 8;
-	const auto fullprogress = frameMs;
-	const auto stage = fullprogress / stageDuration;
-	const auto progress = (fullprogress - stage * stageDuration)
-		/ float64(stageDuration);
-	const auto half = st::dialogsCallBadgeSize / 2.;
-	const auto center = QPointF(x + half, y + half);
-	const auto middleSize = [&] {
-		if (!started) {
-			return 2 * line;
-		}
-		auto result = line;
-		switch (stage) {
-		case 0: result += 4 * line * progress; break;
-		case 1: result += 4 * line * (1. - progress); break;
-		case 2: result += 2 * line * progress; break;
-		case 3: result += 2 * line * (1. - progress); break;
-		case 4: result += 4 * line * progress; break;
-		case 5: result += 4 * line * (1. - progress); break;
-		case 6: result += 4 * line * progress; break;
-		case 7: result += 4 * line * (1. - progress); break;
-		}
-		return (started == 1.)
-			? result
-			: (started * result) + ((1. - started) * 2 * line);
-	}();
-	const auto sideSize = [&] {
-		if (!started) {
-			return 2 * line;
-		}
-		auto result = line;
-		switch (stage) {
-		case 0: result += 2 * line * (1. - progress); break;
-		case 1: result += 4 * line * progress; break;
-		case 2: result += 4 * line * (1. - progress); break;
-		case 3: result += 2 * line * progress; break;
-		case 4: result += 2 * line * (1. - progress); break;
-		case 5: result += 4 * line * progress; break;
-		case 6: result += 4 * line * (1. - progress); break;
-		case 7: result += 2 * line * progress; break;
-		}
-		return (started == 1.)
-			? result
-			: (started * result) + ((1. - started) * 2 * line);
-	}();
-
-	const auto drawRoundedRect = [&](float left, float size) {
-		const auto top = center.y() - size;
-		p.drawRoundedRect(QRectF(left, top, 2 * line, 2 * size), line, line);
-	};
-
-	auto left = center.x() - 4 * line;
-	drawRoundedRect(left, sideSize);
-	left += 3 * line;
-	drawRoundedRect(left, middleSize);
-	left += 3 * line;
-	drawRoundedRect(left, sideSize);
+	for (const auto &bar : frame.bars) {
+		p.drawRoundedRect(ToRect(bar), frame.radius, frame.radius);
+	}
 }
 
 class ChooseStickerAnimation : public SendActionAnimation::Impl {
 public:
 	ChooseStickerAnimation()
 	: Impl(st::historySendActionChooseStickerDuration)
-	, _eye({
+	, _eye{
 		.outWidth = float64(st::historySendActionChooseStickerEyeWidth),
 		.outHeight = float64(st::historySendActionChooseStickerEyeHeight),
 		.step = float64(st::historySendActionChooseStickerEyeStep),
@@ -577,12 +494,11 @@ public:
 		.inRightOffset = -style::ConvertScale(2.5)
 			+ st::historySendActionChooseStickerEyeWidth,
 		.outXOffset = style::ConvertScale(1.5),
-		.outStrokeWidth = style::ConvertScale(0.8 * 1.3),
-		.inStrokeWidth = style::ConvertScale(1.2 * 1.3),
-		.inSize = style::ConvertScale(2.),
-		.minProgress = 0.3,
-		.outHeightOffset = 1.5,
-	}) {
+		.inSize = 0.,
+	}
+	, _outStrokeWidth(style::ConvertScale(0.8 * 1.3))
+	, _inStrokeWidth(style::ConvertScale(1.2 * 1.3)) {
+		_eye.inSize = style::ConvertScale(2.);
 	}
 
 	static const MetaData kMeta;
@@ -612,19 +528,9 @@ public:
 		crl::time now) override;
 
 private:
-	const struct {
-		const float64 outWidth = 0.;
-		const float64 outHeight = 0.;
-		const float64 step = 0.;
-		const float64 inLeftOffset = 0.;
-		const float64 inRightOffset = 0.;
-		const float64 outXOffset = 0.;
-		const float64 outStrokeWidth = 0.;
-		const float64 inStrokeWidth = 0.;
-		const float64 inSize = 0.;
-		const float64 minProgress = 0.;
-		const float64 outHeightOffset = 0.;
-	} _eye;
+	Eye _eye;
+	const float64 _outStrokeWidth;
+	const float64 _inStrokeWidth;
 
 };
 
@@ -641,60 +547,30 @@ void ChooseStickerAnimation::paint(
 		int outerWidth,
 		crl::time now) {
 	PainterHighQualityEnabler hq(p);
-	const auto frameMs = frameTime(now);
+	const auto time = timing(now);
 	auto pen = color->p;
 	pen.setJoinStyle(Qt::RoundJoin);
 	pen.setCapStyle(Qt::RoundCap);
 
-	const auto half = float64(period() / 2);
-	const auto increment = (frameMs < half) ? true : false;
-	// A double-progress within a period half.
-	const auto progress = (frameMs / (half / 2)) - (increment ? 0 : 2);
-
-	const auto animationProgress = std::min(progress, 1.);
-
-	const auto k = _eye.minProgress;
-	const auto pIn = anim::easeInCirc(1, std::min(animationProgress / k, 1.));
-	const auto pInRev = 1. - pIn;
-	const auto pOut = anim::easeOutCirc(1., (animationProgress < k)
-		? 0.
-		: (animationProgress - k) / (1. - k));
-
-	const auto inX = _eye.inLeftOffset * (increment ? pIn : pInRev)
-		+ _eye.inRightOffset * (increment ? pInRev : pIn);
-	const auto inY = (_eye.outHeight - _eye.inSize) / 2.;
-
-	const auto outLeft = _eye.outXOffset
-		* (increment
-			? (1. - anim::easeOutCirc(1., progress / 2.))
-			: anim::easeOutQuint(1., progress / 2.));
-
-	const auto outScaleOffset = (pIn - pOut) * _eye.outHeightOffset;
-	const auto top = st::historySendActionChooseStickerPosition.y() + y;
-	const auto left = st::historySendActionChooseStickerPosition.x()
-		+ x
-		+ outLeft;
-
-	for (auto i = 0; i < 2; i++) {
-		const auto currentLeft = left + (_eye.outWidth + _eye.step) * i;
-
-		pen.setWidthF(_eye.outStrokeWidth);
+	const auto position = st::historySendActionChooseStickerPosition;
+	const auto frame = tdesktop_send_action_animations_sticker(
+		time,
+		position.x() + x,
+		position.y() + y,
+		_eye,
+		&EaseInCirc,
+		&EaseOutCirc,
+		&EaseOutQuint);
+	for (const auto &eye : frame.eyes) {
+		pen.setWidthF(_outStrokeWidth);
 		p.setPen(pen);
 		p.setBrush(Qt::NoBrush);
-		p.drawEllipse(QRectF(
-			currentLeft,
-			top + outScaleOffset,
-			_eye.outWidth,
-			_eye.outHeight - outScaleOffset));
+		p.drawEllipse(ToRect(eye.outline));
 
-		pen.setWidthF(_eye.inStrokeWidth);
+		pen.setWidthF(_inStrokeWidth);
 		p.setPen(pen);
 		p.setBrush(color->b);
-		p.drawEllipse(QRectF(
-			currentLeft + inX,
-			top + inY,
-			_eye.inSize,
-			_eye.inSize));
+		p.drawEllipse(ToRect(eye.pupil));
 	}
 }
 

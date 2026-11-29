@@ -1803,6 +1803,7 @@ PRIVATE
     media/stories/media_stories_sibling.h
     media/stories/media_stories_slider.cpp
     media/stories/media_stories_slider.h
+    media/stories/media_stories_slider_rust.h
     media/stories/media_stories_stealth.cpp
     media/stories/media_stories_stealth.h
     media/stories/media_stories_view.cpp
@@ -2620,6 +2621,7 @@ PRIVATE
     ui/effects/thanos_effect_session.h
     ui/effects/send_action_animations.cpp
     ui/effects/send_action_animations.h
+    ui/effects/send_action_animations_rust.h
     ui/effects/voice_once_particles.cpp
     ui/effects/voice_once_particles.h
     ui/image/image.cpp
