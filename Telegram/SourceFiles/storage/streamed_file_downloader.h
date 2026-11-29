@@ -11,6 +11,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "storage/cache/storage_cache_types.h"
 #include "storage/file_download.h"
 
+#include <memory>
+
 namespace Media {
 namespace Streaming {
 class Reader;
@@ -19,6 +21,9 @@ struct LoadedPart;
 } // namespace Media
 
 namespace Storage {
+namespace StreamedFileDownloadRust {
+struct State;
+} // namespace StreamedFileDownloadRust
 
 class StreamedFileDownloader final : public FileLoader {
 public:
@@ -53,7 +58,6 @@ private:
 	std::optional<MediaKey> fileLocationKey() const override;
 	void cancelHook() override;
 	void requestParts();
-	void requestPart();
 
 	void savePart(const Media::Streaming::LoadedPart &part);
 
@@ -63,11 +67,10 @@ private:
 	std::optional<MediaKey> _fileLocationKey;
 	std::shared_ptr<Media::Streaming::Reader> _reader;
 
-	std::vector<bool> _partIsSaved; // vector<bool> :D
-	mutable int _nextPartIndex = 0;
-	int _partsCount = 0;
-	int _partsRequested = 0;
-	int _partsSaved = 0;
+	struct StateDeleter {
+		void operator()(StreamedFileDownloadRust::State *state) const;
+	};
+	std::unique_ptr<StreamedFileDownloadRust::State, StateDeleter> _state;
 
 	rpl::lifetime _lifetime;
 

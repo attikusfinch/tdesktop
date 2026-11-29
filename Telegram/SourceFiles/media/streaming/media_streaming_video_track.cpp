@@ -7,6 +7,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "media/streaming/media_streaming_video_track.h"
 
+#include "media/streaming/media_streaming_video_track_rust.h"
+
+#include "base/algorithm.h"
 #include "base/concurrent_timer.h"
 #include "base/debug_log.h"
 #include "core/crash_reports.h"
@@ -29,14 +32,6 @@ constexpr auto kFinishedPosition = std::numeric_limits<crl::time>::max();
 static_assert(kDisplaySkipped != kTimeUnknown);
 
 using ::Media::ValidFrameSize;
-
-[[nodiscard]] crl::time WorldTimeDelay(crl::time trackDelay, float64 speed) {
-	if (trackDelay <= 0 || speed <= 0. || speed == 1.) {
-		return trackDelay;
-	}
-	const auto adjusted = base::SafeRound(trackDelay / speed);
-	return (adjusted < 1.) ? crl::time(1) : crl::time(adjusted);
-}
 
 [[nodiscard]] QImage ConvertToARGB32(
 		FrameFormat format,
@@ -893,56 +888,45 @@ auto VideoTrack::Shared::prepareState(
 	float64 playbackSpeed,
 	bool dropStaleFrames)
 -> PrepareState {
-	const auto prepareNext = [&](int index) -> PrepareState {
-		const auto frame = getFrame(index);
-		const auto next = getFrame((index + 1) % kFramesCount);
-		if (!IsDecoded(frame)) {
-			return frame;
-		} else if (!IsDecoded(next)) {
-			return next;
-		} else if (next->position < frame->position) {
-			std::swap(*frame, *next);
-		}
-		if (next->position == kFinishedPosition || !dropStaleFrames) {
-			return PrepareNextCheck(kTimeUnknown);
-		} else if (IsStale(frame, trackTime)) {
-			std::swap(*frame, *next);
-			next->displayed = kDisplaySkipped;
-			return next;
-		} else {
-			if (frame->position - trackTime + 1 <= 0) { // Debugging crash.
-				CrashReports::SetAnnotation(
-					"DelayValues",
-					(QString::number(frame->position)
-						+ " + 1 <= "
-						+ QString::number(trackTime)));
-			}
-			Assert(frame->position >= trackTime);
-			Assert(frame->position - trackTime + 1 > 0);
-
-			return PrepareNextCheck(WorldTimeDelay(
-				frame->position - trackTime + 1,
-				playbackSpeed));
-		}
-	};
-	const auto finishPrepare = [&](int index) -> PrepareState {
-		// If player already awaits next frame - we ignore if it's stale.
-		dropStaleFrames = false;
-		const auto result = prepareNext(index);
-		return v::is<PrepareNextCheck>(result) ? PrepareState() : result;
-	};
-
-	switch (counter()) {
-	case 0: return finishPrepare(1);
-	case 1: return prepareNext(2);
-	case 2: return finishPrepare(2);
-	case 3: return prepareNext(3);
-	case 4: return finishPrepare(3);
-	case 5: return prepareNext(0);
-	case 6: return finishPrepare(0);
-	case 7: return prepareNext(1);
+	using namespace VideoTrackRust;
+	const auto phase = counter();
+	const auto index = (nextFrameIndex(phase) + phase % 2) % kFramesCount;
+	const auto frame = getFrame(index);
+	const auto next = getFrame((index + 1) % kFramesCount);
+	// Both slots belong to the decoder for this acquired phase.
+	auto delay = kTimeUnknown;
+	const auto action = tg_streaming_video_prepare(
+		{ frame->position, frame->displayed },
+		{ next->position, next->displayed },
+		(phase % 2) != 0,
+		dropStaleFrames,
+		trackTime,
+		playbackSpeed,
+		base::SafeRound,
+		delay);
+	switch (action) {
+	case PrepareAction::ReadFirst: return frame;
+	case PrepareAction::ReadSecond: return next;
+	case PrepareAction::SwapAndReadSecond:
+		std::swap(*frame, *next);
+		[[fallthrough]];
+	case PrepareAction::SkipSecond:
+		next->displayed = kDisplaySkipped;
+		return next;
+	case PrepareAction::InvalidDelay:
+		CrashReports::SetAnnotation(
+			"DelayValues",
+			QString::number(std::min(frame->position, next->position))
+				+ " + 1 <= " + QString::number(trackTime));
+		Unexpected("Invalid video frame delay.");
+	case PrepareAction::Present: return {};
+	case PrepareAction::SwapAndWait:
+		std::swap(*frame, *next);
+		[[fallthrough]];
+	case PrepareAction::Wait:
+		return (phase % 2) ? PrepareState(PrepareNextCheck(delay)) : PrepareState();
 	}
-	Unexpected("Counter value in VideoTrack::Shared::prepareState.");
+	Unexpected("Action in VideoTrack::Shared::prepareState.");
 }
 
 // Sometimes main thread subscribes to check frame requests before
@@ -961,170 +945,111 @@ auto VideoTrack::Shared::presentFrame(
 	float64 playbackSpeed,
 	bool dropStaleFrames)
 -> PresentFrame {
-	const auto present = [&](int counter, int index) -> PresentFrame {
-		const auto frame = getFrame(index);
-		const auto position = frame->position;
-		const auto addedWorldTimeDelay = base::take(_delay);
+	using namespace VideoTrackRust;
+	const auto phase = counter();
+	const auto index = (nextFrameIndex(phase) + phase % 2) % kFramesCount;
+	const auto frame = getFrame(index);
+	const auto position = frame->position;
+	if (phase % 2) {
 		if (position == kFinishedPosition) {
-			return { kFinishedPosition, kTimeUnknown, addedWorldTimeDelay };
-		}
-		object->rasterizeFrame(frame);
-		if (!IsRasterized(frame)) {
-			// Error happened during frame prepare.
-			return { kTimeUnknown, kTimeUnknown, addedWorldTimeDelay };
-		}
-		const auto trackLeft = position - time.trackTime;
-		const auto adjustedBySpeed = trackLeft / playbackSpeed;
-		const auto roundedAdjustedBySpeed = base::SafeRound(adjustedBySpeed);
-		frame->display = time.worldTime
-			+ addedWorldTimeDelay
-			+ crl::time(roundedAdjustedBySpeed);
-
-		// Release this frame to the main thread for rendering.
-		_counter.store(
-			counter + 1,
-			std::memory_order_release);
-		return { position, crl::time(0), addedWorldTimeDelay };
-	};
-	const auto nextCheckDelay = [&](int index) -> PresentFrame {
-		const auto frame = getFrame(index);
-		if (frame->position == kFinishedPosition) {
 			return { kFinishedPosition, kTimeUnknown };
 		}
 		const auto next = getFrame((index + 1) % kFramesCount);
-		if (!IsDecoded(frame) || !IsDecoded(next)) {
-			return { kTimeUnknown, crl::time(0) };
-		} else if (next->position == kFinishedPosition
-			|| !dropStaleFrames
-			|| IsStale(frame, time.trackTime)) {
-			return { kTimeUnknown, kTimeUnknown };
-		}
-		const auto delay = frame->position - time.trackTime + 1;
-		return { kTimeUnknown, WorldTimeDelay(delay, playbackSpeed) };
-	};
-
-	switch (counter()) {
-	case 0: return present(0, 1);
-	case 1: return nextCheckDelay(2);
-	case 2: return present(2, 2);
-	case 3: return nextCheckDelay(3);
-	case 4: return present(4, 3);
-	case 5: return nextCheckDelay(0);
-	case 6: return present(6, 0);
-	case 7: return nextCheckDelay(1);
+		return { kTimeUnknown, tg_streaming_video_pending_check(
+			{ position, frame->displayed },
+			{ next->position, next->displayed },
+			dropStaleFrames,
+			time.trackTime,
+			playbackSpeed,
+			base::SafeRound) };
 	}
-	Unexpected("Counter value in VideoTrack::Shared::prepareState.");
+
+	const auto addedWorldTimeDelay = base::take(_delay);
+	if (position == kFinishedPosition) {
+		return { kFinishedPosition, kTimeUnknown, addedWorldTimeDelay };
+	}
+	object->rasterizeFrame(frame);
+	if (!IsRasterized(frame)) {
+		return { kTimeUnknown, kTimeUnknown, addedWorldTimeDelay };
+	}
+	frame->display = tg_streaming_video_display_deadline(
+		position,
+		time.trackTime,
+		time.worldTime,
+		addedWorldTimeDelay,
+		playbackSpeed,
+		base::SafeRound);
+
+	// Publish the rasterized frame and its deadline before notifying the player.
+	_counter.store(phase + 1, std::memory_order_release);
+	return { position, crl::time(0), addedWorldTimeDelay };
+}
+
+int VideoTrack::Shared::nextFrameIndex(int phase) {
+	Expects(phase >= 0 && phase < 2 * kFramesCount);
+
+	return ((phase / 2) + 1) % kFramesCount;
 }
 
 crl::time VideoTrack::Shared::nextFrameDisplayTime() const {
-	const auto frameDisplayTime = [&](int counter) {
-		const auto next = (counter + 1) % (2 * kFramesCount);
-		const auto index = next / 2;
-		const auto frame = getFrame(index);
-		if (frame->displayed != kTimeUnknown) {
-			// Frame already displayed, but not yet shown.
-			return kFrameDisplayTimeAlreadyDone;
-		}
+	using namespace VideoTrackRust;
+	const auto phase = counter();
+	if (!(phase % 2)) {
+		return kTimeUnknown;
+	}
+	const auto frame = getFrame(nextFrameIndex(phase));
+	if (frame->displayed == kTimeUnknown) {
 		Assert(IsRasterized(frame));
 		Assert(frame->display != kTimeUnknown);
-
-		return frame->display;
-	};
-
-	switch (counter()) {
-	case 0: return kTimeUnknown;
-	case 1: return frameDisplayTime(1);
-	case 2: return kTimeUnknown;
-	case 3: return frameDisplayTime(3);
-	case 4: return kTimeUnknown;
-	case 5: return frameDisplayTime(5);
-	case 6: return kTimeUnknown;
-	case 7: return frameDisplayTime(7);
 	}
-	Unexpected("Counter value in VideoTrack::Shared::nextFrameDisplayTime.");
+	return tg_streaming_video_main_transition(
+		MainAction::Check,
+		frame->displayed,
+		frame->display,
+		0);
 }
 
 crl::time VideoTrack::Shared::markFrameDisplayed(crl::time now) {
-	const auto mark = [&](int counter) {
-		const auto next = (counter + 1) % (2 * kFramesCount);
-		const auto index = next / 2;
-		const auto frame = getFrame(index);
-		Assert(frame->position != kTimeUnknown);
-		if (frame->displayed == kTimeUnknown) {
-			frame->displayed = now;
-		}
-		return frame->position;
-	};
-
-	switch (counter()) {
-	case 0: Unexpected("Value 0 in VideoTrack::Shared::markFrameDisplayed.");
-	case 1: return mark(1);
-	case 2: Unexpected("Value 2 in VideoTrack::Shared::markFrameDisplayed.");
-	case 3: return mark(3);
-	case 4: Unexpected("Value 4 in VideoTrack::Shared::markFrameDisplayed.");
-	case 5: return mark(5);
-	case 6: Unexpected("Value 6 in VideoTrack::Shared::markFrameDisplayed.");
-	case 7: return mark(7);
-	}
-	Unexpected("Counter value in VideoTrack::Shared::markFrameDisplayed.");
+	using namespace VideoTrackRust;
+	const auto phase = counter();
+	Expects(phase % 2);
+	const auto frame = getFrame(nextFrameIndex(phase));
+	Assert(frame->position != kTimeUnknown);
+	frame->displayed = tg_streaming_video_main_transition(
+		MainAction::Display,
+		frame->displayed,
+		now,
+		0);
+	return frame->position;
 }
 
 void VideoTrack::Shared::addTimelineDelay(crl::time delayed) {
-	if (!delayed) {
-		return;
-	}
-	const auto recountCurrentFrame = [&](int counter) {
+	if (delayed) {
+		const auto phase = counter();
+		Expects(phase >= 0 && (phase % 2));
 		_delay += delayed;
-		//const auto next = (counter + 1) % (2 * kFramesCount);
-		//const auto index = next / 2;
-		//const auto frame = getFrame(index);
-		//if (frame->displayed != kTimeUnknown) {
-		//	// Frame already displayed.
-		//	return;
-		//}
-		//Assert(IsRasterized(frame));
-		//Assert(frame->display != kTimeUnknown);
-		//frame->display = countFrameDisplayTime(frame->index);
-	};
-
-	switch (counter()) {
-	case 0: Unexpected("Value 0 in VideoTrack::Shared::addTimelineDelay.");
-	case 1: return recountCurrentFrame(1);
-	case 2: Unexpected("Value 2 in VideoTrack::Shared::addTimelineDelay.");
-	case 3: return recountCurrentFrame(3);
-	case 4: Unexpected("Value 4 in VideoTrack::Shared::addTimelineDelay.");
-	case 5: return recountCurrentFrame(5);
-	case 6: Unexpected("Value 6 in VideoTrack::Shared::addTimelineDelay.");
-	case 7: return recountCurrentFrame(7);
 	}
-	Unexpected("Counter value in VideoTrack::Shared::addTimelineDelay.");
 }
 
 bool VideoTrack::Shared::markFrameShown() {
-	const auto jump = [&](int counter) {
-		const auto next = (counter + 1) % (2 * kFramesCount);
-		const auto index = next / 2;
-		const auto frame = getFrame(index);
-		if (frame->displayed == kTimeUnknown) {
-			return false;
-		}
-		_counter.store(
-			next,
-			std::memory_order_release);
-		return true;
-	};
-
-	switch (counter()) {
-	case 0: return false;
-	case 1: return jump(1);
-	case 2: return false;
-	case 3: return jump(3);
-	case 4: return false;
-	case 5: return jump(5);
-	case 6: return false;
-	case 7: return jump(7);
+	using namespace VideoTrackRust;
+	const auto phase = counter();
+	if (!(phase % 2)) {
+		return false;
 	}
-	Unexpected("Counter value in VideoTrack::Shared::markFrameShown.");
+	const auto index = nextFrameIndex(phase);
+	const auto frame = getFrame(index);
+	const auto next = tg_streaming_video_main_transition(
+		MainAction::Show,
+		frame->displayed,
+		0,
+		index * 2);
+	if (next < 0) {
+		return false;
+	}
+	// Hand the old paint slot and the accumulated delay back to the decoder.
+	_counter.store(int(next), std::memory_order_release);
+	return true;
 }
 
 not_null<VideoTrack::Frame*> VideoTrack::Shared::frameForPaint() {
