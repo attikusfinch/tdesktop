@@ -7,23 +7,19 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "editor/video/video_editor_common.h"
 
+#include "editor/video/video_editor_settings_rust.h"
+
 #include "media/media_video_frames.h"
 
 namespace Editor {
 
 QSize EditedFrameSize(QSize dimensions, const PhotoModifications &geometry) {
-	if (dimensions.isEmpty()) {
-		return {};
-	}
-	const auto full = QRect(QPoint(), dimensions);
-	const auto crop = geometry.crop.isValid()
-		? (geometry.crop & full)
-		: full;
-	auto result = crop.isEmpty() ? full.size() : crop.size();
-	if (((geometry.angle / 90) % 2) != 0) {
-		result.transpose();
-	}
-	return result;
+	const auto &crop = geometry.crop;
+	const auto size = SettingsRust::tdesktop_video_editor_frame_size(
+		{ dimensions.width(), dimensions.height() },
+		{ crop.left(), crop.top(), crop.right(), crop.bottom() },
+		geometry.angle);
+	return { size.width, size.height };
 }
 
 bool VideoEdited(
@@ -33,16 +29,17 @@ bool VideoEdited(
 		bool hasAudio) {
 	const auto &geometry = modifications.geometry;
 	const auto full = QRect(QPoint(), dimensions);
-	// Either the audio has to be dropped, or an empty track has to be added.
-	const auto audioChanged = (modifications.gif == hasAudio);
-	return (modifications.quality > 0)
-		|| audioChanged
-		|| geometry.angle
-		|| geometry.flipped
-		|| !modifications.canvasMediaRect.isEmpty()
-		|| (geometry.crop.isValid() && (geometry.crop != full))
-		|| (modifications.from > 0)
-		|| ((modifications.till > 0) && (modifications.till < duration));
+	return SettingsRust::tdesktop_video_editor_edited(
+		modifications.quality,
+		modifications.gif,
+		hasAudio,
+		geometry.angle,
+		geometry.flipped,
+		!modifications.canvasMediaRect.isEmpty(),
+		geometry.crop.isValid() && (geometry.crop != full),
+		modifications.from,
+		modifications.till,
+		duration);
 }
 
 Media::Encode::VideoSource ComposeVideoSource(
@@ -51,11 +48,16 @@ Media::Encode::VideoSource ComposeVideoSource(
 		const VideoEditorData &data,
 		bool coverNeeded) {
 	const auto &geometry = modifications.geometry;
+	const auto settings = SettingsRust::tdesktop_video_editor_source_settings(
+		modifications.quality,
+		data.exactSize.isEmpty(),
+		data.removeAudio,
+		modifications.gif,
+		coverNeeded,
+		modifications.cover);
 	return {
 		.path = path,
-		.targetShorterSide = (data.exactSize.isEmpty()
-			? modifications.quality
-			: 0),
+		.targetShorterSide = settings.targetShorterSide,
 		.exactSize = data.exactSize,
 		.crop = geometry.crop,
 		.rotation = geometry.angle,
@@ -65,12 +67,10 @@ Media::Encode::VideoSource ComposeVideoSource(
 		.mode = (data.webmSticker
 			? Media::Encode::VideoSource::Mode::WebmSticker
 			: Media::Encode::VideoSource::Mode::Mp4),
-		.removeAudio = (data.removeAudio || modifications.gif),
-		.silentAudio = (!data.removeAudio && !modifications.gif),
+		.removeAudio = settings.removeAudio,
+		.silentAudio = settings.silentAudio,
 		.fpsLimit = data.fpsLimit,
-		.coverPosition = (coverNeeded
-			? modifications.cover
-			: crl::time(-1)),
+		.coverPosition = settings.coverPosition,
 		.canvas = data.canvas,
 		.canvasMediaRect = modifications.canvasMediaRect,
 	};

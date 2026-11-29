@@ -7,33 +7,28 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "editor/video/video_editor_quality.h"
 
+#include "editor/video/video_editor_settings_rust.h"
+
 #include "lang/lang_keys.h"
 #include "media/media_video_encode.h"
 
 namespace Editor {
-namespace {
-
-constexpr auto kLevels = { 360, 480, 720, 1080 };
-
-} // namespace
 
 std::vector<VideoQualityLevel> VideoQualityLevels(QSize edited) {
+	const auto choices = SettingsRust::tdesktop_video_editor_quality_choices({
+		edited.width(),
+		edited.height(),
+	});
 	auto result = std::vector<VideoQualityLevel>();
-	if (edited.isEmpty()) {
-		return result;
-	}
-	const auto shorter = std::min(edited.width(), edited.height());
-	for (const auto side : kLevels) {
-		if (side >= shorter) {
-			break;
+	for (auto i = 0; i != choices.count; ++i) {
+		const auto side = choices.sides[i];
+		const auto resolution = side
+			? Media::Encode::DownscaledSize(edited, side)
+			: edited;
+		if (!resolution.isEmpty()) {
+			result.push_back({ .shorterSide = side, .resolution = resolution });
 		}
-		const auto resolution = Media::Encode::DownscaledSize(edited, side);
-		if (resolution.isEmpty()) {
-			continue;
-		}
-		result.push_back({ .shorterSide = side, .resolution = resolution });
 	}
-	result.push_back({ .shorterSide = 0, .resolution = edited });
 	return result;
 }
 

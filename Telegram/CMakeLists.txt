@@ -1080,6 +1080,7 @@ PRIVATE
     editor/video/video_editor_layer.h
     editor/video/video_editor_quality.cpp
     editor/video/video_editor_quality.h
+    editor/video/video_editor_settings_rust.h
     editor/video/video_quality_slider.cpp
     editor/video/video_quality_slider.h
     editor/video/video_segment_player.cpp
