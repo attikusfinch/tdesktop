@@ -87,7 +87,7 @@ private:
 			AVMediaType type,
 			Mode mode,
 			StartOptions options);
-		void seekToPosition(
+		void seekToClampedPosition(
 			not_null<AVFormatContext *> format,
 			const Stream &stream,
 			crl::time position);

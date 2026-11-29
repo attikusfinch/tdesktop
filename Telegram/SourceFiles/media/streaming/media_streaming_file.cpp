@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "media/streaming/media_streaming_file.h"
 
+#include "media/streaming/media_streaming_file_rust.h"
+
 #include "ffmpeg/ffmpeg_utility.h"
 #include "media/streaming/media_streaming_file_delegate.h"
 #include "media/streaming/media_streaming_loader.h"
@@ -15,22 +17,9 @@ namespace Media {
 namespace Streaming {
 namespace {
 
-constexpr auto kMaxSingleReadAmount = 8 * 1024 * 1024;
-constexpr auto kMaxQueuedPackets = 1024;
+using namespace FileRust;
 
-[[nodiscard]] bool UnreliableFormatDuration(
-		not_null<AVFormatContext*> format,
-		not_null<AVStream*> stream,
-		Mode mode) {
-	return (mode == Mode::Video || mode == Mode::Inspection)
-		&& stream->codecpar
-		&& (stream->codecpar->codec_id == AV_CODEC_ID_VP9)
-		&& format->iformat
-		&& format->iformat->name
-		&& QString::fromLatin1(
-			format->iformat->name
-		).split(QChar(',')).contains(u"webm");
-}
+constexpr auto kMaxSingleReadAmount = 8 * 1024 * 1024;
 
 } // namespace
 
@@ -101,19 +90,19 @@ int File::Context::read(bytes::span buffer) {
 }
 
 int64_t File::Context::seek(int64_t offset, int whence) {
-	const auto checkedSeek = [&](int64_t offset) {
-		if (_failed || offset < 0 || offset > _size) {
-			return int64(-1);
-		}
-		return (_offset = offset);
-	};
-	switch (whence) {
-	case SEEK_SET: return checkedSeek(offset);
-	case SEEK_CUR: return checkedSeek(_offset + offset);
-	case SEEK_END: return checkedSeek(_size + offset);
-	case AVSEEK_SIZE: return _size;
+	if (whence == AVSEEK_SIZE) {
+		return _size;
 	}
-	return -1;
+	const auto base = (whence == SEEK_SET)
+		? SeekBase::Start
+		: (whence == SEEK_CUR)
+		? SeekBase::Current
+		: (whence == SEEK_END)
+		? SeekBase::End
+		: SeekBase::Invalid;
+	const auto target = tg_streaming_file_byte_seek(
+		base, _offset, _size, offset, _failed);
+	return (target < 0) ? target : (_offset = target);
 }
 
 void File::Context::logError(QLatin1String method) {
@@ -165,7 +154,8 @@ Stream File::Context::initStream(
 
 	const auto info = format->streams[index];
 	if (type == AVMEDIA_TYPE_VIDEO) {
-		if (info->disposition & AV_DISPOSITION_ATTACHED_PIC) {
+		if (!tg_streaming_file_accept_video(
+				(info->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0)) {
 			// ignore cover streams
 			return Stream();
 		}
@@ -210,60 +200,43 @@ Stream File::Context::initStream(
 		return result;
 	}
 	result.timeBase = info->time_base;
-	result.duration = options.durationOverride
-		? options.durationOverride
-		: (info->duration != AV_NOPTS_VALUE)
-		? FFmpeg::PtsToTime(info->duration, result.timeBase)
-		: UnreliableFormatDuration(format, info, mode)
-		? kTimeUnknown
-		: FFmpeg::PtsToTime(format->duration, FFmpeg::kUniversalTimeBase);
-	if (result.duration == kTimeUnknown) {
-		result.duration = kDurationUnavailable;
-	} else if (result.duration <= 0) {
+	const auto source = tg_streaming_file_duration_source(
+		options.durationOverride,
+		info->duration != AV_NOPTS_VALUE,
+		mode == Mode::Video || mode == Mode::Inspection,
+		info->codecpar && info->codecpar->codec_id == AV_CODEC_ID_VP9,
+		format->iformat ? format->iformat->name : nullptr);
+	auto duration = options.durationOverride;
+	switch (source) {
+	case DurationSource::Override: break;
+	case DurationSource::Stream:
+		duration = FFmpeg::PtsToTime(info->duration, result.timeBase);
+		break;
+	case DurationSource::Unknown:
+		duration = kTimeUnknown;
+		break;
+	case DurationSource::Format:
+		duration = FFmpeg::PtsToTime(format->duration, FFmpeg::kUniversalTimeBase);
+		break;
+	}
+	const auto normalized = tg_streaming_file_duration(duration);
+	result.duration = normalized.value;
+	if (!normalized.keepCodec) {
 		result.codec = nullptr;
-	} else {
-		++result.duration;
-		if (result.duration > kDurationMax) {
-			result.duration = 0;
-			result.codec = nullptr;
-		}
 	}
 	return result;
 }
 
-void File::Context::seekToPosition(
+void File::Context::seekToClampedPosition(
 		not_null<AVFormatContext*> format,
 		const Stream &stream,
 		crl::time position) {
-	auto error = FFmpeg::AvErrorWrap();
-
-	if (!position) {
-		return;
-	} else if (stream.duration == kDurationUnavailable) {
-		// Seek in files with unknown duration is not supported.
-		return;
-	}
-	//
-	// Non backward search reads the whole file if the position is after
-	// the last keyframe inside the index. So we search only backward.
-	//
-	//const auto seekFlags = 0;
-	//error = av_seek_frame(
-	//	format,
-	//	streamIndex,
-	//	TimeToPts(position, kUniversalTimeBase),
-	//	seekFlags);
-	//if (!error) {
-	//	return;
-	//}
-	//
-	error = av_seek_frame(
+	// A forward search past the last indexed keyframe can read the whole file.
+	const auto error = FFmpeg::AvErrorWrap(av_seek_frame(
 		format,
 		stream.index,
-		FFmpeg::TimeToPts(
-			std::clamp(position, crl::time(0), stream.duration - 1),
-			stream.timeBase),
-		AVSEEK_FLAG_BACKWARD);
+		FFmpeg::TimeToPts(position, stream.timeBase),
+		AVSEEK_FLAG_BACKWARD));
 	if (!error) {
 		return;
 	}
@@ -329,21 +302,28 @@ void File::Context::start(StartOptions options) {
 	if (_reader->isRemoteLoader()) {
 		sendFullInCache(true);
 	}
-	if (options.seekable && (video.codec || audio.codec)) {
-		seekToPosition(
+	const auto plan = tg_streaming_file_start(
+		options.seekable,
+		options.position,
+		bool(video.codec),
+		video.duration,
+		bool(audio.codec),
+		audio.duration);
+	if (plan.seekTrack != SeekTrack::None) {
+		seekToClampedPosition(
 			format.get(),
-			video.codec ? video : audio,
-			options.position);
+			(plan.seekTrack == SeekTrack::Video) ? video : audio,
+			plan.position);
 	}
 	if (unroll()) {
 		return;
 	}
 
-	if (video.codec) {
-		_queuedPackets[video.index].reserve(kMaxQueuedPackets);
+	if (plan.videoCapacity) {
+		_queuedPackets[video.index].reserve(plan.videoCapacity);
 	}
-	if (audio.codec) {
-		_queuedPackets[audio.index].reserve(kMaxQueuedPackets);
+	if (plan.audioCapacity) {
+		_queuedPackets[audio.index].reserve(plan.audioCapacity);
 	}
 
 	const auto header = _reader->headerSize();
@@ -371,14 +351,17 @@ void File::Context::readNextPacket() {
 	} else if (const auto packet = std::get_if<FFmpeg::Packet>(&result)) {
 		const auto index = packet->fields().stream_index;
 		const auto i = _queuedPackets.find(index);
-		if (i == end(_queuedPackets)) {
+		const auto found = (i != end(_queuedPackets));
+		const auto route = tg_streaming_file_route(
+			found, found ? i->second.size() : 0);
+		if (route.action == PacketAction::Drop) {
 			return;
 		}
 		i->second.push_back(std::move(*packet));
-		if (i->second.size() == kMaxQueuedPackets) {
+		if (route.action == PacketAction::Flush) {
 			processQueuedPackets(SleepPolicy::Allowed);
 		}
-		Assert(i->second.size() < kMaxQueuedPackets);
+		Assert(i->second.size() < route.limit);
 	} else {
 		// Still trying to read by drain.
 		Assert(v::is<FFmpeg::AvErrorWrap>(result));
@@ -392,8 +375,8 @@ void File::Context::readNextPacket() {
 
 void File::Context::handleEndOfFile() {
 	_delegate->fileProcessEndOfFile();
-	if (_delegate->fileReadMore()) {
-		_readTillEnd = false;
+	_readTillEnd = tg_streaming_file_stop_at_end(_delegate->fileReadMore());
+	if (!_readTillEnd) {
 		auto error = FFmpeg::AvErrorWrap(av_seek_frame(
 			_format.get(),
 			-1, // stream_index
@@ -407,19 +390,20 @@ void File::Context::handleEndOfFile() {
 		// assume we finished loading and don't want to keep all other
 		// download tasks throttled because of an active streaming.
 		_reader->tryRemoveLoaderAsync();
-	} else {
-		_readTillEnd = true;
 	}
 }
 
 void File::Context::processQueuedPackets(SleepPolicy policy) {
 	const auto more = _delegate->fileProcessPackets(_queuedPackets);
-	if (!more && policy == SleepPolicy::Allowed) {
+	if (tg_streaming_file_wait(more, policy == SleepPolicy::Allowed)) {
 		do {
 			_reader->startSleep(&_semaphore);
 			_semaphore.acquire();
 			_reader->stopSleep();
-		} while (!unroll() && !_delegate->fileReadMore());
+			if (unroll()) {
+				break;
+			}
+		} while (tg_streaming_file_wait(_delegate->fileReadMore(), true));
 	}
 }
 

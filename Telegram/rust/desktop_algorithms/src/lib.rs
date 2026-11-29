@@ -148,6 +148,7 @@ mod streamed_file_download;
 mod streaming_audio_track;
 mod streaming_cache;
 mod streaming_document;
+mod streaming_file;
 mod streaming_parts_queue;
 mod streaming_player;
 mod streaming_video_track;
