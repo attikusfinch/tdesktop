@@ -13,6 +13,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "mtproto/sender.h"
 #include "storage/download_manager_mtproto.h"
 
+struct TgStreamingRequestStats;
+
 namespace Media {
 namespace Streaming {
 
@@ -44,10 +46,8 @@ public:
 	void clearAttachedDownloader() override;
 
 private:
-	struct StatsEntry {
-		crl::time start = 0;
-		crl::time end = 0;
-		int64 offset = 0;
+	struct StatsDeleter {
+		void operator()(TgStreamingRequestStats *stats) const;
 	};
 
 	bool readyToRequest() const override;
@@ -70,8 +70,7 @@ private:
 	rpl::event_stream<LoadedPart> _parts;
 	rpl::event_stream<SpeedEstimate> _speedEstimate;
 
-	std::vector<StatsEntry> _stats;
-	crl::time _firstRequestStart = 0;
+	std::unique_ptr<TgStreamingRequestStats, StatsDeleter> _stats;
 	base::Timer _statsTimer;
 
 	Storage::StreamedFileDownloader *_downloader = nullptr;

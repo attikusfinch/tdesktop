@@ -141,6 +141,7 @@ mod storage_peer_codec;
 mod storage_user_photos;
 mod stories;
 mod streaming_cache;
+mod streaming_parts_queue;
 mod tabbed_panel;
 mod tabbed_selector;
 mod theme_accent;

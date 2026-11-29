@@ -1800,6 +1800,7 @@ PRIVATE
     media/streaming/media_streaming_instance.h
     media/streaming/media_streaming_loader.cpp
     media/streaming/media_streaming_loader.h
+    media/streaming/media_streaming_parts_queue_ffi.h
     media/streaming/media_streaming_loader_local.cpp
     media/streaming/media_streaming_loader_local.h
     media/streaming/media_streaming_loader_mtproto.cpp

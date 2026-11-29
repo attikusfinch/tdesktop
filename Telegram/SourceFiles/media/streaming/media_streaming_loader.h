@@ -9,6 +9,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "media/streaming/media_streaming_common.h"
 
+#include <memory>
+
+struct TgStreamingPartsQueue;
+
 namespace Storage {
 class StreamedFileDownloader;
 } // namespace Storage
@@ -55,6 +59,11 @@ public:
 
 class PriorityQueue {
 public:
+	PriorityQueue();
+	PriorityQueue(const PriorityQueue &other);
+	PriorityQueue &operator=(const PriorityQueue &other);
+	PriorityQueue(PriorityQueue &&other) noexcept;
+	PriorityQueue &operator=(PriorityQueue &&other) noexcept;
 	bool add(int64 value);
 	bool remove(int64 value);
 	void resetPriorities();
@@ -65,15 +74,11 @@ public:
 	void clear();
 
 private:
-	struct Entry {
-		int64 value = 0;
-		int priority = 0;
+	struct Deleter {
+		void operator()(TgStreamingPartsQueue *queue) const;
 	};
 
-	friend bool operator<(const Entry &a, const Entry &b);
-
-	base::flat_set<Entry> _data;
-	int _priority = 0;
+	std::unique_ptr<TgStreamingPartsQueue, Deleter> _queue;
 
 };
 

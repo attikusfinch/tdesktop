@@ -7,88 +7,89 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "media/streaming/media_streaming_loader.h"
 
-namespace Media {
-namespace Streaming {
+#include "media/streaming/media_streaming_parts_queue_ffi.h"
+
+namespace Media::Streaming {
 
 bool LoadedPart::valid(int64 size) const {
-	return (offset != kFailedOffset)
-		&& ((bytes.size() == Loader::kPartSize)
-			|| (offset + bytes.size() == size));
+	return tg_streaming_part_valid(
+		offset, bytes.size(), size, Loader::kPartSize, kFailedOffset);
 }
 
-bool operator<(
-		const PriorityQueue::Entry &a,
-		const PriorityQueue::Entry &b) {
-	if (a.priority > b.priority) {
-		return true;
-	} else if (a.priority < b.priority) {
-		return false;
-	} else {
-		return a.value < b.value;
+PriorityQueue::PriorityQueue()
+: _queue(tg_streaming_queue_new()) {
+}
+
+PriorityQueue::PriorityQueue(const PriorityQueue &other)
+: _queue(tg_streaming_queue_clone(other._queue.get())) {
+}
+
+PriorityQueue &PriorityQueue::operator=(const PriorityQueue &other) {
+	if (this != &other) {
+		_queue.reset(tg_streaming_queue_clone(other._queue.get()));
 	}
+	return *this;
+}
+
+PriorityQueue::PriorityQueue(PriorityQueue &&other) noexcept = default;
+
+PriorityQueue &PriorityQueue::operator=(PriorityQueue &&other) noexcept
+	= default;
+
+void PriorityQueue::Deleter::operator()(TgStreamingPartsQueue *queue) const {
+	tg_streaming_queue_free(queue);
 }
 
 bool PriorityQueue::add(int64 value) {
-	const auto i = ranges::find(_data, value, &Entry::value);
-	if (i == end(_data)) {
-		_data.insert({ value, _priority });
-		return true;
-	} else if (i->priority != _priority) {
-		_data.erase(i);
-		_data.insert({ value, _priority });
-		return true;
+	if (!_queue) {
+		_queue.reset(tg_streaming_queue_new());
 	}
-	return false;
+	return tg_streaming_queue_add(_queue.get(), value);
 }
 
 bool PriorityQueue::remove(int64 value) {
-	const auto i = ranges::find(_data, value, &Entry::value);
-	if (i == end(_data)) {
-		return false;
-	}
-	_data.erase(i);
-	return true;
+	return _queue && tg_streaming_queue_remove(_queue.get(), value);
 }
 
 bool PriorityQueue::empty() const {
-	return _data.empty();
+	return !_queue || tg_streaming_queue_empty(_queue.get());
 }
 
 std::optional<int64> PriorityQueue::front() const {
-	return _data.empty()
-		? std::nullopt
-		: std::make_optional(_data.front().value);
+	auto value = int64_t(0);
+	return _queue && tg_streaming_queue_front(_queue.get(), &value)
+		? std::make_optional(int64(value))
+		: std::nullopt;
 }
 
 std::optional<int64> PriorityQueue::take() {
-	if (_data.empty()) {
-		return std::nullopt;
-	}
-	const auto result = _data.front().value;
-	_data.erase(_data.begin());
-	return result;
+	auto value = int64_t(0);
+	return _queue && tg_streaming_queue_take(_queue.get(), &value)
+		? std::make_optional(int64(value))
+		: std::nullopt;
 }
 
 base::flat_set<int64> PriorityQueue::takeInRange(int64 from, int64 till) {
 	auto result = base::flat_set<int64>();
-	for (auto i = _data.begin(); i != _data.end();) {
-		if (i->value >= from && i->value < till) {
-			result.emplace(i->value);
-			i = _data.erase(i);
-		} else {
-			++i;
-		}
+	if (_queue) {
+		tg_streaming_queue_take_range(
+			_queue.get(), from, till, &result, [](void *context, int64_t value) {
+				static_cast<base::flat_set<int64>*>(context)->emplace(value);
+			});
 	}
 	return result;
 }
 
 void PriorityQueue::clear() {
-	_data.clear();
+	if (_queue) {
+		tg_streaming_queue_clear(_queue.get());
+	}
 }
 
 void PriorityQueue::resetPriorities() {
-	++_priority;
+	if (_queue) {
+		tg_streaming_queue_reset_priorities(_queue.get());
+	}
 }
 
-} // namespace Streaming
-} // namespace Media
+} // namespace Media::Streaming

@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "media/streaming/media_streaming_loader_mtproto.h"
 
 #include "apiwrap.h"
+#include "media/streaming/media_streaming_parts_queue_ffi.h"
 #include "main/main_session.h"
 #include "storage/cache/storage_cache_types.h"
 #include "storage/streamed_file_downloader.h"
@@ -29,7 +30,13 @@ LoaderMtproto::LoaderMtproto(
 : DownloadMtprotoTask(owner, location, origin)
 , _size(size)
 , _api(&api().instance())
+, _stats(tg_streaming_stats_new())
 , _statsTimer([=] { checkStats(); }) {
+}
+
+void LoaderMtproto::StatsDeleter::operator()(
+		TgStreamingRequestStats *stats) const {
+	tg_streaming_stats_free(stats);
 }
 
 Storage::Cache::Key LoaderMtproto::baseCacheKey() const {
@@ -137,10 +144,7 @@ int64 LoaderMtproto::takeNextRequestOffset() {
 	Assert(offset.has_value());
 
 	const auto time = crl::now();
-	if (!_firstRequestStart) {
-		_firstRequestStart = time;
-	}
-	_stats.push_back({ .start = crl::now(), .offset = *offset });
+	tg_streaming_stats_start(_stats.get(), *offset, time, crl::now());
 
 	Ensures(offset.has_value());
 	return *offset;
@@ -148,17 +152,10 @@ int64 LoaderMtproto::takeNextRequestOffset() {
 
 bool LoaderMtproto::feedPart(int64 offset, const QByteArray &bytes) {
 	const auto time = crl::now();
-	for (auto &entry : _stats) {
-		if (entry.offset == offset && entry.start < time) {
-			entry.end = time;
-			if (!_statsTimer.isActive()) {
-				const auto checkAt = std::max(
-					time + kCheckStatsInterval,
-					_firstRequestStart + kInitialStatsWait);
-				_statsTimer.callOnce(checkAt - time);
-			}
-			break;
-		}
+	if (tg_streaming_stats_finish(_stats.get(), offset, time)
+		&& !_statsTimer.isActive()) {
+		_statsTimer.callOnce(tg_streaming_stats_check_delay(
+			_stats.get(), time, kCheckStatsInterval, kInitialStatsWait));
 	}
 	_parts.fire({ offset, bytes });
 	return true;
@@ -177,48 +174,18 @@ rpl::producer<SpeedEstimate> LoaderMtproto::speedEstimate() const {
 }
 
 void LoaderMtproto::checkStats() {
-	const auto time = crl::now();
-	const auto from = time - kInitialStatsWait;
-	{ // Erase all stats entries that are too old.
-		for (auto i = begin(_stats); i != end(_stats);) {
-			if (i->start >= from) {
-				break;
-			} else if (i->end && i->end < from) {
-				i = _stats.erase(i);
-			} else {
-				++i;
-			}
-		}
-	}
-	if (_stats.empty()) {
-		return;
-	}
-	// Count duration for which at least one request was in progress.
-	// This is the time we should consider for download speed.
-	// We don't count time when no requests were in progress.
-	auto durationCountedTill = _stats.front().start;
-	auto duration = crl::time(0);
-	auto received = int64(0);
-	for (const auto &entry : _stats) {
-		if (entry.start > durationCountedTill) {
-			durationCountedTill = entry.start;
-		}
-		const auto till = entry.end ? entry.end : time;
-		if (till > durationCountedTill) {
-			duration += (till - durationCountedTill);
-			durationCountedTill = till;
-		}
-		if (entry.end) {
-			received += Storage::kDownloadPartSize;
-		}
-	}
-	if (duration) {
+	auto bytesPerSecond = int32_t(0);
+	auto unreliable = false;
+	if (tg_streaming_stats_estimate(
+			_stats.get(),
+			crl::now(),
+			kInitialStatsWait,
+			Storage::kDownloadPartSize,
+			&bytesPerSecond,
+			&unreliable)) {
 		_speedEstimate.fire({
-			.bytesPerSecond = int(std::clamp(
-				int64(received * 1000 / duration),
-				int64(0),
-				int64(64 * 1024 * 1024))),
-			.unreliable = (received < 3 * Storage::kDownloadPartSize),
+			.bytesPerSecond = bytesPerSecond,
+			.unreliable = unreliable,
 		});
 	}
 }
