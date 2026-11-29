@@ -7,6 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "media/media_video_encode.h"
 
+#include "media/media_video_audio_mix_rust.h"
 #include "media/media_video_encode_rust.h"
 
 #include "core/mime_type.h"
@@ -32,6 +33,7 @@ namespace Media::Encode {
 namespace {
 
 using namespace FFmpeg;
+using namespace VideoAudioMixRust;
 
 constexpr auto kVideoTimeBase = AVRational{ 1, 1'000'000 };
 constexpr auto kWebmStickerCrf = 28;
@@ -495,11 +497,11 @@ private:
 	crl::time _from = 0;
 	int64 _start = 0;
 	int64 _limit = 0;
-	int64 _consumed = 0;
-	int64 _skipDecoded = 0;
+	std::int64_t _consumed = 0;
+	std::int64_t _skipDecoded = 0;
 	int64 _segment = 0;
-	int64 _segmentPushed = 0;
-	int64 _padding = 0;
+	std::int64_t _segmentPushed = 0;
+	std::int64_t _padding = 0;
 	float64 _volume = 1.;
 	bool _loop = false;
 	bool _eof = false;
@@ -614,9 +616,11 @@ bool MusicMixer::pushDecoded(AVFrame *frame) {
 					raw,
 					stream->time_base,
 					AVRational{ 1, _rate });
-				_skipDecoded = std::max(_skipDecoded - at, int64(0));
+				_skipDecoded = tdesktop_video_audio_mix_seed(
+					_skipDecoded, at, true);
 			} else {
-				_skipDecoded = 0;
+				_skipDecoded = tdesktop_video_audio_mix_seed(
+					_skipDecoded, 0, false);
 			}
 		}
 	} else if (!_swr) {
@@ -652,12 +656,8 @@ bool MusicMixer::pushDecoded(AVFrame *frame) {
 	} else if (!samples) {
 		return true;
 	}
-	const auto skip = std::min(_skipDecoded, int64(samples));
-	_skipDecoded -= skip;
-	auto count = int64(samples) - skip;
-	if (_loop && _segment > 0) {
-		count = std::min(count, _segment - _segmentPushed);
-	}
+	const auto [skip, count] = tdesktop_video_audio_mix_decoded(
+		&_skipDecoded, samples, _segment, _segmentPushed, _loop);
 	if (count > 0) {
 		const auto bytes = av_get_bytes_per_sample(_format) * skip;
 		auto planes = std::vector<void*>(_layout.nb_channels);
@@ -674,14 +674,14 @@ bool MusicMixer::pushDecoded(AVFrame *frame) {
 		}
 		_segmentPushed += count;
 	}
-	if (_loop && _segment > 0 && _segmentPushed >= _segment) {
+	if (tdesktop_video_audio_mix_rewind(_segment, _segmentPushed, _loop)) {
 		return seekToStart();
 	}
 	return true;
 }
 
 bool MusicMixer::pushSilence() {
-	const auto count = std::min(_padding, int64(_rate));
+	const auto count = tdesktop_video_audio_mix_silence(_padding, _rate);
 	auto silence = MakeFramePointer();
 	if (!silence) {
 		return false;
@@ -709,9 +709,8 @@ bool MusicMixer::pushSilence() {
 		LogError(u"av_audio_fifo_write"_q, u"music"_q);
 		return false;
 	}
-	_segmentPushed += count;
-	_padding -= count;
-	return (_padding > 0) || seekToStart();
+	return tdesktop_video_audio_mix_silence_written(
+		&_padding, &_segmentPushed, count) || seekToStart();
 }
 
 bool MusicMixer::seekToStart() {
@@ -731,11 +730,13 @@ bool MusicMixer::seekToStart() {
 	}
 	avcodec_flush_buffers(_decoder.get());
 	_swr = nullptr;
-	_skipDecoded = av_rescale(_from, _rate, 1000);
-	_skipSeeded = false;
-	_segmentPushed = 0;
-	_padding = 0;
-	_eof = false;
+	tdesktop_video_audio_mix_reset(
+		av_rescale(_from, _rate, 1000),
+		&_skipDecoded,
+		&_segmentPushed,
+		&_padding,
+		&_skipSeeded,
+		&_eof);
 	return true;
 }
 
@@ -784,8 +785,8 @@ bool MusicMixer::decodeStep() {
 			}
 			return true;
 		} else if (got.code() == AVERROR_EOF) {
-			if (_loop && _segmentPushed > 0) {
-				_padding = std::max(_segment - _segmentPushed, int64(0));
+			if (tdesktop_video_audio_mix_pad_at_eof(
+					&_padding, _segment, _segmentPushed, _loop)) {
 				if (_padding > 0) {
 					return pushSilence();
 				} else if (seekToStart()) {
@@ -832,41 +833,28 @@ bool MusicMixer::decodeStep() {
 }
 
 bool MusicMixer::mixInto(AVFrame *frame, int64 pts) {
-	const auto count = int64(frame->nb_samples);
-	const auto end = _limit
-		? (_start + _limit)
-		: std::numeric_limits<int64>::max();
-	const auto from = std::max(pts, _start);
-	const auto till = std::min(pts + count, end);
-	if (from >= till) {
-		return true;
-	}
-	const auto wanted = from - _start;
-	while (_consumed < wanted) {
-		const auto available = int64(av_audio_fifo_size(_fifo.get()));
-		if (available > 0) {
-			const auto drop = std::min(available, wanted - _consumed);
-			if (!skipFifo(drop)) {
-				return false;
-			}
-			_consumed += drop;
-		} else if (_flushed) {
-			return true;
-		} else if (!decodeMore()) {
-			return false;
-		}
-	}
-	const auto needed = till - from;
-	while (int64(av_audio_fifo_size(_fifo.get())) < needed && !_flushed) {
-		if (!decodeMore()) {
-			return false;
-		}
-	}
-	const auto take = std::min(
-		needed,
-		int64(av_audio_fifo_size(_fifo.get())));
+	const auto [offset, take] = tdesktop_video_audio_mix_prepare(
+		pts,
+		frame->nb_samples,
+		_start,
+		_limit,
+		&_consumed,
+		this,
+		[](void *context) -> std::int64_t {
+			const auto self = static_cast<MusicMixer*>(context);
+			return av_audio_fifo_size(self->_fifo.get());
+		},
+		[](void *context, std::int64_t samples) {
+			return static_cast<MusicMixer*>(context)->skipFifo(samples);
+		},
+		[](void *context) {
+			return static_cast<MusicMixer*>(context)->_flushed;
+		},
+		[](void *context) {
+			return static_cast<MusicMixer*>(context)->decodeMore();
+		});
 	if (take <= 0) {
-		return true;
+		return (take == 0);
 	}
 	auto mix = MakeFramePointer();
 	if (!mix) {
@@ -890,7 +878,6 @@ bool MusicMixer::mixInto(AVFrame *frame, int64 pts) {
 		return false;
 	}
 	_consumed += take;
-	const auto offset = int(from - pts);
 	const auto channels = std::min(
 		_layout.nb_channels,
 		frame->ch_layout.nb_channels);
@@ -898,10 +885,9 @@ bool MusicMixer::mixInto(AVFrame *frame, int64 pts) {
 		const auto src = reinterpret_cast<const float*>(
 			mix->extended_data[channel]);
 		const auto dst = reinterpret_cast<float*>(
-			frame->extended_data[channel]) + offset;
-		for (auto i = 0; i != int(take); ++i) {
-			dst[i] = std::clamp(dst[i] + src[i] * float(_volume), -1.f, 1.f);
-		}
+			frame->extended_data[channel]);
+		tdesktop_video_audio_mix_plane(
+			dst, src, int(offset), int(take), float(_volume));
 	}
 	return true;
 }
