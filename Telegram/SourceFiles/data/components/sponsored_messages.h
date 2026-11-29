@@ -119,10 +119,10 @@ public:
 		MediaLoading,
 	};
 	enum class State {
-		None,
-		AppendToEnd,
-		InjectToMiddle,
-		AppendToTopBar,
+		None = 0,
+		AppendToEnd = 1,
+		InjectToMiddle = 2,
+		AppendToTopBar = 3,
 	};
 	struct InjectState {
 		HistoryItem *lastInjected = nullptr;

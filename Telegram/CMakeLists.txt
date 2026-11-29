@@ -770,6 +770,7 @@ PRIVATE
     data/components/scheduled_messages_rust.h
     data/components/sponsored_messages.cpp
     data/components/sponsored_messages.h
+    data/components/sponsored_messages_bridge.h
     data/components/top_peers.cpp
     data/components/top_peers.h
     data/components/welcome_messages.cpp
