@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "ui/effects/message_sending_animation_controller.h"
 
+#include "ui/effects/message_sending_controller_rust.h"
+
 #include "data/data_document.h"
 #include "data/data_session.h"
 #include "history/view/media/history_view_media.h"
@@ -33,10 +35,26 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace Ui {
 namespace {
 
+using namespace MessageSendingControllerRust;
+using SendingMedia = MessageSendingControllerRust::Media;
+
 constexpr auto kSurroundingProgress = 0.5;
 
-inline float64 OffsetMid(int value, float64 min, float64 max = 1.) {
-	return ((value * max) - (value * min)) / 2.;
+[[nodiscard]] bool HasPendingText(const MessageSendingAnimationFrom *from) {
+	return tdesktop_sending_controller_pending_text(from, [](const void *entry) {
+		return static_cast<const MessageSendingAnimationFrom*>(entry)
+			->fieldText.has_value();
+	});
+}
+
+[[nodiscard]] SendingMedia MediaKind(MessageSendingAnimationFrom::Type type) {
+	using Type = MessageSendingAnimationFrom::Type;
+	switch (type) {
+	case Type::Sticker: return SendingMedia::Sticker;
+	case Type::Gif: return SendingMedia::Gif;
+	case Type::Text: return SendingMedia::Text;
+	default: return SendingMedia::Other;
+	}
 }
 
 class Content final : public RpWidget {
@@ -132,10 +150,12 @@ Content::Content(
 	auto animationCallback = [=](float64 value) {
 		auto resultFrom = rect();
 		if (_isText) {
+			const auto rtl = style::RightToLeft();
 			resultFrom.moveTo(
-				style::RightToLeft()
-					? (rect::right(_from) - resultFrom.width())
-					: _from.left(),
+				tdesktop_sending_controller_text_x(
+					rtl ? rect::right(_from) : _from.left(),
+					rtl ? resultFrom.width() : 0,
+					rtl),
 				_from.y());
 			// Calculating relative values for all possible cases
 			// is too complex, so we manually set the position
@@ -159,7 +179,10 @@ Content::Content(
 			setUpdatesEnabled(false);
 		}
 
-		if ((value > kSurroundingProgress || _isText)
+		if (tdesktop_sending_controller_create_overlay(
+				value,
+				kSurroundingProgress,
+				_isText)
 			&& !_surrounding
 			&& !_bubble.widget) {
 			const auto currentView = maybeView();
@@ -232,10 +255,11 @@ void Content::paintEvent(QPaintEvent *e) {
 		const auto scaledFromSize = _from.size().scaled(
 			_innerContentRect.size(),
 			Qt::KeepAspectRatio);
-		const auto cropW = std::ceil(
-			(_innerContentRect.width() - scaledFromSize.width())
-				/ 2.
-				* (1. - std::clamp(progress / kSurroundingProgress, 0., 1.)));
+		const auto cropW = tdesktop_sending_controller_crop(
+			_innerContentRect.width(),
+			scaledFromSize.width(),
+			progress,
+			kSurroundingProgress);
 
 		{
 			Painter p(&image);
@@ -262,8 +286,10 @@ void Content::drawContent(Painter &p, float64 progress) const {
 	const auto scale = anim::interpolateF(_minScale, 1., progress);
 
 	p.translate(
-		(1 - progress) * OffsetMid(width(), _minScale),
-		(1 - progress) * OffsetMid(height(), _minScale));
+		tdesktop_sending_controller_scale_offset(
+			width(), _minScale, 1. - progress),
+		tdesktop_sending_controller_scale_offset(
+			height(), _minScale, 1. - progress));
 	p.scale(scale, scale);
 
 	const auto currentView = maybeView();
@@ -309,15 +335,17 @@ void Content::createSurrounding() {
 		const auto progress = _animation.value(0.);
 		const auto revProgress = 1. - progress;
 
-		const auto divider = 1. - kSurroundingProgress;
-		const auto alpha = (divider - revProgress) / divider;
+		const auto alpha = tdesktop_sending_controller_alpha(
+			progress, kSurroundingProgress);
 		p.setOpacity(alpha);
 
 		const auto scale = anim::interpolateF(_minScale, 1., progress);
 
 		p.translate(
-			revProgress * OffsetMid(size.width() + offset.x(), _minScale),
-			revProgress * OffsetMid(size.height() + offset.y(), _minScale));
+			tdesktop_sending_controller_scale_offset(
+				size.width() + offset.x(), _minScale, revProgress),
+			tdesktop_sending_controller_scale_offset(
+				size.height() + offset.y(), _minScale, revProgress));
 		p.scale(scale, scale);
 
 		const auto currentView = maybeView();
@@ -379,16 +407,18 @@ void Content::createBubble() {
 		const auto progress = _animation.value(0.);
 		const auto revProgress = 1. - progress;
 
-		const auto divider = 1. - (_isText ? 0. : kSurroundingProgress);
-		const auto alpha = (divider - revProgress) / divider;
+		const auto alpha = tdesktop_sending_controller_alpha(
+			progress, _isText ? 0. : kSurroundingProgress);
 		p.setOpacity(alpha);
 
-	 	const auto scale = anim::interpolateF(_minScale, 1., progress);
+		const auto scale = anim::interpolateF(_minScale, 1., progress);
 
-	 	p.translate(
-	 		revProgress * OffsetMid(width() + scaleOffset.x(), _minScale),
-	 		revProgress * OffsetMid(height() + scaleOffset.y(), _minScale));
-	 	p.scale(scale, scale);
+		p.translate(
+			tdesktop_sending_controller_scale_offset(
+				width() + scaleOffset.x(), _minScale, revProgress),
+			tdesktop_sending_controller_scale_offset(
+				height() + scaleOffset.y(), _minScale, revProgress));
+		p.scale(scale, scale);
 
 		const auto currentView = maybeView();
 		if (!checkView(currentView)) {
@@ -399,14 +429,11 @@ void Content::createBubble() {
 		context.skipDrawingParts = Context::SkipDrawingParts::Content;
 		context.outbg = currentView->hasOutLayout();
 
-		const auto diff = context.viewport.height() - raw->height();
-		auto bottom = anim::interpolate(_from.y(), _to.y(), progress);
-		if (bottom > diff) {
-			bottom = diff;
-		}
-		if (bottom < raw->height()) {
-			bottom = raw->height();
-		}
+		const auto limit = context.viewport.height() - raw->height();
+		const auto interpolated = anim::interpolate(
+			_from.y(), _to.y(), progress);
+		const auto bottom = tdesktop_sending_controller_bubble_bottom(
+			interpolated, limit, raw->height());
 		context.translate(paintOffsetLeft, -context.viewport.y() - bottom);
 		p.translate(-paintOffsetLeft, 0);
 
@@ -452,7 +479,8 @@ MessageSendingAnimationController::MessageSendingAnimationController(
 	_controller->session().data().newItemAdded(
 	) | rpl::on_next([=](not_null<HistoryItem*> item) {
 		const auto i = _itemSendPending.find(item->id);
-		if ((i != end(_itemSendPending)) && i->second.from.fieldText) {
+		if (HasPendingText(
+				(i == end(_itemSendPending)) ? nullptr : &i->second.from)) {
 			i->second.snapshot = ShowSendingFieldText(
 				_controller->content(),
 				*i->second.from.fieldText);
@@ -487,8 +515,11 @@ auto MessageSendingAnimationController::startAnimation(
 		SendingTarget &&target,
 		bool textFlightOnly)
 -> std::optional<MessageSendingReveal> {
-	if (anim::Disabled()
-		|| PowerSaving::On(PowerSaving::Flag::kChatEffects)) {
+	if (tdesktop_sending_controller_blocked(
+			anim::Disabled(),
+			[](const void *) {
+				return PowerSaving::On(PowerSaving::Flag::kChatEffects);
+			})) {
 		dropPendingSnapshot(target.view()->data());
 		return std::nullopt;
 	}
@@ -505,7 +536,13 @@ auto MessageSendingAnimationController::startAnimation(
 	auto [from, snapshot] = std::move(it->second);
 	_itemSendPending.erase(it);
 
-	if (view->isolatedEmoji() || view->onlyCustomEmoji()) {
+	if (tdesktop_sending_controller_skip_emoji(
+			bool(view->isolatedEmoji()),
+			view,
+			[](const void *raw) {
+				return bool(static_cast<const HistoryView::Element*>(raw)
+					->onlyCustomEmoji());
+			})) {
 		return std::nullopt;
 	}
 
@@ -514,7 +551,12 @@ auto MessageSendingAnimationController::startAnimation(
 		: MessageSendingTextFlight::Preparation(v::null);
 	const auto ready = std::get_if<MessageSendingTextFlight::Prepared>(
 		&prepared);
-	if (ready) {
+	const auto launch = tdesktop_sending_controller_launch(
+		ready != nullptr,
+		textFlightOnly,
+		!ready && !textFlightOnly
+			&& v::is<MessageSendingTextFlight::Refused>(prepared));
+	if (launch == Launch::TextFlight) {
 		auto flight = base::make_unique_q<MessageSendingTextFlight>(
 			container,
 			std::move(*ready),
@@ -528,8 +570,7 @@ auto MessageSendingAnimationController::startAnimation(
 		auto reveal = flight->reveal();
 		_processing.emplace(item, std::move(flight));
 		return reveal;
-	} else if (textFlightOnly
-		|| v::is<MessageSendingTextFlight::Refused>(prepared)) {
+	} else if (launch == Launch::Skip) {
 		return std::nullopt;
 	}
 
@@ -559,7 +600,8 @@ void MessageSendingAnimationController::startPendingTextFlights(
 	for (const auto &view : views) {
 		const auto item = view->data();
 		const auto i = _itemSendPending.find(item->id);
-		if ((i != end(_itemSendPending)) && i->second.from.fieldText) {
+		if (HasPendingText(
+				(i == end(_itemSendPending)) ? nullptr : &i->second.from)) {
 			start(item);
 		}
 	}
@@ -585,22 +627,22 @@ bool MessageSendingAnimationController::checkExpectedType(
 	if (it == end(_itemSendPending)) {
 		return false;
 	}
-	const auto type = it->second.from.type;
-	const auto isSticker = type == MessageSendingAnimationFrom::Type::Sticker;
-	const auto isGif = type == MessageSendingAnimationFrom::Type::Gif;
-	const auto isText = type == MessageSendingAnimationFrom::Type::Text;
-	if (isSticker || isGif) {
-		if (item->emptyText()) {
-			if (const auto media = item->media()) {
-				if (const auto document = media->document()) {
-					if ((isGif && document->isGifv())
-						|| (isSticker && document->sticker())) {
-						return true;
-					}
+	if (tdesktop_sending_controller_expected(
+			MediaKind(it->second.from.type),
+			item.get(),
+			[](const void *raw) {
+				return static_cast<const HistoryItem*>(raw)->emptyText();
+			},
+			[](const void *raw, SendingMedia kind) {
+				const auto media = static_cast<const HistoryItem*>(raw)->media();
+				if (kind == SendingMedia::Text) {
+					return !media;
 				}
-			}
-		}
-	} else if (isText && !item->media()) {
+				const auto document = media ? media->document() : nullptr;
+				return document && ((kind == SendingMedia::Gif)
+					? document->isGifv()
+					: bool(document->sticker()));
+			})) {
 		return true;
 	}
 	_itemSendPending.erase(it);

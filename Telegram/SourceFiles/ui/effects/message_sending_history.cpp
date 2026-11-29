@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "ui/effects/message_sending_history.h"
 
+#include "ui/effects/message_sending_controller_rust.h"
+
 #include "history/view/history_view_element.h"
 #include "history/history_item.h"
 
@@ -14,6 +16,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 namespace Ui {
 namespace {
+
+using namespace MessageSendingControllerRust;
 
 [[nodiscard]] int RevealHeightAt(
 		const ItemRevealAnimation &reveal,
@@ -30,16 +34,22 @@ int ItemRevealAnimation::current() const {
 }
 
 int ItemRevealLift::revealHeight() const {
-	return -lift;
+	return tdesktop_sending_controller_held(lift);
 }
 
 bool TooWideForTextSending(
 		HistoryView::ElementChatMode mode,
 		int width,
 		not_null<HistoryItem*> item) {
-	return (mode == HistoryView::ElementChatMode::Default)
-		&& (width > st::columnMaximalWidthLeft)
-		&& !item->media();
+	const auto defaultMode = (mode == HistoryView::ElementChatMode::Default);
+	return tdesktop_sending_controller_too_wide(
+		defaultMode,
+		width,
+		defaultMode ? st::columnMaximalWidthLeft : 0,
+		item.get(),
+		[](const void *raw) {
+			return static_cast<const HistoryItem*>(raw)->media() != nullptr;
+		});
 }
 
 int StartItemReveal(
@@ -54,12 +64,12 @@ int StartItemReveal(
 	if (!pending || !item || pending->item != item) {
 		return RevealHeightAt(reveal, 0.);
 	}
-	const auto held = pending->revealHeight();
-	if (reveal.compute) {
-		reveal.lift = pending->lift;
-	}
+	const auto plan = tdesktop_sending_controller_reveal_start(
+		pending->lift,
+		bool(reveal.compute));
+	reveal.lift = plan.lift;
 	*pending = {};
-	return RevealHeightAt(reveal, 0.) - held;
+	return RevealHeightAt(reveal, 0.) - plan.held;
 }
 
 bool LiftItemReveal(
@@ -67,16 +77,21 @@ bool LiftItemReveal(
 		ItemRevealLift *pending,
 		not_null<const HistoryItem*> item,
 		int lift) {
-	if (lift <= 0) {
-		return false;
-	} else if (reveal && reveal->compute) {
-		reveal->lift += lift;
+	switch (tdesktop_sending_controller_lift(
+			lift,
+			reveal != nullptr,
+			lift > 0 && reveal && reveal->compute,
+			pending != nullptr)) {
+	case Lift::Active:
+		reveal->lift = tdesktop_sending_controller_add_lift(reveal->lift, lift);
 		return true;
-	} else if (!reveal && pending) {
+	case Lift::Pending:
 		*pending = { .item = item.get(), .lift = lift };
 		return true;
+	case Lift::Ignore:
+		return false;
 	}
-	return false;
+	Unexpected("Reveal lift action.");
 }
 
 int ReleaseItemRevealLift(ItemRevealLift &pending) {

@@ -2584,6 +2584,7 @@ PRIVATE
     ui/effects/message_sending_animation_common.h
     ui/effects/message_sending_animation_controller.cpp
     ui/effects/message_sending_animation_controller.h
+    ui/effects/message_sending_controller_rust.h
     ui/effects/message_sending_history.cpp
     ui/effects/message_sending_history.h
     ui/effects/message_sending_text_flight.cpp

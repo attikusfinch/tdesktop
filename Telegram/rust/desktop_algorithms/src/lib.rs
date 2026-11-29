@@ -119,6 +119,7 @@ mod message_field;
 mod message_groups;
 mod message_reactions;
 mod message_sending_text_flight;
+mod message_sending_controller;
 mod message_slices;
 mod message_views;
 mod mosaic_layout;
