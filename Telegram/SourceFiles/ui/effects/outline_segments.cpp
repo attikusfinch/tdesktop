@@ -7,45 +7,64 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "ui/effects/outline_segments.h"
 
-namespace Ui {
+#include "ui/effects/outline_segments_rust.h"
 
-void PaintOutlineSegments(
+#include <array>
+#include <optional>
+
+namespace Ui {
+namespace {
+
+void PaintOutline(
 		QPainter &p,
-		QRectF ellipse,
+		QRectF rect,
 		const std::vector<OutlineSegment> &segments,
+		std::optional<float64> radius,
 		float64 fromFullProgress) {
 	Expects(!segments.empty());
 
 	p.setBrush(Qt::NoBrush);
-	const auto count = std::min(int(segments.size()), kOutlineSegmentsMax);
-	if (count == 1) {
-		p.setPen(QPen(segments.front().brush, segments.front().width));
-		p.drawEllipse(ellipse);
-		return;
+	const auto count = std::min(
+		segments.size(),
+		std::size_t(kOutlineSegmentsMax));
+	std::array<std::uint8_t, kOutlineSegmentsMax> visible;
+	if (!radius && count > 1) {
+		for (auto i = count; i != 0;) {
+			--i;
+			visible[i] = (segments[i].width != 0.);
+		}
 	}
-	const auto small = 160;
-	const auto full = arc::kFullLength;
-	const auto separator = (full > 1.1 * small * count)
-		? small
-		: (full / (count * 1.1));
-	const auto left = full - (separator * count);
-	const auto length = left / float64(count);
-	const auto spin = separator * (1. - fromFullProgress);
+	std::array<OutlineSegmentsRust::Arc, kOutlineSegmentsMax> arcs;
+	const auto plan = OutlineSegmentsRust::tdesktop_outline_segments_plan(
+		count,
+		radius.has_value(),
+		fromFullProgress,
+		arc::kFullLength,
+		arc::kQuarterLength,
+		visible.data(),
+		arcs.data());
 
-	auto start = 0. + (arc::kQuarterLength + (separator / 2)) + (3. * spin);
-	auto pen = QPen(
-		segments.back().brush,
-		segments.back().width,
-		Qt::SolidLine,
-		Qt::RoundCap);
+	const auto &last = segments.back();
+	using Kind = OutlineSegmentsRust::Kind;
+	switch (plan.kind) {
+	case Kind::Ellipse:
+		p.setPen(QPen(segments.front().brush, segments.front().width));
+		p.drawEllipse(rect);
+		return;
+	case Kind::RoundedRect:
+		p.setPen(QPen(last.brush, last.width));
+		p.drawRoundedRect(rect, *radius, *radius);
+		return;
+	case Kind::Arcs:
+		break;
+	}
+
+	auto pen = QPen(last.brush, last.width, Qt::SolidLine, Qt::RoundCap);
 	p.setPen(pen);
-	for (auto i = 0; i != count;) {
-		const auto &segment = segments[count - (++i)];
-		if (!segment.width) {
-			start += length + separator;
-			continue;
-		} else if (pen.brush() != segment.brush
-			|| pen.widthF() != segment.width) {
+	for (auto i = std::size_t(0); i != plan.arcCount; ++i) {
+		const auto &arc = arcs[i];
+		const auto &segment = segments[arc.segment];
+		if (pen.brush() != segment.brush || pen.widthF() != segment.width) {
 			pen = QPen(
 				segment.brush,
 				segment.width,
@@ -53,20 +72,19 @@ void PaintOutlineSegments(
 				Qt::RoundCap);
 			p.setPen(pen);
 		}
-		const auto from = int(base::SafeRound(start));
-		const auto till = start + length;
-		auto added = spin;
-		for (; i != count;) {
-			start += length + separator;
-			const auto &next = segments[count - (++i)];
-			if (next.width) {
-				--i;
-				break;
-			}
-			added += (separator + length) * (1. - fromFullProgress);
-		}
-		p.drawArc(ellipse, from, int(base::SafeRound(till + added)) - from);
+		const auto from = int(base::SafeRound(arc.from));
+		p.drawArc(rect, from, int(base::SafeRound(arc.till)) - from);
 	}
+}
+
+} // namespace
+
+void PaintOutlineSegments(
+		QPainter &p,
+		QRectF ellipse,
+		const std::vector<OutlineSegment> &segments,
+		float64 fromFullProgress) {
+	PaintOutline(p, ellipse, segments, std::nullopt, fromFullProgress);
 }
 
 void PaintOutlineSegments(
@@ -74,15 +92,7 @@ void PaintOutlineSegments(
 		QRectF rect,
 		float64 radius,
 		const std::vector<OutlineSegment> &segments) {
-	Expects(!segments.empty());
-
-	p.setBrush(Qt::NoBrush);
-	const auto count = std::min(int(segments.size()), kOutlineSegmentsMax);
-	if (count == 1 || true) {
-		p.setPen(QPen(segments.back().brush, segments.back().width));
-		p.drawRoundedRect(rect, radius, radius);
-		return;
-	}
+	PaintOutline(p, rect, segments, radius, 1.);
 }
 
 QLinearGradient UnreadStoryOutlineGradient(
