@@ -130,7 +130,7 @@ void ItemShape::setStrokeWidth(float64 width) {
 }
 
 void ItemShape::setBend(float64 bend) {
-	_bend = std::clamp(bend, -1., 1.);
+	_bend = ShapeGeometry::tdesktop_editor_shape_clamp_bend(bend);
 	updateArrowFrame();
 	update();
 }
@@ -150,16 +150,18 @@ bool ItemShape::applyDraftFrame(float64 width, float64 height) {
 }
 
 bool ItemShape::applyFrameSize(float64 width, float64 height, bool draft) {
-	if (_shape == ShapeType::Arrow) {
-		applyStretch(width, verticalSize(), draft);
-		updateArrowFrame();
-	} else {
-		applyStretch(width, height, draft);
-	}
+	applyStretch(width, ShapeGeometry::tdesktop_editor_shape_frame_height(
+		_shape == ShapeType::Arrow,
+		height,
+		verticalSize()), draft);
+	updateArrowFrame();
 	const auto fits = fitsMinimumSize();
-	if (_belowMinimum != (draft && !fits)) {
+	const auto belowMinimum = ShapeGeometry::tdesktop_editor_shape_below_minimum(
+		draft,
+		fits);
+	if (_belowMinimum != belowMinimum) {
 		prepareGeometryChange();
-		_belowMinimum = (draft && !fits);
+		_belowMinimum = belowMinimum;
 	}
 	update();
 	return fits;
@@ -185,7 +187,7 @@ QRectF ItemShape::visibleRect() const {
 }
 
 float64 ItemShape::direction() const {
-	return flipped() ? -1. : 1.;
+	return ShapeGeometry::tdesktop_editor_shape_direction(flipped());
 }
 
 QPainterPath ItemShape::shapePath() const {
@@ -248,17 +250,15 @@ ShapeGeometry::Arrow ItemShape::arrowPoints() const {
 }
 
 void ItemShape::updateArrowFrame() {
-	if (_shape != ShapeType::Arrow) {
-		return;
+	auto aspect = float64();
+	if (ShapeGeometry::tdesktop_editor_shape_arrow_aspect(
+			_shape == ShapeType::Arrow,
+			horizontalSize(),
+			_strokeWidth,
+			_bend,
+			&aspect)) {
+		setAspectRatio(aspect);
 	}
-	const auto width = horizontalSize();
-	if (width <= 0) {
-		return;
-	}
-	setAspectRatio(ShapeGeometry::tdesktop_editor_shape_arrow_aspect(
-		width,
-		_strokeWidth,
-		_bend));
 }
 
 QPainterPath ItemShape::arrowShaftPath() const {
@@ -283,17 +283,22 @@ QRectF ItemShape::bendHandleRect() const {
 }
 
 bool ItemShape::overBendHandle(const QPointF &pos) const {
-	return (_shape == ShapeType::Arrow)
-		&& isSelected()
+	return ShapeGeometry::tdesktop_editor_shape_bend_handle_enabled(
+		_shape == ShapeType::Arrow,
+		isSelected())
 		&& bendHandleRect().contains(pos);
 }
 
 void ItemShape::updateBend(const QPointF &pos) {
 	const auto rect = shapeRect();
-	setBend(ShapeGeometry::tdesktop_editor_shape_arrow_bend(
-		rect.width(),
-		rect::center(rect).y(),
-		pos.y()));
+	auto bend = float64();
+	if (ShapeGeometry::tdesktop_editor_shape_arrow_bend(
+			rect.width(),
+			rect::center(rect).y(),
+			pos.y(),
+			&bend)) {
+		setBend(bend);
+	}
 }
 
 void ItemShape::performFlip() {
@@ -307,8 +312,12 @@ std::shared_ptr<ItemBase> ItemShape::duplicate(Data data) const {
 		_strokeWidth,
 		_fill,
 		std::move(data));
-	if (horizontalSize() > 0) {
-		result->setAspectRatio(verticalSize() / horizontalSize());
+	auto aspect = float64();
+	if (ShapeGeometry::tdesktop_editor_shape_frame_aspect(
+			horizontalSize(),
+			verticalSize(),
+			&aspect)) {
+		result->setAspectRatio(aspect);
 	}
 	result->setBend(_bend);
 	return result;
@@ -327,26 +336,32 @@ void ItemShape::mousePressEvent(QGraphicsSceneMouseEvent *event) {
 }
 
 void ItemShape::mouseMoveEvent(QGraphicsSceneMouseEvent *event) {
-	if (!dragThresholdPassed(event)) {
+	using ShapeGeometry::DragAction;
+	switch (ShapeGeometry::tdesktop_editor_shape_drag_action(
+			dragThresholdPassed(event),
+			_bendDragging,
+			isHandling(),
+			event->modifiers().testFlag(Qt::ShiftModifier),
+			event->modifiers().testFlag(Qt::ControlModifier))) {
+	case DragAction::Wait:
 		return;
-	}
-	if (_bendDragging) {
+	case DragAction::Bend:
 		updateBend(event->pos());
 		return;
-	}
-	if (isHandling()
-		&& !event->modifiers().testFlag(Qt::ShiftModifier)
-		&& event->modifiers().testFlag(Qt::ControlModifier)) {
-		applyStretch(
-			std::abs(2. * event->pos().x()),
-			(_shape == ShapeType::Arrow)
-				? verticalSize()
-				: std::abs(2. * event->pos().y()));
+	case DragAction::Stretch: {
+		const auto size = ShapeGeometry::tdesktop_editor_shape_drag_size(
+			_shape == ShapeType::Arrow,
+			{ event->pos().x(), event->pos().y() },
+			verticalSize());
+		applyStretch(size.x, size.y);
 		updateArrowFrame();
 		update();
 		return;
 	}
-	ItemBase::mouseMoveEvent(event);
+	case DragAction::Delegate:
+		ItemBase::mouseMoveEvent(event);
+		return;
+	}
 }
 
 void ItemShape::mouseReleaseEvent(QGraphicsSceneMouseEvent *event) {
@@ -384,13 +399,16 @@ void ItemShape::applyPlacement(const Placement &placement) {
 void ItemShape::save(SaveState state) {
 	ItemBase::save(state);
 	auto &saved = (state == SaveState::Keep) ? _keepedShape : _savedShape;
+	auto aspect = 1.;
+	ShapeGeometry::tdesktop_editor_shape_frame_aspect(
+		horizontalSize(),
+		verticalSize(),
+		&aspect);
 	saved = {
 		.color = _color,
 		.strokeWidth = _strokeWidth,
 		.bend = _bend,
-		.aspectRatio = (horizontalSize() > 0)
-			? (verticalSize() / horizontalSize())
-			: 1.,
+		.aspectRatio = aspect,
 		.fill = _fill,
 	};
 }
