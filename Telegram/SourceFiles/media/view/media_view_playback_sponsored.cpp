@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "media/view/media_view_playback_sponsored.h"
 
+#include "media/view/media_view_playback_sponsored_rust.h"
+
 #include "boxes/premium_preview_box.h"
 #include "data/components/sponsored_messages.h"
 #include "data/data_file_origin.h"
@@ -35,15 +37,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace Media::View {
 namespace {
 
-constexpr auto kStartDelayMin = crl::time(1000);
-constexpr auto kDurationMin = 5 * crl::time(1000);
-
-enum class Action {
-	Close,
-	PromotePremium,
-	Pause,
-	Unpause,
-};
+using namespace PlaybackSponsoredRust;
 
 class Close final : public Ui::RippleButton {
 public:
@@ -118,7 +112,7 @@ Close::Close(
 	updateProgress(_startedAt);
 
 	setClickedCallback([=] {
-		_actions.fire(_allowClose ? Action::Close : Action::PromotePremium);
+		_actions.fire(tg_playback_sponsored_close_click(_allowClose));
 	});
 }
 
@@ -144,20 +138,18 @@ void Close::paintEvent(QPaintEvent *e) {
 	paintRipple(p, _rippleOrigin);
 
 	const auto now = crl::now();
-	if (!_pausedAt) {
-		_allowClose = (now >= _allowCloseAt);
-	}
-	const auto msTill = _allowCloseAt - (_pausedAt ? _pausedAt : now);
-	const auto msFull = _allowCloseAt - _startedAt;
-	const auto secondsTill = (std::max(msTill, crl::time()) + 999) / 1000;
-	const auto secondsFull = (std::max(msFull, crl::time()) + 999) / 1000;
-	const auto allowCloseLeft = anim::Disabled()
-		? (secondsFull ? (secondsTill / float64(secondsFull)) : 0)
-		: std::max(msFull ? (msTill / float64(msFull)) : 0., 0.);
-	const auto duration = crl::time(st::fadeWrapDuration);
-	const auto allowedProgress = anim::Disabled()
-		? (secondsTill ? 0. : 1.)
-		: std::clamp(-msTill, crl::time(), duration) / float64(duration);
+	const auto countdown = tg_playback_sponsored_countdown(
+		now,
+		_pausedAt,
+		_startedAt,
+		_allowCloseAt,
+		_allowClose,
+		anim::Disabled(),
+		crl::time(st::fadeWrapDuration));
+	_allowClose = countdown.allowClose;
+	const auto secondsTill = countdown.secondsTill;
+	const auto allowCloseLeft = countdown.allowCloseLeft;
+	const auto allowedProgress = countdown.allowedProgress;
 
 	if (_secondsTill != secondsTill) {
 		const auto initial = !_secondsTill;
@@ -477,7 +469,7 @@ void PlaybackSponsored::Message::mousePressEvent(QMouseEvent *e) {
 }
 
 void PlaybackSponsored::Message::mouseReleaseEvent(QMouseEvent *e) {
-	if (base::take(_pressed) && _over) {
+	if (tg_playback_sponsored_link_click(base::take(_pressed), _over)) {
 		_session->sponsoredMessages().clicked(_data.randomId, false, false);
 		UrlClickHandler::Open(_data.link);
 	}
@@ -568,14 +560,14 @@ PlaybackSponsored::PlaybackSponsored(
 			return;
 		}
 		_data = std::move(data);
-		if (_data->state.initial()
-			|| (_data->state.itemIndex > _data->list.size())
-			|| (_data->state.itemIndex == _data->list.size()
-				&& _data->state.leftTillShow <= 0)) {
+		if (tg_playback_sponsored_reset(
+				_data->state.initial(),
+				std::size_t(_data->state.itemIndex),
+				_data->list.size(),
+				_data->state.leftTillShow)) {
 			_data->state.itemIndex = 0;
-			_data->state.leftTillShow = std::max(
-				_data->startDelay,
-				kStartDelayMin);
+			_data->state.leftTillShow = tg_playback_sponsored_delay(
+				_data->startDelay);
 		}
 		update();
 	}));
@@ -650,41 +642,42 @@ void PlaybackSponsored::update() {
 	const auto message = (state.itemIndex < _data->list.size())
 		? &_data->list[state.itemIndex]
 		: nullptr;
-	const auto duration = message
-		? std::max(
-			message->durationMin + kDurationMin,
-			message->durationMax)
-		: crl::time(0);
-	if (_data->state.leftTillShow > 0 && state.leftTillShow <= 0) {
+	const auto plan = tg_playback_sponsored_update(
+		_data->state.leftTillShow,
+		state.leftTillShow,
+		message != nullptr,
+		message ? message->durationMin : 0,
+		message ? message->durationMax : 0);
+	switch (plan.action) {
+	case UpdateAction::Start:
 		_data->state.leftTillShow = 0;
-		if (duration) {
-			_allowCloseAt = now + message->durationMin;
-			show(*message);
+		_allowCloseAt = now + message->durationMin;
+		show(*message);
 
-			_start = now;
-			_timer.callOnce(duration);
-			saveState();
-		} else {
-			finish();
+		_start = now;
+		_timer.callOnce(plan.delay);
+		saveState();
+		break;
+	case UpdateAction::FinishStart:
+		_data->state.leftTillShow = 0;
+		finish();
+		break;
+	case UpdateAction::Hide:
+		hide(now);
+		break;
+	case UpdateAction::Finish:
+		finish();
+		break;
+	case UpdateAction::Restore:
+		_allowCloseAt = now + state.leftTillShow + message->durationMin;
+		if (!_widget) {
+			show(*message);
 		}
-	} else if (_data->state.leftTillShow <= 0
-		&& state.leftTillShow <= -duration) {
-		if (duration) {
-			hide(now);
-		} else {
-			finish();
-		}
-	} else {
-		if (state.leftTillShow <= 0 && duration) {
-			_allowCloseAt = now + state.leftTillShow + message->durationMin;
-			if (!_widget) {
-				show(*message);
-			}
-		}
+		[[fallthrough]];
+	case UpdateAction::Wait:
 		_data->state = state;
-		_timer.callOnce((state.leftTillShow > 0)
-			? state.leftTillShow
-			: (state.leftTillShow + duration));
+		_timer.callOnce(plan.delay);
+		break;
 	}
 }
 
@@ -729,9 +722,8 @@ void PlaybackSponsored::hide(crl::time now) {
 	}
 
 	++_data->state.itemIndex;
-	_data->state.leftTillShow = std::max(
-		_data->betweenDelay,
-		kStartDelayMin);
+	_data->state.leftTillShow = tg_playback_sponsored_delay(
+		_data->betweenDelay);
 	_start = now;
 	_timer.callOnce(_data->state.leftTillShow);
 	saveState();
@@ -752,8 +744,10 @@ PlaybackSponsored::State PlaybackSponsored::computeState() const {
 	if (!_start) {
 		return result;
 	}
-	const auto elapsed = result.now - _start;
-	result.data.leftTillShow -= elapsed;
+	result.data.leftTillShow = tg_playback_sponsored_remaining(
+		result.data.leftTillShow,
+		result.now,
+		_start);
 	return result;
 }
 
