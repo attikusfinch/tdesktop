@@ -855,6 +855,7 @@ PRIVATE
     data/data_game.h
     data/data_group_call.cpp
     data/data_group_call.h
+    data/data_group_call_participants_bridge.h
     data/data_groups.cpp
     data/data_groups.h
     data/data_groups_bridge.h

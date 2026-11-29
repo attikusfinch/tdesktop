@@ -52,6 +52,7 @@ mod forward_panel;
 mod gifs_list;
 mod global_privacy;
 mod group_call_bar;
+mod group_call_participants;
 mod group_call_userpics;
 mod group_members_row;
 mod history_emoji_effects;
