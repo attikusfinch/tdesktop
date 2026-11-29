@@ -38,8 +38,7 @@ struct Progress {
 };
 
 struct Download {
-	Utf16 url;
-	Utf16 path;
+	const void *entry;
 	std::uint64_t total;
 	std::uint64_t ready;
 };
@@ -52,12 +51,14 @@ struct DownloadBot {
 using WriteBytes = void (*)(void *, const std::uint8_t *, std::size_t);
 
 using HashKey = std::uint64_t (*)(Utf16);
-// Each group is borrowed until the callback returns. Publish only on success.
-using ReadDownloads = bool (*)(
-	void *,
-	std::uint64_t,
-	const Download *,
-	std::size_t);
+using ReadDownloadU32 = std::uint32_t (*)(void *);
+using ReadDownloadGroup = std::uint64_t (*)(void *, std::uint32_t *);
+using BeginDownloadGroup = bool (*)(void *, std::uint64_t, std::uint32_t);
+using ReadDownloadEntry = void (*)(void *);
+
+using WriteDownloadU32 = void (*)(void *, std::uint32_t);
+using WriteDownloadGroup = void (*)(void *, std::uint64_t, std::uint32_t);
+using WriteDownloadEntry = void (*)(void *, const void *);
 
 extern "C" {
 
@@ -90,17 +91,20 @@ void tdesktop_inline_storage_serialize(
 	std::uint64_t ready,
 	bool loading);
 [[nodiscard]] bool tdesktop_inline_downloads_deserialize(
-	const std::uint8_t *data,
-	std::size_t size,
 	void *context,
-	ReadDownloads read);
+	ReadDownloadU32 readU32,
+	ReadDownloadGroup readGroup,
+	BeginDownloadGroup beginGroup,
+	ReadDownloadEntry readEntry);
 void tdesktop_inline_downloads_serialize(
 	const DownloadBot *bots,
 	std::size_t botCount,
 	const Download *entries,
 	std::size_t entryCount,
 	void *context,
-	WriteBytes write);
+	WriteDownloadU32 writeU32,
+	WriteDownloadGroup writeGroup,
+	WriteDownloadEntry writeEntry);
 
 } // extern "C"
 
