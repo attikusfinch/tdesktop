@@ -7,6 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "editor/video/video_timeline.h"
 
+#include "editor/video/video_timeline_rust.h"
 #include "media/media_video_frames.h"
 #include "ui/painter.h"
 #include "ui/rect.h"
@@ -16,13 +17,20 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace Editor {
 namespace {
 
-constexpr auto kMaxFrames = 24;
-constexpr auto kMaxCachedFrameSets = 8;
 constexpr auto kDotDuration = crl::time(500);
 constexpr auto kFramesFadeDuration = crl::time(200);
 constexpr auto kReloadDelay = crl::time(150);
 
-constexpr auto kFrameWidthTolerance = 0.25;
+[[nodiscard]] VideoTimelineRust::FrameSet DescribeFrames(
+		const VideoTimelineFrames &set) {
+	return {
+		.from = set.from,
+		.span = set.span,
+		.count = int(set.frames.size()),
+		.width = set.box.width(),
+		.height = set.box.height(),
+	};
+}
 
 [[nodiscard]] TrimTimelineDescriptor TrimDescriptor(
 		const VideoTimelineDescriptor &descriptor) {
@@ -64,7 +72,7 @@ const VideoTimelineFrames *VideoTimelineFramesCache::find(
 
 void VideoTimelineFramesCache::add(VideoTimelineFrames set) {
 	_sets.push_back(std::move(set));
-	if (_sets.size() > kMaxCachedFrameSets) {
+	if (VideoTimelineRust::tdesktop_video_timeline_cache_over_limit(_sets.size())) {
 		_sets.erase(_sets.begin());
 	}
 }
@@ -100,11 +108,12 @@ VideoTimeline::~VideoTimeline() {
 QPoint VideoTimeline::coverDot() const {
 	return QPoint(
 		xAt(cover()),
-		stripRect().y()
-			- st::videoTimelinePlayheadOverflow
-			- st::videoTimelinePlayheadOutline
-			- st::videoTimelineDotSkip
-			- st::videoTimelineDotActiveSize / 2);
+		VideoTimelineRust::tdesktop_video_timeline_cover_y(
+			stripRect().y(),
+			st::videoTimelinePlayheadOverflow,
+			st::videoTimelinePlayheadOutline,
+			st::videoTimelineDotSkip,
+			st::videoTimelineDotActiveSize));
 }
 
 void VideoTimeline::headGrabChanged(bool grabbed) {
@@ -123,30 +132,31 @@ void VideoTimeline::visibleRangeChanged() {
 void VideoTimeline::reloadFrames() {
 	const auto strip = stripRect();
 	const auto height = strip.height();
-	if (strip.isEmpty() || _dimensions.isEmpty() || height <= 0) {
+	const auto [count, frameWidth] =
+		VideoTimelineRust::tdesktop_video_timeline_strip(
+			strip.width(),
+			height,
+			_dimensions.width(),
+			_dimensions.height());
+	if (!count) {
 		return;
 	}
-	const auto aspectWidth = std::max(
-		int(base::SafeRound(
-			height * _dimensions.width() / float64(_dimensions.height()))),
-		1);
-	const auto count = std::clamp(
-		(strip.width() + aspectWidth - 1) / aspectWidth,
-		1,
-		kMaxFrames);
-	const auto frameWidth = (strip.width() + count - 1) / count;
 	const auto from = visibleFrom();
 	const auto span = visibleTill() - from;
 	if (span <= 0) {
 		return;
 	}
+	const auto wanted = VideoTimelineRust::FrameSet{
+		.from = from,
+		.span = span,
+		.count = count,
+		.width = frameWidth,
+		.height = height,
+	};
 	const auto matches = [&](const VideoTimelineFrames &set) {
-		return (int(set.frames.size()) == count)
-			&& (set.from == from)
-			&& (set.span == span)
-			&& (set.box.height() == height)
-			&& (std::abs(frameWidth - set.box.width())
-				<= set.box.width() * kFrameWidthTolerance);
+		return VideoTimelineRust::tdesktop_video_timeline_matches(
+			wanted,
+			DescribeFrames(set));
 	};
 	if (_loading && matches(_loading->set)) {
 		return;
@@ -176,8 +186,8 @@ void VideoTimeline::reloadFrames() {
 	auto positions = std::vector<crl::time>();
 	positions.reserve(count);
 	for (auto i = 0; i != count; ++i) {
-		positions.push_back(from + crl::time(
-			base::SafeRound((i + 0.5) * span / count)));
+		positions.push_back(
+			VideoTimelineRust::tdesktop_video_timeline_sample(wanted, i));
 	}
 	const auto cancel = _loading->cancel;
 	const auto path = _path;
@@ -250,12 +260,12 @@ void VideoTimeline::paintStrip(QPainter &p, const QRect &strip) {
 		&& !_preview.isNull();
 	const auto opacity = _framesShown.value(1.);
 	if (initialPreview || opacity < 1.) {
-		const auto width = std::max(
+		const auto width = VideoTimelineRust::tdesktop_video_timeline_preview_width(
+			strip.width(),
 			_preview.size().scaled(
 				strip.width(),
 				strip.height(),
-				Qt::KeepAspectRatio).width(),
-			(strip.width() + kMaxFrames - 1) / kMaxFrames);
+				Qt::KeepAspectRatio).width());
 		p.save();
 		p.setOpacity(p.opacity() * 0.35);
 		for (auto x = strip.x(); x < rect::right(strip); x += width) {
@@ -278,37 +288,41 @@ void VideoTimeline::paintFrames(
 		QPainter &p,
 		const QRect &strip,
 		const VideoTimelineFrames &set) {
-	const auto count = int(set.frames.size());
-	if (!count || set.span <= 0) {
+	const auto info = DescribeFrames(set);
+	if (!info.count || info.span <= 0) {
 		return;
 	}
 	const auto stripRight = rect::right(strip);
-	for (auto i = 0; i != count; ++i) {
+	for (auto i = 0; i != info.count; ++i) {
 		const auto &frame = set.frames[i];
 		if (frame.isNull()) {
 			continue;
 		}
-		const auto left = xAt(set.from + i * set.span / count);
-		const auto right = xAt(set.from + (i + 1) * set.span / count);
-		if (right <= strip.x() || left >= stripRight) {
+		const auto left = xAt(
+			VideoTimelineRust::tdesktop_video_timeline_boundary(info, i));
+		const auto right = xAt(
+			VideoTimelineRust::tdesktop_video_timeline_boundary(info, i + 1));
+		const auto slot = VideoTimelineRust::tdesktop_video_timeline_slot(
+			left,
+			right,
+			strip.x(),
+			stripRight);
+		if (!slot) {
 			continue;
 		}
-		const auto natural = set.box.width();
-		const auto slot = std::max(right - left, 1);
-		if (slot <= natural) {
+		const auto tile = VideoTimelineRust::tdesktop_video_timeline_tile(
+			slot,
+			info.width);
+		for (auto offset = 0; offset < slot; offset += tile.width) {
 			PaintFramePart(
 				p,
 				frame,
-				QRect(left, strip.y(), slot, strip.height()),
-				(natural - slot) / 2);
-			continue;
-		}
-		for (auto x = left; x < right; x += natural) {
-			PaintFramePart(
-				p,
-				frame,
-				QRect(x, strip.y(), std::min(natural, right - x), strip.height()),
-				0);
+				QRect(
+					left + offset,
+					strip.y(),
+					std::min(tile.width, slot - offset),
+					strip.height()),
+				tile.sourceLeft);
 		}
 	}
 }
@@ -319,7 +333,10 @@ void VideoTimeline::paintOverlay(QPainter &p) {
 	}
 	const auto strip = stripRect();
 	const auto centre = coverDot();
-	if (centre.x() < strip.x() || centre.x() > rect::right(strip)) {
+	if (!VideoTimelineRust::tdesktop_video_timeline_cover_visible(
+			centre.x(),
+			strip.x(),
+			rect::right(strip))) {
 		return;
 	}
 	const auto active = _dotActive.value(draggingHead() ? 1. : 0.);

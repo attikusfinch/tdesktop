@@ -44,9 +44,7 @@ public:
 	[[nodiscard]] crl::time position() const {
 		return _position;
 	}
-	[[nodiscard]] bool held() const {
-		return _paused || _seeking;
-	}
+	[[nodiscard]] bool held() const;
 
 	void setSegment(crl::time from, crl::time till);
 	void restart(crl::time position);
@@ -71,7 +69,6 @@ private:
 	void pauseOtherPlayback();
 	void applyHeld();
 	void keepLastFrame();
-	[[nodiscard]] crl::time segmentTill() const;
 
 	const QString _path;
 	const QByteArray _content;
