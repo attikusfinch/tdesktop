@@ -20,6 +20,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_peer.h"
 #include "data/data_session.h"
 #include "editor/controllers/controllers.h"
+#include "editor/editor_paint_canvas_rust.h"
 #include "editor/editor_zoom_rust.h"
 #include "editor/scene/scene.h"
 #include "editor/scene/scene_draft.h"
@@ -73,7 +74,6 @@ namespace {
 constexpr auto kMaxBrush = 25.;
 constexpr auto kMinBrush = 1.;
 constexpr auto kShapeSizeRatio = 2. / 5.;
-constexpr auto kMediaSizeRatio = 1. / 2.;
 constexpr auto kImageMaxSizeRatio = 4.;
 
 constexpr auto kRoundVideoSideRatio = 0.43;
@@ -82,8 +82,6 @@ constexpr auto kRoundVideoTop = 72.;
 constexpr auto kAndroidDpPerWidth = 360.;
 constexpr auto kRoundVideoThumbnailSide = 400;
 
-constexpr auto kMessageMaxWidthRatio = 0.88;
-constexpr auto kMessageMaxHeightRatio = 0.7;
 constexpr auto kMessagesCascadeRatio = 1. / 20.;
 
 [[nodiscard]] bool IsForwardMimeData(not_null<const QMimeData*> data) {
@@ -115,7 +113,6 @@ constexpr auto kMessagesCascadeRatio = 1. / 20.;
 }
 
 constexpr auto kMinCanvasZoom = 1.;
-constexpr auto kZoomEpsilon = 0.0001;
 constexpr auto kTextBakeDelay = crl::time(300);
 
 std::shared_ptr<Scene> EnsureScene(
@@ -469,11 +466,10 @@ void Paint::zoomCanvas(float64 factor, QPoint viewportPoint, bool animated) {
 	if (!view || !_viewport) {
 		return;
 	}
-	const auto current = _zoomAnimation.animating()
-		? _zoomTarget
-		: _transform.userZoom;
-	const auto change = ZoomRust::tdesktop_editor_zoom_canvas(
-		current,
+	const auto change = PaintCanvasRust::tdesktop_editor_paint_canvas_target(
+		_transform.userZoom,
+		_zoomTarget,
+		_zoomAnimation.animating(),
 		factor,
 		_zoomAtLimit);
 	if (!change.apply) {
@@ -508,14 +504,18 @@ void Paint::applyCanvasZoom(float64 zoom, bool subpixel) {
 	applyViewTransform();
 	const auto sceneAtFocus = view->mapToScene(_zoomFocus);
 	const auto center = view->mapToScene(rect::center(_viewport->rect()));
-	view->centerOn(center - (sceneAtFocus - _zoomAnchorScene));
+	const auto anchored = PaintCanvasRust::tdesktop_editor_paint_canvas_anchor_center(
+		{ center.x(), center.y() },
+		{ sceneAtFocus.x(), sceneAtFocus.y() },
+		{ _zoomAnchorScene.x(), _zoomAnchorScene.y() });
+	view->centerOn(QPointF(anchored.x, anchored.y));
 	if (subpixel) {
 		const auto landed = view->viewportTransform().map(_zoomAnchorScene);
-		auto residual = QPointF(_zoomFocus) - landed;
-		residual.setX(std::clamp(residual.x(), -1., 1.));
-		residual.setY(std::clamp(residual.y(), -1., 1.));
+		const auto residual = PaintCanvasRust::tdesktop_editor_paint_canvas_anchor_residual(
+			{ double(_zoomFocus.x()), double(_zoomFocus.y()) },
+			{ landed.x(), landed.y() });
 		view->setTransform(view->transform()
-			* QTransform().translate(residual.x(), residual.y()));
+			* QTransform().translate(residual.x, residual.y));
 	}
 	if (const auto parent = parentWidget()) {
 		parent->update(geometry());
@@ -563,7 +563,8 @@ void Paint::updateViewGeometry() {
 	if (_canvasGeometry.isEmpty()) {
 		return;
 	}
-	const auto target = (_transform.userZoom - kMinCanvasZoom) > kZoomEpsilon
+	const auto target = PaintCanvasRust::tdesktop_editor_paint_canvas_outer_geometry(
+		_transform.userZoom)
 		? _outerGeometry
 		: _canvasGeometry;
 	if (geometry() != target) {
@@ -587,9 +588,10 @@ void Paint::applyTransform(
 	_view->setSceneRect((canvas == _scene->sceneRect()) ? QRectF() : canvas);
 	_scene->setCanvasRect(canvas);
 
-	const auto center = (_transform.fitZoom <= 0.)
-		|| _view->viewport()->rect().isEmpty()
-		|| (_transform.userZoom == kMinCanvasZoom)
+	const auto center = PaintCanvasRust::tdesktop_editor_paint_canvas_recenter(
+		_transform.fitZoom,
+		_view->viewport()->rect().isEmpty(),
+		_transform.userZoom)
 		? rect::center(canvas)
 		: _view->mapToScene(_view->viewport()->rect().center());
 	const auto size = geometry.size();
@@ -1768,16 +1770,11 @@ ItemBase::Data Paint::messageItemData(QSize bubbleSize) const {
 		return result;
 	}
 	const auto scene = _scene->sceneRect().size();
-	const auto scale = scene.width()
-		/ float64(st::photoEditorMessageReferenceWidth);
-	const auto width = bubbleSize.width() * scale;
-	const auto height = bubbleSize.height() * scale;
-	const auto fit = std::min({
-		1.,
-		scene.width() * kMessageMaxWidthRatio / width,
-		scene.height() * kMessageMaxHeightRatio / height,
-	});
-	result.size = std::max(int(std::ceil(width * fit)), 1);
+	const auto width = PaintCanvasRust::tdesktop_editor_paint_canvas_message_width(
+		{ scene.width(), scene.height() },
+		{ double(bubbleSize.width()), double(bubbleSize.height()) },
+		double(st::photoEditorMessageReferenceWidth));
+	result.size = std::max(int(width), 1);
 	return result;
 }
 
@@ -1787,23 +1784,20 @@ ItemBase::Data Paint::mediaItemData(QSize mediaSize) const {
 		return result;
 	}
 	const auto scene = _scene->sceneRect().size();
-	const auto aspect = mediaSize.width() / float64(mediaSize.height());
-	const auto width = (aspect > 1.)
-		? std::floor(scene.width() * kMediaSizeRatio)
-		: std::floor(scene.height() * kMediaSizeRatio) * aspect;
-	result.size = int(std::min({
-		width,
-		scene.width(),
-		scene.height() * aspect,
-	}));
+	const auto width = PaintCanvasRust::tdesktop_editor_paint_canvas_media_width(
+		{ scene.width(), scene.height() },
+		{ double(mediaSize.width()), double(mediaSize.height()) });
+	result.size = int(width);
 	return result;
 }
 
 void Paint::applyViewTransform() {
+	const auto scale = PaintCanvasRust::tdesktop_editor_paint_canvas_scale(
+		_transform.ratioW,
+		_transform.ratioH,
+		_transform.userZoom);
 	_view->setTransform(QTransform()
-		.scale(
-			_transform.ratioW * _transform.userZoom,
-			_transform.ratioH * _transform.userZoom)
+		.scale(scale.x, scale.y)
 		.rotate(_transform.angle));
 	_transform.zoom = _transform.fitZoom * _transform.userZoom;
 	_scene->updateZoom(_transform.zoom);
@@ -1855,9 +1849,11 @@ bool Paint::eventFilter(QObject *obj, QEvent *e) {
 	} else if (e->type() == QEvent::MouseButtonPress) {
 		const auto mouse = static_cast<QMouseEvent*>(e);
 		if (mouse->button() == Qt::MiddleButton) {
+			const auto pan = PaintCanvasRust::tdesktop_editor_paint_canvas_pan(
+				_fixedCrop,
+				_transform.userZoom);
 			_pan = {
-				.active = (_fixedCrop
-					|| _transform.userZoom > kMinCanvasZoom),
+				.active = (pan != PaintCanvasRust::Pan::Disabled),
 				.point = mouse->pos(),
 			};
 			if (_pan.active) {
@@ -1872,9 +1868,12 @@ bool Paint::eventFilter(QObject *obj, QEvent *e) {
 			const auto delta = point - _pan.point;
 			_pan.point = point;
 
-			if (_fixedCrop) {
+			const auto pan = PaintCanvasRust::tdesktop_editor_paint_canvas_pan(
+				_fixedCrop,
+				_transform.userZoom);
+			if (pan == PaintCanvasRust::Pan::Items) {
 				panSceneItems(mapWidgetDeltaToScene(delta));
-			} else if (_transform.userZoom > kMinCanvasZoom) {
+			} else if (pan == PaintCanvasRust::Pan::Canvas) {
 				view->horizontalScrollBar()->setValue(
 					view->horizontalScrollBar()->value() - delta.x());
 				view->verticalScrollBar()->setValue(

@@ -35,6 +35,7 @@ mod downloads_history;
 mod drafts;
 mod editor_crop;
 mod editor_history;
+mod editor_paint_canvas;
 mod editor_shape;
 mod editor_snapping;
 mod editor_strokes;
