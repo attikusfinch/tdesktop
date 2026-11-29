@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "media/stories/media_stories_controller.h"
 
+#include "media/stories/media_stories_controller_rust.h"
+
 #include "base/power_save_blocker.h"
 #include "base/qt_signal_producer.h"
 #include "base/unixtime.h"
@@ -71,20 +73,15 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace Media::Stories {
 namespace {
 
+using namespace StoryViewerRust;
+
 constexpr auto kPhotoProgressInterval = crl::time(100);
-constexpr auto kPhotoDuration = 5 * crl::time(1000);
 constexpr auto kFullContentFade = 0.6;
 constexpr auto kSiblingMultiplierDefault = 0.448;
 constexpr auto kSiblingMultiplierMax = 0.72;
 constexpr auto kSiblingOutsidePart = 0.24;
 constexpr auto kSiblingUserpicSize = 0.3;
 constexpr auto kInnerHeightMultiplier = 1.6;
-constexpr auto kPreloadPeersCount = 3;
-constexpr auto kPreloadStoriesCount = 5;
-constexpr auto kPreloadNextMediaCount = 3;
-constexpr auto kPreloadPreviousMediaCount = 1;
-constexpr auto kMarkAsReadAfterSeconds = 0.2;
-constexpr auto kMarkAsReadAfterProgress = 0.;
 
 struct SameDayRange {
 	int from = 0;
@@ -192,16 +189,18 @@ bool Controller::PhotoPlayback::paused() const {
 void Controller::PhotoPlayback::togglePaused(bool paused) {
 	if (!_paused == !paused) {
 		return;
-	} else if (paused) {
-		const auto now = crl::now();
-		if (now - _started >= kPhotoDuration) {
-			return;
-		}
-		_paused = now;
+	}
+	const auto now = crl::now();
+	const auto clock = tdesktop_story_viewer_photo_clock(
+		_started, _paused, now, paused);
+	if (!clock.changed) {
+		return;
+	}
+	_started = clock.started;
+	_paused = clock.paused;
+	if (paused) {
 		_timer.cancel();
 	} else {
-		_started += crl::now() - _paused;
-		_paused = 0;
 		_timer.callEach(kPhotoProgressInterval);
 	}
 	callback();
@@ -209,22 +208,21 @@ void Controller::PhotoPlayback::togglePaused(bool paused) {
 
 void Controller::PhotoPlayback::callback() {
 	const auto now = crl::now();
-	const auto elapsed = now - _started;
-	const auto finished = (now - _started >= kPhotoDuration);
-	if (finished) {
+	const auto sample = tdesktop_story_viewer_photo_sample(_started, now);
+	if (sample.finished) {
 		_timer.cancel();
 	}
 	using State = Player::State;
-	const auto state = finished
+	const auto state = sample.finished
 		? State::StoppedAtEnd
 		: _paused
 		? State::Paused
 		: State::Playing;
 	_controller->updatePhotoPlayback({
 		.state = state,
-		.position = elapsed,
-		.receivedTill = kPhotoDuration,
-		.length = kPhotoDuration,
+		.position = sample.elapsed,
+		.receivedTill = sample.duration,
+		.length = sample.duration,
 		.frequency = 1000,
 	});
 }
@@ -753,7 +751,7 @@ void Controller::rebuildFromContext(
 					.total = total,
 				};
 				if (ids.list.size() < list->total
-					&& tillEnd < kPreloadStoriesCount) {
+					&& tdesktop_story_viewer_album_load_more(tillEnd)) {
 					stories.albumIdsLoadMore(peerId, album.id);
 				}
 			}
@@ -773,7 +771,7 @@ void Controller::rebuildFromContext(
 			rebuildCachedSourcesList(sources, (i - begin(sources)));
 			_cachedSourcesList[_cachedSourceIndex].shownId = storyId.story;
 			showSiblings(&peer->session());
-			if (int(sources.end() - i) < kPreloadPeersCount) {
+			if (tdesktop_story_viewer_peers_load_more(int(sources.end() - i))) {
 				stories.loadMore(list);
 			}
 		}
@@ -832,23 +830,21 @@ void Controller::preloadNext() {
 	Expects(shown());
 
 	auto ids = std::vector<FullStoryId>();
-	ids.reserve(kPreloadPreviousMediaCount + kPreloadNextMediaCount);
 	const auto peer = shownPeer();
 	const auto count = shownCount();
-	const auto till = std::min(_index + kPreloadNextMediaCount, count);
-	for (auto i = _index + 1; i != till; ++i) {
-		ids.push_back({ .peer = peer->id, .story = shownId(i) });
-	}
-	const auto from = std::max(_index - kPreloadPreviousMediaCount, 0);
-	for (auto i = _index; i != from;) {
-		ids.push_back({ .peer = peer->id, .story = shownId(--i) });
+	const auto order = tdesktop_story_viewer_preload_order(_index, count);
+	ids.reserve(order.count);
+	for (auto i = 0; i != order.count; ++i) {
+		ids.push_back({ .peer = peer->id, .story = shownId(order.indices[i]) });
 	}
 	peer->owner().stories().setPreloadingInViewer(std::move(ids));
 }
 
 void Controller::checkMoveByDelta() {
 	const auto index = _index + _waitingForDelta;
-	if (_waitingForDelta && shown() && index >= 0 && index < shownCount()) {
+	if (_waitingForDelta && shown() && index >= 0
+		&& tdesktop_story_viewer_jump_target(index, shownCount())
+			== JumpTarget::Story) {
 		subjumpTo(index);
 	}
 }
@@ -1382,15 +1378,15 @@ void Controller::toggleWeatherMode() const {
 
 void Controller::maybeMarkAsRead(const Player::TrackState &state) {
 	const auto length = state.length;
-	const auto position = Player::IsStoppedAtEnd(state.state)
-		? state.length
-		: Player::IsStoppedOrStopping(state.state)
-		? 0
-		: state.position;
-	if (position > state.frequency * kMarkAsReadAfterSeconds) {
-		if (position > kMarkAsReadAfterProgress * length) {
-			markAsRead();
-		}
+	const auto ended = Player::IsStoppedAtEnd(state.state);
+	const auto stopped = !ended && Player::IsStoppedOrStopping(state.state);
+	if (tdesktop_story_viewer_read_threshold(
+			(ended || stopped ? 0 : state.position),
+			length,
+			state.frequency,
+			ended,
+			stopped)) {
+		markAsRead();
 	}
 }
 
@@ -1407,14 +1403,18 @@ void Controller::markAsRead() {
 bool Controller::subjumpAvailable(int delta) const {
 	const auto index = _index + delta;
 	if (_previewCount) {
-		return index >= 0 && index < _previewCount;
+		return tdesktop_story_viewer_jump_target(index, _previewCount)
+			== JumpTarget::Story;
 	}
-	if (index < 0) {
+	const auto target = tdesktop_story_viewer_jump_target(
+		index, (index < 0 ? 0 : shownCount()));
+	if (target == JumpTarget::PreviousPeer) {
 		return _siblingLeft && _siblingLeft->shownId().valid();
-	} else if (index >= shownCount()) {
+	} else if (target == JumpTarget::NextPeer) {
 		return _siblingRight && _siblingRight->shownId().valid();
 	}
-	return index >= 0 && index < shownCount();
+	return tdesktop_story_viewer_jump_target(index, shownCount())
+		== JumpTarget::Story;
 }
 
 bool Controller::subjumpFor(int delta) {
@@ -1428,8 +1428,11 @@ bool Controller::subjumpFor(int delta) {
 	if (delta > 0) {
 		markAsRead();
 	}
+	// Marking as read can synchronously update the current source.
 	const auto index = _index + delta;
-	if (index < 0) {
+	const auto target = tdesktop_story_viewer_jump_target(
+		index, (index < 0 ? 0 : shownCount()));
+	if (target == JumpTarget::PreviousPeer) {
 		if (_siblingLeft && _siblingLeft->shownId().valid()) {
 			return jumpFor(-1);
 		} else if (!shown() || !shownCount()) {
@@ -1437,7 +1440,7 @@ bool Controller::subjumpFor(int delta) {
 		}
 		subjumpTo(0);
 		return true;
-	} else if (index >= shownCount()) {
+	} else if (target == JumpTarget::NextPeer) {
 		return _siblingRight
 			&& _siblingRight->shownId().valid()
 			&& jumpFor(1);
@@ -1458,9 +1461,10 @@ void Controller::subjumpTo(int index) {
 	};
 	auto &stories = peer->owner().stories();
 	if (!id.story) {
-		const auto delta = index - _index;
-		if (_waitingForDelta != delta) {
-			_waitingForDelta = delta;
+		const auto waiting = tdesktop_story_viewer_waiting_delta(
+			_index, index, _waitingForDelta);
+		if (waiting.changed) {
+			_waitingForDelta = waiting.delta;
 			_waitingForId = {};
 			loadMoreToList();
 		}
@@ -1502,7 +1506,7 @@ bool Controller::jumpFor(int delta) {
 			return true;
 		}
 	} else if (delta == 1) {
-		if (shown() && _index + 1 >= shownCount()) {
+		if (shown() && tdesktop_story_viewer_peer_read(_index, shownCount())) {
 			markAsRead();
 		}
 		if (const auto right = _siblingRight.get()) {
