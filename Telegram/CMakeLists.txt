@@ -1790,6 +1790,7 @@ PRIVATE
     media/stories/media_stories_view.h
     media/streaming/media_streaming_audio_track.cpp
     media/streaming/media_streaming_audio_track.h
+    media/streaming/media_streaming_audio_track_rust.h
     media/streaming/media_streaming_common.h
     media/streaming/media_streaming_document.cpp
     media/streaming/media_streaming_document.h

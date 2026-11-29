@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "media/streaming/media_streaming_audio_track.h"
 
+#include "media/streaming/media_streaming_audio_track_rust.h"
+
 #include "media/audio/media_audio.h"
 #include "media/audio/media_child_ffmpeg_loader.h"
 #include "media/player/media_player_instance.h"
@@ -48,11 +50,16 @@ crl::time AudioTrack::streamDuration() const {
 }
 
 void AudioTrack::process(std::vector<FFmpeg::Packet> &&packets) {
-	if (packets.empty()) {
-		return;
-	} else if (packets.front().empty()) {
+	using namespace AudioTrackRust;
+	switch (tg_streaming_audio_batch(
+			packets.size(),
+			!packets.empty() && packets.front().empty())) {
+	case BatchAction::Ignore: return;
+	case BatchAction::End:
 		Assert(packets.size() == 1);
 		_readTillEnd = true;
+		break;
+	case BatchAction::Decode: break;
 	}
 	for (auto i = begin(packets), e = end(packets); i != e; ++i) {
 		if (initialized()) {
@@ -79,29 +86,33 @@ bool AudioTrack::tryReadFirstFrame(FFmpeg::Packet &&packet) {
 	if (ProcessPacket(_stream, std::move(packet)).failed()) {
 		return false;
 	}
+	using namespace AudioTrackRust;
 	while (true) {
-		if (const auto error = ReadNextFrame(_stream)) {
-			if (error.code() == AVERROR_EOF) {
-				if (!_initialSkippingFrame) {
-					return false;
-				}
-				// Return the last valid frame if we seek too far.
-				_stream.decodedFrame = std::move(_initialSkippingFrame);
-				return processFirstFrame();
-			} else if (error.code() != AVERROR(EAGAIN) || _readTillEnd) {
-				return false;
-			} else {
-				// Waiting for more packets.
-				return true;
-			}
-		} else if (!fillStateFromFrame()) {
-			return false;
-		} else if (_startedPosition >= _options.position) {
+		const auto error = ReadNextFrame(_stream);
+		const auto position = error ? kTimeUnknown : FramePosition(_stream);
+		switch (tg_streaming_audio_frame(
+				error.code(),
+				AVERROR_EOF,
+				AVERROR(EAGAIN),
+				_readTillEnd,
+				bool(_initialSkippingFrame),
+				position,
+				kTimeUnknown,
+				_options.position)) {
+		case FrameAction::Fail: return false;
+		case FrameAction::Wait: return true;
+		case FrameAction::UseSkipped:
+			_stream.decodedFrame = std::move(_initialSkippingFrame);
 			return processFirstFrame();
+		case FrameAction::Start:
+			_startedPosition = position;
+			return processFirstFrame();
+		case FrameAction::Skip:
+			_startedPosition = position;
+			break;
 		}
 
-		// Seek was with AVSEEK_FLAG_BACKWARD so first we get old frames.
-		// Try skipping frames until one is after the requested position.
+		// A backward seek can decode frames before the requested position.
 		std::swap(_initialSkippingFrame, _stream.decodedFrame);
 		if (!_stream.decodedFrame) {
 			_stream.decodedFrame = FFmpeg::MakeFramePointer();
@@ -115,15 +126,6 @@ bool AudioTrack::processFirstFrame() {
 	}
 	mixerInit();
 	callReady();
-	return true;
-}
-
-bool AudioTrack::fillStateFromFrame() {
-	const auto position = FramePosition(_stream);
-	if (position == kTimeUnknown) {
-		return false;
-	}
-	_startedPosition = position;
 	return true;
 }
 
@@ -149,9 +151,10 @@ void AudioTrack::callReady() {
 	auto data = AudioInformation();
 	data.state.duration = _stream.duration;
 	data.state.position = _startedPosition;
-	data.state.receivedTill = _readTillEnd
-		? _stream.duration
-		: _startedPosition;
+	data.state.receivedTill = AudioTrackRust::tg_streaming_audio_received(
+		_readTillEnd,
+		_stream.duration,
+		_startedPosition);
 	base::take(_ready)({ VideoInformation(), data });
 }
 
@@ -204,7 +207,19 @@ rpl::producer<crl::time> AudioTrack::playPosition() {
 	if (!_subscription) {
 		_subscription = Media::Player::Updated(
 		) | rpl::on_next([=](const AudioMsgId &id) {
+			using namespace AudioTrackRust;
 			using State = Media::Player::State;
+			static_assert(int(State::Stopped) == 0x01
+				&& int(State::StoppedAtEnd) == 0x02
+				&& int(State::StoppedAtError) == 0x03
+				&& int(State::StoppedAtStart) == 0x04
+				&& int(State::Starting) == 0x08
+				&& int(State::Playing) == 0x10
+				&& int(State::Stopping) == 0x18
+				&& int(State::Pausing) == 0x20
+				&& int(State::Paused) == 0x28
+				&& int(State::PausedAtEnd) == 0x30
+				&& int(State::Resuming) == 0x38);
 			if (id != _audioId) {
 				return;
 			}
@@ -213,32 +228,24 @@ rpl::producer<crl::time> AudioTrack::playPosition() {
 			if (state.id != _audioId) {
 				// #TODO streaming later muted by other
 				return;
-			} else switch (state.state) {
-			case State::Stopped:
-			case State::StoppedAtEnd:
-			case State::PausedAtEnd:
+			}
+			switch (tg_streaming_audio_mixer_update(int(state.state))) {
+			case MixerAction::Finish:
 				_playPosition.reset();
 				return;
-			case State::StoppedAtError:
-			case State::StoppedAtStart:
+			case MixerAction::Fail:
 				_error(Error::InvalidData);
 				return;
-			case State::Starting:
-			case State::Playing:
-			case State::Stopping:
-			case State::Pausing:
-			case State::Resuming:
+			case MixerAction::Publish:
 				if (state.waitingForData) {
 					_waitingForData.fire({});
 				}
-				_playPosition = std::clamp(
-					crl::time((state.position * 1000 + (state.frequency / 2))
-						/ state.frequency),
-					crl::time(0),
-					_stream.duration - 1);
+				_playPosition = tg_streaming_audio_position(
+					state.position,
+					state.frequency,
+					_stream.duration);
 				return;
-			case State::Paused:
-				return;
+			case MixerAction::Ignore: return;
 			}
 		});
 	}
