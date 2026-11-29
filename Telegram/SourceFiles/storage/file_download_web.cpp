@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "storage/file_download_web.h"
 
+#include "storage/file_download_web_rust.h"
+
 #include "base/timer.h"
 #include "base/weak_ptr.h"
 #include "storage/cache/storage_cache_types.h"
@@ -15,10 +17,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 namespace {
 
-constexpr auto kMaxWebFileQueries = 8;
-constexpr auto kMaxHttpRedirects = 5;
-constexpr auto kResetDownloadPrioritiesTimeout = crl::time(200);
-constexpr auto kMaxWebFile = 4000 * int64(1024 * 1024);
+using namespace WebFileDownloadRust;
 
 std::weak_ptr<WebLoadManager> GlobalLoadManager;
 
@@ -30,22 +29,16 @@ std::weak_ptr<WebLoadManager> GlobalLoadManager;
 	return result;
 }
 
-enum class ProcessResult {
-	Error,
-	Progress,
-	Finished,
-};
-
 enum class Error {
 };
 
-struct Progress {
+struct DownloadProgress {
 	qint64 ready = 0;
 	qint64 total = 0;
 	QByteArray streamed;
 };
 
-using Update = std::variant<Progress, QByteArray, Error>;
+using Update = std::variant<DownloadProgress, QByteArray, Error>;
 
 struct UpdateForLoader {
 	not_null<webFileLoader*> loader;
@@ -78,7 +71,6 @@ public:
 
 private:
 	struct Enqueued {
-		int id = 0;
 		QString url;
 		bool stream = false;
 	};
@@ -87,9 +79,6 @@ private:
 		not_null<QNetworkReply*> reply;
 		bool stream = false;
 		QByteArray data;
-		int64 ready = 0;
-		int64 total = 0;
-		int redirectsLeft = kMaxHttpRedirects;
 	};
 
 	// Constructor.
@@ -99,11 +88,10 @@ private:
 	void enqueue(int id, const QString &url, bool stream);
 	void remove(int id);
 	void resetGeneration();
-	void checkSendNext();
-	void send(const Enqueued &entry);
+	void sendNext(int id);
 	[[nodiscard]] not_null<QNetworkReply*> send(int id, const QString &url);
 	[[nodiscard]] Sent *findSent(int id, not_null<QNetworkReply*> reply);
-	void removeSent(int id);
+	void removeSent(int id, bool cancel = false);
 	void progress(
 		int id,
 		not_null<QNetworkReply*> reply,
@@ -114,11 +102,6 @@ private:
 		not_null<QNetworkReply*> reply,
 		QNetworkReply::NetworkError error);
 	void redirect(int id, not_null<QNetworkReply*> reply);
-	void notify(
-		int id,
-		not_null<QNetworkReply*> reply,
-		int64 ready,
-		int64 total);
 	void failed(int id, not_null<QNetworkReply*> reply);
 	void finished(int id, not_null<QNetworkReply*> reply);
 	void deleteDeferred(not_null<QNetworkReply*> reply);
@@ -144,8 +127,11 @@ private:
 	base::flat_map<not_null<webFileLoader*>, int> _ids;
 
 	// Worker thread.
-	std::deque<Enqueued> _queue;
-	std::deque<Enqueued> _previousGeneration;
+	std::unique_ptr<State, decltype(&tdesktop_web_download_drop)> _policy{
+		tdesktop_web_download_new(),
+		&tdesktop_web_download_drop,
+	};
+	base::flat_map<int, Enqueued> _pending;
 	base::flat_map<int, Sent> _sent;
 	std::vector<QPointer<QNetworkReply>> _repliesBeingDeleted;
 
@@ -229,70 +215,51 @@ void WebLoadManager::remove(not_null<webFileLoader*> loader) {
 }
 
 void WebLoadManager::enqueue(int id, const QString &url, bool stream) {
-	const auto i = ranges::find(_queue, id, &Enqueued::id);
-	if (i != end(_queue)) {
+	const auto action = tdesktop_web_download_enqueue(
+		_policy.get(), id, IsSupportedWebUrl(QUrl(url)));
+	if (!action.timeoutMs) {
 		return;
-	}
-	if (!IsSupportedWebUrl(QUrl(url))) {
+	} else if (action.timeoutMs < 0) {
 		LOG(("Network Error: "
 			"Bad url requested in WebLoadManager::enqueue(): '%1'"
 			).arg(url));
 		queueFailedUpdate(id);
 		return;
 	}
-	_previousGeneration.erase(
-		ranges::remove(_previousGeneration, id, &Enqueued::id),
-		end(_previousGeneration));
-	_queue.push_back(Enqueued{ id, url, stream });
+	_pending.erase(id);
+	_pending.emplace(id, Enqueued{ url, stream });
 	if (!_resetGenerationTimer.isActive()) {
-		_resetGenerationTimer.callOnce(kResetDownloadPrioritiesTimeout);
+		_resetGenerationTimer.callOnce(crl::time(action.timeoutMs));
 	}
-	checkSendNext();
+	sendNext(action.next);
 }
 
 void WebLoadManager::remove(int id) {
-	_queue.erase(ranges::remove(_queue, id, &Enqueued::id), end(_queue));
-	_previousGeneration.erase(
-		ranges::remove(_previousGeneration, id, &Enqueued::id),
-		end(_previousGeneration));
-	removeSent(id);
+	_pending.erase(id);
+	removeSent(id, true);
 }
 
 void WebLoadManager::resetGeneration() {
-	if (!_previousGeneration.empty()) {
-		std::copy(
-			begin(_previousGeneration),
-			end(_previousGeneration),
-			std::back_inserter(_queue));
-		_previousGeneration.clear();
-	}
-	std::swap(_queue, _previousGeneration);
+	tdesktop_web_download_reset(_policy.get());
 }
 
-void WebLoadManager::checkSendNext() {
-	if (_sent.size() >= kMaxWebFileQueries
-		|| (_queue.empty() && _previousGeneration.empty())) {
+void WebLoadManager::sendNext(int id) {
+	if (!id) {
 		return;
 	}
-	const auto entry = _queue.empty()
-		? _previousGeneration.front()
-		: _queue.front();
-	(_queue.empty() ? _previousGeneration : _queue).pop_front();
-	send(entry);
+	const auto i = _pending.find(id);
+	Assert(i != end(_pending));
+	const auto entry = std::move(i->second);
+	_pending.erase(i);
+	_sent.emplace(id, Sent{ entry.url, send(id, entry.url), entry.stream });
 }
 
-void WebLoadManager::send(const Enqueued &entry) {
-	const auto id = entry.id;
-	const auto url = entry.url;
-	_sent.emplace(id, Sent{ url, send(id, url), entry.stream });
-}
-
-void WebLoadManager::removeSent(int id) {
+void WebLoadManager::removeSent(int id, bool cancel) {
 	if (const auto i = _sent.find(id); i != end(_sent)) {
 		deleteDeferred(i->second.reply);
 		_sent.erase(i);
-		checkSendNext();
 	}
+	sendNext(tdesktop_web_download_remove(_policy.get(), id, cancel));
 }
 
 not_null<QNetworkReply*> WebLoadManager::send(int id, const QString &url) {
@@ -325,25 +292,71 @@ void WebLoadManager::progress(
 		not_null<QNetworkReply*> reply,
 		int64 ready,
 		int64 total) {
-	if (total <= 0) {
-		const auto originalContentLength = reply->attribute(
-			QNetworkRequest::OriginalContentLengthAttribute);
-		if (originalContentLength.isValid()) {
-			total = originalContentLength.toLongLong();
-		}
-	}
+	const auto original = (total <= 0)
+		? reply->attribute(QNetworkRequest::OriginalContentLengthAttribute)
+		: QVariant();
+	const auto originalLength = original.isValid() ? original.toLongLong() : 0;
 	const auto statusCode = reply->attribute(
 		QNetworkRequest::HttpStatusCodeAttribute);
 	const auto status = statusCode.isValid() ? statusCode.toInt() : 200;
-	if (status == 301 || status == 302) {
+	const auto sent = findSent(id, reply);
+	const auto action = tdesktop_web_download_progress(
+		status, ready, total, original.isValid(), originalLength, !!sent);
+	total = action.total;
+	switch (action.response) {
+	case Response::Ignore:
+		return;
+	case Response::Redirect:
 		redirect(id, reply);
-	} else if (status != 200 && status != 206 && status != 416) {
+		return;
+	case Response::BadStatus:
 		LOG(("Network Error: "
 			"Bad HTTP status received in WebLoadManager::onProgress() %1"
 			).arg(status));
 		failed(id, reply);
-	} else {
-		notify(id, reply, ready, std::max(ready, total));
+		return;
+	case Response::BadSize:
+		LOG(("Network Error: "
+			"Bad size received for HTTP download progress "
+			"in WebLoadManager::onProgress(): %1 / %2 (bytes %3)"
+			).arg(ready).arg(total).arg(sent->data.size()));
+		failed(id, reply);
+		return;
+	case Response::Read:
+		break;
+	}
+
+	auto bytes = reply->readAll();
+	if (!sent->stream) {
+		sent->data.append(std::move(bytes));
+		bytes = QByteArray();
+	}
+	const auto delivery = tdesktop_web_download_deliver(
+		sent->stream, ready, total, sent->data.size(), Storage::kMaxFileInMemory);
+	switch (delivery) {
+	case Delivery::TooLarge:
+		if (sent->stream) {
+			LOG(("Network Error: "
+				"Bad size received for HTTP download progress "
+				"in WebLoadManager::onProgress(): %1 / %2"
+				).arg(ready).arg(total));
+		} else {
+			LOG(("Network Error: "
+				"Bad size received for HTTP download progress "
+				"in WebLoadManager::onProgress(): %1 / %2 (bytes %3)"
+				).arg(ready).arg(total).arg(sent->data.size()));
+		}
+		failed(id, reply);
+		return;
+	case Delivery::Progress:
+		queueProgressUpdate(id, ready, total, std::move(bytes));
+		return;
+	case Delivery::ProgressAndFinished:
+		queueProgressUpdate(id, ready, total, std::move(bytes));
+		[[fallthrough]];
+	case Delivery::Finished:
+		finished(id, reply);
+		return;
 	}
 }
 
@@ -358,13 +371,15 @@ void WebLoadManager::redirect(int id, not_null<QNetworkReply*> reply) {
 
 	if (const auto sent = findSent(id, reply)) {
 		const auto next = reply->url().resolved(url);
-		if (raw.isEmpty() || !IsSupportedWebUrl(next)) {
+		const auto decision = tdesktop_web_download_redirect(
+			_policy.get(), id, !raw.isEmpty() && IsSupportedWebUrl(next));
+		if (decision == Redirect::Invalid) {
 			LOG(("Network Error: "
 				"Bad redirect target in WebLoadManager::redirect() "
 				"for web file loader: %1").arg(QString::fromUtf8(raw)));
 			failed(id, reply);
 			return;
-		} else if (!sent->redirectsLeft--) {
+		} else if (decision == Redirect::Exhausted) {
 			LOG(("Network Error: "
 				"Too many HTTP redirects in onFinished() "
 				"for web file loader: %1").arg(next.toString()));
@@ -375,63 +390,6 @@ void WebLoadManager::redirect(int id, not_null<QNetworkReply*> reply) {
 		deleteDeferred(reply);
 		sent->url = target;
 		sent->reply = send(id, target);
-	}
-}
-
-void WebLoadManager::notify(
-		int id,
-		not_null<QNetworkReply*> reply,
-		int64 ready,
-		int64 total) {
-	if (const auto sent = findSent(id, reply)) {
-		sent->ready = ready;
-		sent->total = std::max(total, int64(0));
-		if (total <= 0) {
-			LOG(("Network Error: "
-				"Bad size received for HTTP download progress "
-				"in WebLoadManager::onProgress(): %1 / %2 (bytes %3)"
-				).arg(ready
-				).arg(total
-				).arg(sent->data.size()));
-			failed(id, reply);
-			return;
-		}
-		auto bytes = reply->readAll();
-		if (sent->stream) {
-			if (total > kMaxWebFile) {
-				LOG(("Network Error: "
-					"Bad size received for HTTP download progress "
-					"in WebLoadManager::onProgress(): %1 / %2"
-					).arg(ready
-					).arg(total));
-				failed(id, reply);
-			} else {
-				queueProgressUpdate(
-					id,
-					sent->ready,
-					sent->total,
-					std::move(bytes));
-				if (ready >= total) {
-					finished(id, reply);
-				}
-			}
-		} else {
-			sent->data.append(std::move(bytes));
-			if (total > Storage::kMaxFileInMemory
-				|| sent->data.size() > Storage::kMaxFileInMemory) {
-				LOG(("Network Error: "
-					"Bad size received for HTTP download progress "
-					"in WebLoadManager::onProgress(): %1 / %2 (bytes %3)"
-					).arg(ready
-					).arg(total
-					).arg(sent->data.size()));
-				failed(id, reply);
-			} else if (ready >= total) {
-				finished(id, reply);
-			} else {
-				queueProgressUpdate(id, sent->ready, sent->total, {});
-			}
-		}
 	}
 }
 
@@ -490,7 +448,7 @@ void WebLoadManager::queueProgressUpdate(
 		int64 total,
 		QByteArray streamed) {
 	crl::on_main(this, [=, bytes = std::move(streamed)]() mutable {
-		sendUpdate(id, Progress{ ready, total, std::move(bytes) });
+		sendUpdate(id, DownloadProgress{ ready, total, std::move(bytes) });
 	});
 }
 
@@ -585,7 +543,7 @@ void webFileLoader::startLoading() {
 		_manager->updates(
 			this
 		) | rpl::on_next([=](const Update &data) {
-			if (const auto progress = std::get_if<Progress>(&data)) {
+			if (const auto progress = std::get_if<DownloadProgress>(&data)) {
 				loadProgress(
 					progress->ready,
 					progress->total,
