@@ -1793,6 +1793,7 @@ PRIVATE
     media/stories/media_stories_reactions.h
     media/stories/media_stories_recent_views.cpp
     media/stories/media_stories_recent_views.h
+    media/stories/media_stories_recent_views_rust.h
     media/stories/media_stories_reply.cpp
     media/stories/media_stories_reply.h
     media/stories/media_stories_repost_view.cpp

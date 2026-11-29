@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "ui/effects/round_checkbox.h"
 
+#include "ui/effects/round_checkbox_rust.h"
+
 #include "lang/lang_keys.h"
 #include "ui/effects/outline_segments.h"
 #include "ui/painter.h"
@@ -22,11 +24,18 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace Ui {
 namespace {
 
-constexpr auto kAnimationTimerDelta = crl::time(7);
-constexpr auto kWideScale = 3;
+using namespace RoundCheckboxRust;
 
-[[nodiscard]] int CountFramesCount(const style::RoundCheckbox *st) {
-	return (st->duration / kAnimationTimerDelta) + 1;
+extern "C" std::int32_t RoundCheckboxSafeRound(double value) {
+	return int(base::SafeRound(value));
+}
+
+[[nodiscard]] QRect ToRect(Square square) {
+	return QRect(square.origin.x, square.origin.y, square.size, square.size);
+}
+
+[[nodiscard]] QRectF ToRect(SquareF square) {
+	return QRectF(square.x, square.y, square.size, square.size);
 }
 
 class CheckCaches : public QObject {
@@ -64,7 +73,8 @@ private:
 	QPixmap paintFrame(
 		const style::RoundCheckbox *st,
 		const Frames &frames,
-		float64 progress);
+		int index,
+		int count);
 
 	std::map<const style::RoundCheckbox *, Frames> _data;
 	rpl::lifetime _lifetime;
@@ -73,7 +83,7 @@ private:
 
 QPixmap PrepareOuterWide(const style::RoundCheckbox *st) {
 	const auto size = st->size;
-	const auto wideSize = size * kWideScale;
+	const auto wideSize = tdesktop_round_checkbox_cache_layout(size).wideSize;
 	auto result = QImage(
 		QSize(wideSize, wideSize) * style::DevicePixelRatio(),
 		QImage::Format_ARGB32_Premultiplied);
@@ -85,12 +95,8 @@ QPixmap PrepareOuterWide(const style::RoundCheckbox *st) {
 
 		p.setPen(Qt::NoPen);
 		p.setBrush(st->border);
-		const auto half = st->width / 2.;
-		p.drawEllipse(QRectF(
-			(wideSize - size) / 2 - half,
-			(wideSize - size) / 2 - half,
-			size + 2. * half,
-			size + 2. * half));
+		p.drawEllipse(ToRect(tdesktop_round_checkbox_cache_ellipse(
+			size, st->width, true, false)));
 	}
 	return Ui::PixmapFromImage(std::move(result));
 }
@@ -108,12 +114,8 @@ QPixmap PrepareInner(const style::RoundCheckbox *st, bool displayInactive) {
 
 		p.setPen(Qt::NoPen);
 		p.setBrush(st->bgActive);
-		const auto half = st->width / 2.;
-		p.drawEllipse(QRectF(
-			displayInactive ? 0. : half,
-			displayInactive ? 0. : half,
-			size - (displayInactive ? 0. : 2. * half),
-			size - (displayInactive ? 0. : 2. * half)));
+		p.drawEllipse(ToRect(tdesktop_round_checkbox_cache_ellipse(
+			size, st->width, false, displayInactive)));
 	}
 	return Ui::PixmapFromImage(std::move(result));
 }
@@ -130,22 +132,6 @@ QPixmap PrepareCheck(const style::RoundCheckbox *st) {
 		st->check.paint(p, 0, 0, size);
 	}
 	return Ui::PixmapFromImage(std::move(result));
-}
-
-QRect WideDestRect(
-		const style::RoundCheckbox *st,
-		int x,
-		int y,
-		float64 scale) {
-	auto iconSizeFull = kWideScale * st->size;
-	auto iconSize = int(base::SafeRound(iconSizeFull * scale));
-	if (iconSize % 2 != iconSizeFull % 2) {
-		++iconSize;
-	}
-	auto iconShift = (iconSizeFull - iconSize) / 2;
-	auto iconLeft = x - (kWideScale - 1) * st->size / 2 + iconShift;
-	auto iconTop = y - (kWideScale - 1) * st->size / 2 + iconShift;
-	return QRect(iconLeft, iconTop, iconSize, iconSize);
 }
 
 CheckCaches::Frames &CheckCaches::framesForStyle(
@@ -166,10 +152,12 @@ void CheckCaches::prepareFramesData(
 		const style::RoundCheckbox *st,
 		bool displayInactive,
 		Frames &frames) {
-	frames.list.resize(CountFramesCount(st));
+	const auto setup = tdesktop_round_checkbox_frames_setup(
+		st->duration, displayInactive);
+	frames.list.resize(setup.count);
 	frames.displayInactive = displayInactive;
 
-	if (!frames.displayInactive) {
+	if (setup.prepareOuter) {
 		frames.outerWide = PrepareOuterWide(st);
 	}
 	frames.inner = PrepareInner(st, frames.displayInactive);
@@ -183,12 +171,12 @@ QPixmap CheckCaches::frame(
 	auto &frames = framesForStyle(st, displayInactive);
 
 	const auto frameCount = int(frames.list.size());
-	const auto frameIndex = int(base::SafeRound(progress * (frameCount - 1)));
+	const auto frameIndex = tdesktop_round_checkbox_frame_index(
+		progress, frameCount, RoundCheckboxSafeRound);
 	Assert(frameIndex >= 0 && frameIndex < frameCount);
 
 	if (!frames.list[frameIndex]) {
-		const auto frameProgress = frameIndex / float64(frameCount - 1);
-		frames.list[frameIndex] = paintFrame(st, frames, frameProgress);
+		frames.list[frameIndex] = paintFrame(st, frames, frameIndex, frameCount);
 	}
 	return frames.list[frameIndex];
 }
@@ -196,29 +184,30 @@ QPixmap CheckCaches::frame(
 QPixmap CheckCaches::paintFrame(
 		const style::RoundCheckbox *st,
 		const Frames &frames,
-		float64 progress) {
+		int index,
+		int count) {
 	const auto size = st->size;
-	const auto wideSize = size * kWideScale;
-	const auto skip = (wideSize - size) / 2;
+	const auto [wideSize, skip] = tdesktop_round_checkbox_cache_layout(size);
 	auto result = QImage(wideSize * style::DevicePixelRatio(), wideSize * style::DevicePixelRatio(), QImage::Format_ARGB32_Premultiplied);
 	result.setDevicePixelRatio(style::DevicePixelRatio());
 	result.fill(Qt::transparent);
 
-	const auto roundProgress = (progress >= st->bgDuration)
-		? 1.
-		: (progress / st->bgDuration);
-	const auto checkProgress = (1. - progress >= st->fgDuration)
-		? 0.
-		: (1. - (1. - progress) / st->fgDuration);
 	{
 		auto p = QPainter(&result);
 		PainterHighQualityEnabler hq(p);
 
+		const auto geometry = tdesktop_round_checkbox_frame(
+			size,
+			frames.displayInactive ? 0 : st->width,
+			frames.displayInactive,
+			index,
+			count,
+			st->bgDuration,
+			st->fgDuration,
+			RoundCheckboxSafeRound);
+
 		if (!frames.displayInactive) {
-			const auto outerMaxScale = (size - st->width) / float64(size);
-			const auto outerScale = roundProgress
-				+ (1. - roundProgress) * outerMaxScale;
-			const auto outerTo = WideDestRect(st, skip, skip, outerScale);
+			const auto outerTo = ToRect(geometry.outer);
 			const auto outerFrom = QRect(
 				QPoint(0, 0),
 				QSize(wideSize, wideSize) * style::DevicePixelRatio());
@@ -226,7 +215,7 @@ QPixmap CheckCaches::paintFrame(
 		}
 		p.drawPixmap(skip, skip, frames.inner);
 
-		const auto divider = checkProgress * st->size;
+		const auto divider = geometry.checkWidth;
 		const auto checkTo = QRect(skip, skip, divider, st->size);
 		const auto checkFrom = QRect(
 			QPoint(0, 0),
@@ -236,12 +225,7 @@ QPixmap CheckCaches::paintFrame(
 		p.setCompositionMode(QPainter::CompositionMode_Source);
 		p.setPen(Qt::NoPen);
 		p.setBrush(Qt::transparent);
-		const auto remove = size * (1. - roundProgress);
-		p.drawEllipse(QRectF(
-			(wideSize - remove) / 2.,
-			(wideSize - remove) / 2.,
-			remove,
-			remove));
+		p.drawEllipse(ToRect(geometry.cutout));
 	}
 	return Ui::PixmapFromImage(std::move(result));
 }
@@ -272,9 +256,12 @@ void RoundCheckbox::paint(QPainter &p, int x, int y, int outerWidth, float64 mas
 		return;
 	}
 
-	auto cacheSize = kWideScale * _st.size * style::DevicePixelRatio();
-	auto cacheFrom = QRect(0, 0, cacheSize, cacheSize);
-	auto inactiveTo = WideDestRect(&_st, x, y, masterScale);
+	const auto frameGeometry = tdesktop_round_checkbox_paint(
+		{ x, y }, _st.size, style::DevicePixelRatio(), masterScale,
+		RoundCheckboxSafeRound);
+	const auto cacheSize = frameGeometry.pixelSize;
+	const auto cacheFrom = QRect(0, 0, cacheSize, cacheSize);
+	const auto inactiveTo = ToRect(frameGeometry.destination);
 
 	PainterHighQualityEnabler hq(p);
 	if (!_inactiveCacheBg.isNull()) {
@@ -293,22 +280,25 @@ void RoundCheckbox::paint(QPainter &p, int x, int y, int outerWidth, float64 mas
 }
 
 void RoundCheckbox::setChecked(bool newChecked, anim::type animated) {
-	if (_checked == newChecked) {
-		if (animated == anim::type::instant) {
-			_checkedProgress.stop();
-		}
-		return;
+	const auto changed = (_checked != newChecked);
+	const auto transition = tdesktop_round_checkbox_transition(
+		changed, animated == anim::type::normal, animated == anim::type::instant);
+	if (changed) {
+		_checked = newChecked;
 	}
-	_checked = newChecked;
-	if (animated == anim::type::normal) {
+	switch (transition) {
+	case Transition::Keep: break;
+	case Transition::Stop:
+		_checkedProgress.stop();
+		break;
+	case Transition::Start:
 		_checkedProgress.start(
 			_updateCallback,
 			_checked ? 0. : 1.,
 			_checked ? 1. : 0.,
 			_st.duration,
 			anim::linear);
-	} else {
-		_checkedProgress.stop();
+		break;
 	}
 }
 
@@ -334,8 +324,9 @@ void RoundCheckbox::setDisplayInactive(bool displayInactive) {
 }
 
 void RoundCheckbox::prepareInactiveCache() {
-	auto wideSize = _st.size * kWideScale;
-	auto ellipse = QRect((wideSize - _st.size) / 2, (wideSize - _st.size) / 2, _st.size, _st.size);
+	const auto size = _st.size;
+	const auto [wideSize, skip] = tdesktop_round_checkbox_cache_layout(size);
+	const auto ellipse = QRect(skip, skip, size, size);
 
 	auto cacheBg = QImage(wideSize * style::DevicePixelRatio(), wideSize * style::DevicePixelRatio(), QImage::Format_ARGB32_Premultiplied);
 	cacheBg.setDevicePixelRatio(style::DevicePixelRatio());
@@ -388,20 +379,20 @@ void RoundImageCheckbox::paint(
 	if (_liveBadge) {
 		const auto ratio = style::DevicePixelRatio();
 		const auto added = _st.selectWidth;
-		const auto cacheSize = (added + _st.imageRadius) * 2;
-		const auto fullCacheSize = cacheSize * ratio;
-		if (_liveBadgeCache.width() != fullCacheSize) {
+		const auto frame = tdesktop_round_checkbox_badge_frame(
+			{ x, y }, _st.imageRadius, added, ratio, _liveBadgeCache.width());
+		if (frame.rebuild) {
 			_liveBadgeCache = QImage(
-				QSize(fullCacheSize, fullCacheSize),
+				QSize(frame.pixelSize, frame.pixelSize),
 				QImage::Format_ARGB32_Premultiplied);
 			_liveBadgeCache.setDevicePixelRatio(ratio);
 		}
 		_liveBadgeCache.fill(Qt::transparent);
 		auto q = Painter(&_liveBadgeCache);
-		paintFrame(q, added, added, cacheSize);
+		paintFrame(q, added, added, frame.logicalSize);
 		q.end();
 
-		p.drawImage(x - added, y - added, _liveBadgeCache);
+		p.drawImage(frame.destination.x, frame.destination.y, _liveBadgeCache);
 	} else {
 		paintFrame(p, x, y, outerWidth);
 	}
@@ -412,60 +403,51 @@ void RoundImageCheckbox::paintFrame(
 		int x,
 		int y,
 		int outerWidth) const {
-	auto selectionLevel = _selection.value(checked() ? 1. : 0.);
-	if (_selection.animating()) {
-		auto userpicRadius = int(base::SafeRound(kWideScale
-			* (_st.imageRadius + (_st.imageSmallRadius - _st.imageRadius)
-				* selectionLevel)));
-		auto userpicShift = kWideScale * _st.imageRadius - userpicRadius;
-		auto userpicLeft = x
-			- ((kWideScale - 1) * _st.imageRadius)
-			+ userpicShift;
-		auto userpicTop = y
-			- ((kWideScale - 1) * _st.imageRadius)
-			+ userpicShift;
-		auto to = QRect(userpicLeft, userpicTop, userpicRadius * 2, userpicRadius * 2);
-		auto from = QRect(QPoint(0, 0), _wideCache.size());
+	const auto selectionLevel = _selection.value(checked() ? 1. : 0.);
+	const auto animating = _selection.animating();
+	const auto imageRadius = _st.imageRadius;
+	const auto targetRadius = (animating || checked())
+		? _st.imageSmallRadius
+		: imageRadius;
+	const auto frame = tdesktop_round_checkbox_image_frame(
+		{ x, y }, imageRadius, targetRadius, animating, selectionLevel,
+		RoundCheckboxSafeRound);
+	if (animating) {
+		const auto from = QRect(QPoint(0, 0), _wideCache.size());
 
 		PainterHighQualityEnabler hq(p);
-		p.drawPixmapLeft(to, outerWidth, _wideCache, from);
+		p.drawPixmapLeft(ToRect(frame.photo), outerWidth, _wideCache, from);
 	} else {
-		auto userpicRadius = checked() ? _st.imageSmallRadius : _st.imageRadius;
-		auto userpicShift = _st.imageRadius - userpicRadius;
-		auto userpicLeft = x + userpicShift;
-		auto userpicTop = y + userpicShift;
-		_paintRoundImage(p, userpicLeft, userpicTop, outerWidth, userpicRadius * 2);
+		_paintRoundImage(
+			p, frame.photo.origin.x, frame.photo.origin.y, outerWidth,
+			frame.photo.size);
 	}
 
-	if (selectionLevel > 0) {
+	if (frame.drawOutline) {
 		PainterHighQualityEnabler hq(p);
-		p.setOpacity(std::clamp(selectionLevel, 0., 1.));
+		p.setOpacity(frame.opacity);
 		p.setBrush(Qt::NoBrush);
 		const auto segments = int(_segments.size());
-		const auto rect = style::rtlrect(
-			x,
-			y,
-			_st.imageRadius * 2,
-			_st.imageRadius * 2,
-			outerWidth);
-		const auto add = _st.selectExtendTwice / 2.;
-		const auto outline = QRectF(rect).marginsAdded({
-			add, add, add, add });
-		if (segments < 2) {
+		const auto outline = tdesktop_round_checkbox_outline(
+			{ x, y }, _st.imageRadius, _st.selectExtendTwice, outerWidth,
+			style::RightToLeft(), segments);
+		const auto bounds = ToRect(outline.bounds);
+		if (outline.kind != OutlineKind::Segmented) {
 			const auto radius = _roundingRadius
-				? _roundingRadius(_st.imageRadius * 2)
+				? _roundingRadius(outline.photoSize)
 				: std::optional<int>();
+			const auto custom = (outline.kind == OutlineKind::Single);
 			const auto pen = QPen(
-				segments ? _segments.front().brush : _st.selectFg->b,
-				segments ? _segments.front().width : _st.selectWidth);
+				custom ? _segments.front().brush : _st.selectFg->b,
+				custom ? _segments.front().width : _st.selectWidth);
 			p.setPen(pen);
 			if (!radius) {
-				p.drawEllipse(outline);
+				p.drawEllipse(bounds);
 			} else {
-				p.drawRoundedRect(outline, *radius, *radius);
+				p.drawRoundedRect(bounds, *radius, *radius);
 			}
 		} else {
-			PaintOutlineSegments(p, outline, _segments);
+			PaintOutlineSegments(p, bounds, _segments);
 		}
 
 		if (_liveBadge) {
@@ -475,9 +457,9 @@ void RoundImageCheckbox::paintFrame(
 		p.setOpacity(1.);
 	}
 	if (_st.check.size > 0) {
-		auto iconLeft = x + 2 * _st.imageRadius + _st.selectWidth - _st.check.size;
-		auto iconTop = y + 2 * _st.imageRadius + _st.selectWidth - _st.check.size;
-		_check.paint(p, iconLeft, iconTop, outerWidth);
+		const auto icon = tdesktop_round_checkbox_icon_position(
+			{ x, y }, _st.imageRadius, _st.selectWidth, _st.check.size);
+		_check.paint(p, icon.x, icon.y, outerWidth);
 	}
 }
 
@@ -486,42 +468,42 @@ float64 RoundImageCheckbox::checkedAnimationRatio() const {
 }
 
 void RoundImageCheckbox::setChecked(bool newChecked, anim::type animated) {
-	auto changed = (checked() != newChecked);
+	const auto changed = (checked() != newChecked);
 	_check.setChecked(newChecked, animated);
-	if (!changed) {
-		if (animated == anim::type::instant) {
-			_selection.stop();
-			_wideCache = QPixmap();
-		}
-		return;
-	}
-	if (animated == anim::type::normal) {
-		prepareWideCache();
-		const auto from = checked() ? 0. : 1.;
-		const auto to = checked() ? 1. : 0.;
-		_selection.start(
-			[=](float64 value) {
-				if (_updateCallback) {
-					_updateCallback();
-				}
-				if (value == to) {
-					_wideCache = QPixmap();
-				}
-			},
-			from,
-			to,
-			_st.selectDuration,
-			anim::bumpy(1.25));
-	} else {
+	const auto transition = tdesktop_round_checkbox_transition(
+		changed, animated == anim::type::normal, animated == anim::type::instant);
+	switch (transition) {
+	case Transition::Keep: return;
+	case Transition::Stop:
 		_selection.stop();
 		_wideCache = QPixmap();
+		return;
+	case Transition::Start: break;
 	}
+
+	// Cache painting can call back into the owner before we read checked().
+	prepareWideCache();
+	const auto from = checked() ? 0. : 1.;
+	const auto to = checked() ? 1. : 0.;
+	_selection.start(
+		[=](float64 value) {
+			if (_updateCallback) {
+				_updateCallback();
+			}
+			if (value == to) {
+				_wideCache = QPixmap();
+			}
+		},
+		from,
+		to,
+		_st.selectDuration,
+		anim::bumpy(1.25));
 }
 
 void RoundImageCheckbox::prepareWideCache() {
 	if (_wideCache.isNull()) {
-		auto size = _st.imageRadius * 2;
-		auto wideSize = size * kWideScale;
+		const auto size = _st.imageRadius * 2;
+		const auto [wideSize, skip] = tdesktop_round_checkbox_cache_layout(size);
 		QImage cache(wideSize * style::DevicePixelRatio(), wideSize * style::DevicePixelRatio(), QImage::Format_ARGB32_Premultiplied);
 		cache.setDevicePixelRatio(style::DevicePixelRatio());
 		{
@@ -529,7 +511,7 @@ void RoundImageCheckbox::prepareWideCache() {
 			p.setCompositionMode(QPainter::CompositionMode_Source);
 			p.fillRect(0, 0, wideSize, wideSize, Qt::transparent);
 			p.setCompositionMode(QPainter::CompositionMode_SourceOver);
-			_paintRoundImage(p, (wideSize - size) / 2, (wideSize - size) / 2, wideSize, size);
+			_paintRoundImage(p, skip, skip, wideSize, size);
 		}
 		_wideCache = Ui::PixmapFromImage(std::move(cache));
 	}

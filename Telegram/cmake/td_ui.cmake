@@ -702,6 +702,7 @@ PRIVATE
     ui/effects/premium_top_bar.h
     ui/effects/round_checkbox.cpp
     ui/effects/round_checkbox.h
+    ui/effects/round_checkbox_rust.h
     ui/effects/scroll_content_shadow.cpp
     ui/effects/scroll_content_shadow.h
     ui/effects/skeleton_animation.cpp
