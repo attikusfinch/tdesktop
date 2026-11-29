@@ -219,6 +219,7 @@ PRIVATE
     editor/editor_keys_legend.h
     editor/editor_link_pill.cpp
     editor/editor_link_pill.h
+    editor/editor_link_pill_rust.h
     editor/editor_layer_widget.cpp
     editor/editor_layer_widget.h
     editor/editor_trim_timeline.cpp

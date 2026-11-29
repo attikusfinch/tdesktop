@@ -36,6 +36,7 @@ mod drafts;
 mod editor_color_picker;
 mod editor_crop;
 mod editor_history;
+mod editor_link_pill;
 mod editor_paint_canvas;
 mod editor_scene_draft;
 mod editor_scene_item_geometry;

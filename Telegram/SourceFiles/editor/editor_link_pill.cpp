@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "editor/editor_link_pill.h"
 
+#include "editor/editor_link_pill_rust.h"
+
 #include "ui/painter.h"
 
 #include "styles/style_editor.h"
@@ -16,7 +18,13 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace Editor {
 namespace {
 
-constexpr auto kDpPerWidth = 360.;
+using namespace LinkPillRust;
+
+static_assert(std::uint8_t(LinkStyle::Framed) == 0);
+static_assert(std::uint8_t(LinkStyle::SemiTransparent) == 1);
+static_assert(std::uint8_t(LinkStyle::Opaque) == 2);
+static_assert(std::uint8_t(LinkStyle::Plain) == 3);
+
 constexpr auto kPaddingLeft = 4.;
 constexpr auto kPaddingTop = 4.33;
 constexpr auto kPaddingRight = 7.66;
@@ -26,7 +34,6 @@ constexpr auto kIconPadding = 3.25;
 constexpr auto kFontSize = 24.;
 constexpr auto kRadiusRatio = 0.2;
 constexpr auto kSemiTransparentAlpha = 0x4C;
-constexpr auto kMinTextScale = 0.4;
 
 [[nodiscard]] QString WithoutScheme(const QString &url) {
 	auto result = url;
@@ -102,9 +109,13 @@ LinkPill::LinkPill(
 		+ kIconSize
 		+ kIconPadding
 		+ kPaddingRight) * _density;
-	const auto maxTextWidth = std::max(maxWidth - int(fixed), 1);
+	const auto maxTextWidth = tdesktop_editor_link_pill_text_width(
+		maxWidth,
+		fixed);
 	if (fit == PillTextFit::Scale) {
-		_lines = (_font->width(text) * kMinTextScale > maxTextWidth)
+		_lines = (tdesktop_editor_link_pill_should_split(
+			_font->width(text),
+			maxTextWidth))
 			? SplitInHalf(text)
 			: QStringList{ text };
 	} else {
@@ -114,15 +125,16 @@ LinkPill::LinkPill(
 	for (const auto &line : _lines) {
 		lineWidth = std::max(lineWidth, _font->width(line));
 	}
-	if (fit == PillTextFit::Scale && lineWidth > maxTextWidth) {
-		_textScale = maxTextWidth / float64(lineWidth);
-	}
-	_size = QSizeF(
-		fixed + lineWidth * _textScale,
-		(kPaddingTop + kPaddingBottom) * _density
-			+ std::max(
-				kIconSize * _density,
-				_font->height * _lines.size() * _textScale));
+	const auto layout = tdesktop_editor_link_pill_layout(
+		fixed,
+		(kPaddingTop + kPaddingBottom) * _density,
+		kIconSize * _density,
+		lineWidth,
+		_font->height * _lines.size(),
+		maxTextWidth,
+		fit == PillTextFit::Scale);
+	_textScale = layout.textScale;
+	_size = QSizeF(layout.width, layout.height);
 	updateIcon();
 }
 
@@ -131,21 +143,21 @@ QSizeF LinkPill::size() const {
 }
 
 LinkStyle LinkPill::NextStyle(LinkStyle style) {
-	switch (style) {
-	case LinkStyle::Framed: return LinkStyle::SemiTransparent;
-	case LinkStyle::SemiTransparent: return LinkStyle::Opaque;
-	case LinkStyle::Opaque: return LinkStyle::Plain;
-	case LinkStyle::Plain: return LinkStyle::Framed;
+	const auto result = tdesktop_editor_link_pill_cycle_style(
+		std::uint8_t(style),
+		false);
+	if (result <= std::uint8_t(LinkStyle::Plain)) {
+		return LinkStyle(result);
 	}
 	Unexpected("Link style in LinkPill::NextStyle.");
 }
 
 LinkStyle LinkPill::PreviousStyle(LinkStyle style) {
-	switch (style) {
-	case LinkStyle::Framed: return LinkStyle::Plain;
-	case LinkStyle::SemiTransparent: return LinkStyle::Framed;
-	case LinkStyle::Opaque: return LinkStyle::SemiTransparent;
-	case LinkStyle::Plain: return LinkStyle::Opaque;
+	const auto result = tdesktop_editor_link_pill_cycle_style(
+		std::uint8_t(style),
+		true);
+	if (result <= std::uint8_t(LinkStyle::Plain)) {
+		return LinkStyle(result);
 	}
 	Unexpected("Link style in LinkPill::PreviousStyle.");
 }
@@ -180,7 +192,7 @@ QColor LinkPill::foreground() const {
 }
 
 float64 LinkPill::DensityFor(int canvasWidth) {
-	return canvasWidth / kDpPerWidth;
+	return tdesktop_editor_link_pill_density(canvasWidth);
 }
 
 void LinkPill::updateIcon() {
