@@ -7,6 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "ui/chat/attach/attach_album_preview.h"
 
+#include "ui/chat/attach/attach_album_preview_rust.h"
 #include "ui/chat/attach/attach_album_thumbnail.h"
 #include "ui/chat/attach/attach_prepare.h"
 #include "ui/effects/spoiler_mess.h"
@@ -26,6 +27,18 @@ namespace Media::Streaming {
 
 namespace Ui {
 namespace {
+
+using namespace AlbumPreviewRust;
+
+template <typename Thumbs, typename Height>
+int ListHeight(const Thumbs &thumbs, Height height) {
+	const auto skip = st::sendMediaRowSkip;
+	auto top = 0;
+	for (const auto &thumb : thumbs) {
+		top = tg_album_preview_row(top, (thumb.get()->*height)(), skip, 0).next;
+	}
+	return tg_album_preview_list_height(top, skip);
+}
 
 constexpr auto kDragDuration = crl::time(200);
 
@@ -77,11 +90,7 @@ void AlbumPreview::setCaption(int index, const TextWithTags &caption) {
 		[=](const auto &thumb) {
 			return thumb->fileHeight() != firstFileHeight;
 		});
-	_filesHeight = ranges::accumulate(ranges::views::all(
-		_thumbs
-	) | ranges::views::transform([](const auto &thumb) {
-		return thumb->fileHeight();
-	}), 0) + (int(_thumbs.size()) - 1) * st::sendMediaRowSkip;
+	_filesHeight = ListHeight(_thumbs, &AlbumThumbnail::fileHeight);
 	updateSize();
 	updateFileRows();
 }
@@ -102,7 +111,11 @@ void AlbumPreview::updateFileRows() {
 		// Video edits only apply when the file is sent as a video.
 		thumb->setModifyAllowed(!isFile && thumb->canEditVideo());
 		thumb->moveButtons(top);
-		top += thumb->fileHeight() + st::sendMediaRowSkip;
+		top = tg_album_preview_row(
+			top,
+			thumb->fileHeight(),
+			st::sendMediaRowSkip,
+			0).next;
 	}
 }
 
@@ -171,7 +184,9 @@ std::vector<int> AlbumPreview::defaultOrder(int count) const {
 	if (count < 0) {
 		count = _order.size();
 	}
-	return ranges::views::ints(0, count) | ranges::to_vector;
+	auto result = std::vector<int>(count);
+	tg_album_preview_default_order(result.data(), result.size());
+	return result;
 }
 
 void AlbumPreview::prepareThumbs(gsl::span<Ui::PreparedFile> items) {
@@ -203,11 +218,7 @@ void AlbumPreview::prepareThumbs(gsl::span<Ui::PreparedFile> items) {
 		}
 	}
 	_thumbsHeight = countLayoutHeight(layout);
-	_photosHeight = ranges::accumulate(ranges::views::all(
-		_thumbs
-	) | ranges::views::transform([](const auto &thumb) {
-		return thumb->photoHeight();
-	}), 0) + (count - 1) * st::sendMediaRowSkip;
+	_photosHeight = ListHeight(_thumbs, &AlbumThumbnail::photoHeight);
 
 	const auto firstFileHeight = _thumbs.front()->fileHeight();
 	_hasMixedFileHeights = _hasMixedFileHeights || ranges::any_of(
@@ -215,11 +226,7 @@ void AlbumPreview::prepareThumbs(gsl::span<Ui::PreparedFile> items) {
 		[=](const auto &thumb) {
 			return thumb->fileHeight() != firstFileHeight;
 		});
-	_filesHeight = ranges::accumulate(ranges::views::all(
-		_thumbs
-	) | ranges::views::transform([](const auto &thumb) {
-		return thumb->fileHeight();
-	}), 0) + (count - 1) * st::sendMediaRowSkip;
+	_filesHeight = ListHeight(_thumbs, &AlbumThumbnail::fileHeight);
 }
 
 int AlbumPreview::contentLeft() const {
@@ -239,15 +246,14 @@ AlbumThumbnail *AlbumPreview::findThumb(QPoint position) const {
 	auto find = [&](const auto &thumb) {
 		if (_sendWay.groupFiles() && _sendWay.sendImagesAsPhotos()) {
 			return thumb->containsPoint(position);
-		} else {
-			const auto bottom = top + (isPhotosWay
-				? thumb->photoHeight()
-				: thumb->fileHeight());
-			const auto isUnderTop = (position.y() > top);
-			top = bottom + skip;
-			return isUnderTop && (position.y() < bottom);
 		}
-		return false;
+		const auto row = tg_album_preview_row(
+			top,
+			isPhotosWay ? thumb->photoHeight() : thumb->fileHeight(),
+			skip,
+			position.y());
+		top = row.next;
+		return row.hit;
 	};
 
 	const auto i = ranges::find_if(_thumbs, std::move(find));
@@ -261,24 +267,34 @@ not_null<AlbumThumbnail*> AlbumPreview::findClosestThumb(
 	if (const auto exact = findThumb(position)) {
 		return exact;
 	}
-	auto result = _draggedThumb;
-	auto distance = _draggedThumb->distanceTo(position);
-	for (const auto &thumb : _thumbs) {
-		const auto check = thumb->distanceTo(position);
-		if (check < distance) {
-			distance = check;
-			result = thumb.get();
-		}
-	}
-	return result;
+	const auto dragged = ranges::find_if(_thumbs, [&](const auto &thumb) {
+		return thumb.get() == _draggedThumb;
+	});
+	Assert(dragged != _thumbs.end());
+	const auto distance = [&](std::size_t index) {
+		return _thumbs[index]->distanceTo(position);
+	};
+	const auto index = tg_album_preview_nearest(
+		_thumbs.size(),
+		dragged - _thumbs.begin(),
+		&distance,
+		[](const void *context, std::size_t index) {
+			return (*static_cast<const decltype(distance)*>(context))(index);
+		});
+	return _thumbs[index].get();
 }
 
 int AlbumPreview::orderIndex(not_null<AlbumThumbnail*> thumb) const {
-	const auto i = ranges::find_if(_order, [&](int index) {
-		return (_thumbs[index].get() == thumb);
+	const auto i = ranges::find_if(_thumbs, [&](const auto &entry) {
+		return entry.get() == thumb;
 	});
-	Assert(i != _order.end());
-	return int(i - _order.begin());
+	Assert(i != _thumbs.end());
+	const auto index = tg_album_preview_order_index(
+		_order.data(),
+		_order.size(),
+		int(i - _thumbs.begin()));
+	Assert(index >= 0);
+	return index;
 }
 
 void AlbumPreview::cancelDrag() {
@@ -312,12 +328,11 @@ void AlbumPreview::finishDrag() {
 	if (_suggestedThumb != _draggedThumb) {
 		const auto currentIndex = orderIndex(_draggedThumb);
 		const auto newIndex = orderIndex(_suggestedThumb);
-		const auto delta = (currentIndex < newIndex) ? 1 : -1;
-		const auto realIndex = _order[currentIndex];
-		for (auto i = currentIndex; i != newIndex; i += delta) {
-			_order[i] = _order[i + delta];
-		}
-		_order[newIndex] = realIndex;
+		tg_album_preview_move(
+			_order.data(),
+			_order.size(),
+			currentIndex,
+			newIndex);
 		const auto layout = generateOrderedLayout();
 		for (auto i = 0, count = int(_order.size()); i != count; ++i) {
 			_thumbs[_order[i]]->moveToLayout(layout[i]);
@@ -416,13 +431,17 @@ void AlbumPreview::paintPhotos(Painter &p, QRect clip) const {
 	auto top = 0;
 	const auto outerWidth = width();
 	for (const auto &thumb : _thumbs) {
-		const auto bottom = top + thumb->photoHeight();
+		const auto row = tg_album_preview_row(
+			top,
+			thumb->photoHeight(),
+			st::sendMediaRowSkip,
+			clip.y());
 		const auto guard = gsl::finally([&] {
-			top = bottom + st::sendMediaRowSkip;
+			top = row.next;
 		});
 		if (top >= clip.y() + clip.height()) {
 			break;
-		} else if (bottom <= clip.y()) {
+		} else if (row.bottom <= clip.y()) {
 			continue;
 		}
 		thumb->paintPhoto(
@@ -440,31 +459,30 @@ void AlbumPreview::paintFiles(Painter &p, QRect clip) const {
 	if (!_hasMixedFileHeights) {
 		const auto fileHeight = _thumbs.front()->fileHeight()
 			+ st::sendMediaRowSkip;
-		const auto bottom = clip.y() + clip.height();
-		const auto from = std::clamp(
-			clip.y() / fileHeight,
-			0,
+		const auto range = tg_album_preview_paint_range(
+			clip.y(),
+			clip.height(),
+			fileHeight,
 			int(_thumbs.size()));
-		const auto till = std::clamp(
-			(bottom + fileHeight - 1) / fileHeight,
-			0,
-			int(_thumbs.size()));
-
-		auto top = from * fileHeight;
-		for (auto i = from; i != till; ++i) {
+		auto top = range.top;
+		for (auto i = range.from; i != range.till; ++i) {
 			_thumbs[i]->paintFile(p, left, top, outerWidth);
 			top += fileHeight;
 		}
 	} else {
 		auto top = 0;
 		for (const auto &thumb : _thumbs) {
-			const auto bottom = top + thumb->fileHeight();
+			const auto row = tg_album_preview_row(
+				top,
+				thumb->fileHeight(),
+				st::sendMediaRowSkip,
+				clip.y());
 			const auto guard = gsl::finally([&] {
-				top = bottom + st::sendMediaRowSkip;
+				top = row.next;
 			});
 			if (top >= clip.y() + clip.height()) {
 				break;
-			} else if (bottom <= clip.y()) {
+			} else if (row.bottom <= clip.y()) {
 				continue;
 			}
 			thumb->paintFile(p, left, top, outerWidth);
@@ -526,15 +544,17 @@ void AlbumPreview::mousePressEvent(QMouseEvent *e) {
 
 		const auto isAlbum = _sendWay.sendImagesAsPhotos()
 			&& _sendWay.groupFiles();
-		if (!isAlbum || e->button() != Qt::LeftButton) {
-			_dragTimer.cancel();
-			return;
-		}
-
-		if (_pressedButtonType == AttachButtonType::None) {
-			switchToDrag();
-		} else if (_pressedButtonType == AttachButtonType::Modify) {
+		switch (tg_album_preview_press(
+				isAlbum,
+				e->button() == Qt::LeftButton,
+				_pressedButtonType == AttachButtonType::None,
+				_pressedButtonType == AttachButtonType::Modify)) {
+		case PressAction::CancelTimer: _dragTimer.cancel(); break;
+		case PressAction::StartDrag: switchToDrag(); break;
+		case PressAction::StartTimer:
 			_dragTimer.callOnce(QApplication::startDragTime());
+			break;
+		case PressAction::KeepTimer: break;
 		}
 	}
 }
@@ -577,16 +597,14 @@ void AlbumPreview::applyCursor(style::cursor cursor) {
 }
 
 void AlbumPreview::updateSuggestedDrag(QPoint position) {
-	auto closest = findClosestThumb(position);
-	auto closestIndex = orderIndex(closest);
-
+	const auto nearest = findClosestThumb(position);
+	const auto nearestIndex = orderIndex(nearest);
 	const auto draggedIndex = orderIndex(_draggedThumb);
-	const auto closestIsBeforePoint = closest->isPointAfter(position);
-	if (closestIndex < draggedIndex && closestIsBeforePoint) {
-		closest = _thumbs[_order[++closestIndex]].get();
-	} else if (closestIndex > draggedIndex && !closestIsBeforePoint) {
-		closest = _thumbs[_order[--closestIndex]].get();
-	}
+	const auto closestIndex = tg_album_preview_drop(
+		nearestIndex,
+		draggedIndex,
+		nearest->isPointAfter(position));
+	const auto closest = _thumbs[_order[closestIndex]].get();
 
 	if (_suggestedThumb == closest) {
 		return;
@@ -595,25 +613,27 @@ void AlbumPreview::updateSuggestedDrag(QPoint position) {
 	const auto last = int(_order.size()) - 1;
 	if (_suggestedThumb) {
 		const auto suggestedIndex = orderIndex(_suggestedThumb);
-		if (suggestedIndex < draggedIndex && suggestedIndex > 0) {
-			const auto previous = _thumbs[_order[suggestedIndex - 1]].get();
-			previous->suggestMove(0., [=] { update(); });
-		} else if (suggestedIndex > draggedIndex && suggestedIndex < last) {
-			const auto next = _thumbs[_order[suggestedIndex + 1]].get();
-			next->suggestMove(0., [=] { update(); });
+		const auto neighbor = tg_album_preview_neighbor(
+			suggestedIndex,
+			draggedIndex,
+			last);
+		if (neighbor >= 0) {
+			_thumbs[_order[neighbor]]->suggestMove(0., [=] { update(); });
 		}
 		_suggestedThumb->suggestMove(0., [=] { update(); });
 	}
 	_suggestedThumb = closest;
 	const auto suggestedIndex = closestIndex;
 	if (_suggestedThumb != _draggedThumb) {
-		const auto delta = (suggestedIndex < draggedIndex) ? 1. : -1.;
-		if (delta > 0. && suggestedIndex > 0) {
-			const auto previous = _thumbs[_order[suggestedIndex - 1]].get();
-			previous->suggestMove(-delta, [=] { update(); });
-		} else if (delta < 0. && suggestedIndex < last) {
-			const auto next = _thumbs[_order[suggestedIndex + 1]].get();
-			next->suggestMove(-delta, [=] { update(); });
+		const auto delta = double(tg_album_preview_direction(
+			suggestedIndex,
+			draggedIndex));
+		const auto neighbor = tg_album_preview_neighbor(
+			suggestedIndex,
+			draggedIndex,
+			last);
+		if (neighbor >= 0) {
+			_thumbs[_order[neighbor]]->suggestMove(-delta, [=] { update(); });
 		}
 		_suggestedThumb->suggestMove(delta, [=] { update(); });
 	}
@@ -639,7 +659,9 @@ void AlbumPreview::mouseReleaseEvent(QMouseEvent *e) {
 	} else if (const auto thumb = base::take(_pressedThumb)) {
 		const auto was = _pressedButtonType;
 		const auto now = thumb->buttonTypeFromPoint(e->pos());
-		if (e->button() == Qt::LeftButton && was == now) {
+		if (tg_album_preview_release(
+				e->button() == Qt::LeftButton,
+				was == now)) {
 			thumbButtonsCallback(thumb, now);
 		}
 	}
@@ -652,8 +674,9 @@ bool AlbumPreview::selectingByClick(
 	return !_sendWay.sendImagesAsPhotos()
 		&& thumb->selectable()
 		&& (e->button() == Qt::LeftButton)
-		&& (_selectionMode
-			|| e->modifiers().testFlag(Qt::ControlModifier));
+		&& tg_album_preview_select(
+			_selectionMode,
+			!_selectionMode && e->modifiers().testFlag(Qt::ControlModifier));
 }
 
 void AlbumPreview::switchToDrag() {

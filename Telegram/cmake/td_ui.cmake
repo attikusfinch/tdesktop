@@ -501,6 +501,7 @@ PRIVATE
     ui/chat/attach/attach_abstract_single_preview.h
     ui/chat/attach/attach_album_preview.cpp
     ui/chat/attach/attach_album_preview.h
+    ui/chat/attach/attach_album_preview_rust.h
     ui/chat/attach/attach_album_thumbnail.cpp
     ui/chat/attach/attach_album_thumbnail.h
     ui/chat/attach/attach_album_thumbnail_rust.h
