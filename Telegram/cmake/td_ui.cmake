@@ -253,6 +253,7 @@ PRIVATE
     editor/scene/scene_item_shape.h
     editor/scene/scene_item_text.cpp
     editor/scene/scene_item_text.h
+    editor/scene/scene_item_text_rust.h
     editor/scene/scene_item_video.cpp
     editor/scene/scene_item_video.h
     editor/scene/scene_item_weather.cpp

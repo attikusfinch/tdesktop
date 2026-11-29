@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "editor/scene/scene_item_text.h"
 
+#include "editor/scene/scene_item_text_rust.h"
+
 #include "editor/scene/scene.h"
 #include "editor/scene/scene_emoji_document.h"
 #include "lang/lang_keys.h"
@@ -32,15 +34,13 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace Editor {
 namespace {
 
-constexpr auto kPaddingFactor = 0.4;
-constexpr auto kMaxWidthFactor = 0.8;
-constexpr auto kMinContentWidth = 20;
-constexpr auto kBrightnessFramedThreshold = 0.721;
-constexpr auto kBrightnessSemiTransparentThreshold = 0.25;
-constexpr auto kSemiTransparentAlpha = 0x99;
-constexpr auto kCornerRadiusFactor = 1. / 3.;
-constexpr auto kLinePadHFactor = 1. / 3.;
-constexpr auto kMergeRadiusFactor = 1.5;
+static_assert(int(TextStyle::Framed) == 0);
+static_assert(int(TextStyle::SemiTransparent) == 1);
+static_assert(int(TextStyle::Plain) == 2);
+static_assert(int(TextStyle::Opaque) == 3);
+static_assert(int(TextAlignment::Center) == 0);
+static_assert(int(TextAlignment::Left) == 1);
+static_assert(int(TextAlignment::Right) == 2);
 
 constexpr auto kNoWrapWidth = 1e9;
 
@@ -48,14 +48,13 @@ struct LayoutMetrics {
 	int contentWidth = 0;
 	int contentHeight = 0;
 	int padding = 0;
-	int textMaxWidth = 0;
 };
 
 constexpr auto kCondensedStretch = 78;
 
 QFont TextFont(float64 fontSize, TextTypeface typeface) {
 	auto font = QFont();
-	font.setPixelSize(std::max(int(fontSize), 1));
+	font.setPixelSize(tdesktop_editor_text_pixels(fontSize));
 	font.setWeight(QFont::DemiBold);
 	switch (typeface) {
 	case TextTypeface::Default:
@@ -82,21 +81,10 @@ QFont TextFont(float64 fontSize, TextTypeface typeface) {
 		int contentWidth,
 		float64 lineWidth,
 		TextAlignment alignment) {
-	switch (alignment) {
-	case TextAlignment::Center:
-		return (contentWidth - lineWidth) / 2.;
-	case TextAlignment::Left:
-		return 0.;
-	case TextAlignment::Right:
-		return contentWidth - lineWidth;
-	}
-	Unexpected("Alignment in AlignOffset.");
-}
-
-float64 ComputeBrightness(const QColor &color) {
-	return (color.red() * 0.2126
-		+ color.green() * 0.7152
-		+ color.blue() * 0.0722) / 255.;
+	return tdesktop_editor_text_offset(
+		contentWidth,
+		lineWidth,
+		std::uint8_t(alignment));
 }
 
 struct PreparedLayout {
@@ -116,7 +104,6 @@ struct PreparedLayout {
 		imageSize,
 		style,
 		typeface);
-	const auto textMaxWidth = spec.maxTextWidth;
 
 	auto option = QTextOption();
 	option.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
@@ -141,66 +128,21 @@ struct PreparedLayout {
 		maxWidth = std::max(maxWidth, float64(line.naturalTextWidth()));
 	}
 	layout->endLayout();
+	const auto measured = tdesktop_editor_text_measured(maxWidth, totalHeight);
 
 	return {
 		.layout = std::move(layout),
 		.metrics = {
-			.contentWidth = std::max(
-				int(std::ceil(maxWidth)),
-				kMinContentWidth),
-			.contentHeight = int(std::ceil(totalHeight)),
+			.contentWidth = measured.width,
+			.contentHeight = measured.height,
 			.padding = spec.padding,
-			.textMaxWidth = textMaxWidth,
 		},
 	};
 }
 
-struct LineRect {
-	float64 left = 0;
-	float64 top = 0;
-	float64 right = 0;
-	float64 bottom = 0;
-	[[nodiscard]] float64 width() const { return right - left; }
-};
-
 [[nodiscard]] TextAlignment NextAlignment(TextAlignment alignment) {
-	switch (alignment) {
-	case TextAlignment::Left: return TextAlignment::Center;
-	case TextAlignment::Center: return TextAlignment::Right;
-	case TextAlignment::Right: return TextAlignment::Left;
-	}
-	Unexpected("Alignment in NextAlignment.");
-}
-
-[[nodiscard]] int AlignRestFrame(TextAlignment alignment) {
-	switch (alignment) {
-	case TextAlignment::Left: return 20;
-	case TextAlignment::Center: return 0;
-	case TextAlignment::Right: return 40;
-	}
-	Unexpected("Alignment in AlignRestFrame.");
-}
-
-struct AlignFrames {
-	int from = 0;
-	int to = 0;
-};
-
-[[nodiscard]] AlignFrames AlignTransitionFrames(
-		TextAlignment from,
-		TextAlignment to) {
-	if (from == TextAlignment::Left) {
-		return (to == TextAlignment::Center)
-			? AlignFrames{ 20, 0 }
-			: AlignFrames{ 20, 40 };
-	} else if (from == TextAlignment::Center) {
-		return (to == TextAlignment::Left)
-			? AlignFrames{ 0, 20 }
-			: AlignFrames{ 60, 40 };
-	}
-	return (to == TextAlignment::Left)
-		? AlignFrames{ 40, 20 }
-		: AlignFrames{ 40, 60 };
+	return TextAlignment(tdesktop_editor_text_next_alignment(
+		std::uint8_t(alignment)));
 }
 
 class AlignAction final : public Ui::Menu::Action {
@@ -233,7 +175,7 @@ AlignAction::AlignAction(
 	.sizeOverride = QSize(
 		st::photoEditorAlignIconSize,
 		st::photoEditorAlignIconSize),
-	.frame = AlignRestFrame(alignment),
+	.frame = tdesktop_editor_text_rest_frame(std::uint8_t(alignment)),
 }))
 , _alignment(alignment) {
 }
@@ -242,7 +184,9 @@ void AlignAction::cycle(TextAlignment alignment) {
 	if (_alignment == alignment) {
 		return;
 	}
-	const auto frames = AlignTransitionFrames(_alignment, alignment);
+	const auto frames = tdesktop_editor_text_frames(
+		std::uint8_t(_alignment),
+		std::uint8_t(alignment));
 	_alignment = alignment;
 	_icon->animate([=] { update(); }, frames.from, frames.to);
 }
@@ -281,140 +225,21 @@ QPainterPath BuildConnectedBackground(
 	return BuildTextBackgroundPath(std::move(lines), fontSize);
 }
 
-[[nodiscard]] QPainterPath BuildGroupBackgroundPath(
-		std::vector<TextBackgroundLine> lines,
-		float64 fontSize) {
-	const auto linePadH = fontSize * kLinePadHFactor;
-	const auto cornerRadius = fontSize * kCornerRadiusFactor;
-	const auto mergeRadius = cornerRadius * kMergeRadiusFactor;
-
-	auto rects = std::vector<LineRect>();
-	rects.reserve(lines.size());
-	for (const auto &line : lines) {
-		rects.push_back({
-			.left = line.left - linePadH,
-			.top = line.top,
-			.right = line.right + linePadH,
-			.bottom = line.bottom,
-		});
+[[nodiscard]] QColor ResolveTextColor(
+		const QColor &color,
+		TextStyle style,
+		bool background) {
+	const auto resolved = tdesktop_editor_text_color(
+		color.red(),
+		color.green(),
+		color.blue(),
+		std::uint8_t(style),
+		background);
+	if (resolved == -1) {
+		return color;
 	}
-
-	if (rects.empty()) {
-		return {};
-	}
-	if (rects.size() == 1) {
-		auto path = QPainterPath();
-		const auto &r = rects[0];
-		path.addRoundedRect(
-			QRectF(r.left, r.top, r.width(), r.bottom - r.top),
-			cornerRadius,
-			cornerRadius);
-		return path;
-	}
-
-	for (auto i = 1; i < int(rects.size()); ++i) {
-		rects[i - 1].bottom = rects[i].top;
-	}
-
-	for (auto i = 1; i < int(rects.size()); ++i) {
-		auto traceback = false;
-		if (std::abs(rects[i - 1].left - rects[i].left) < mergeRadius) {
-			const auto v = std::min(rects[i - 1].left, rects[i].left);
-			rects[i - 1].left = rects[i].left = v;
-			traceback = true;
-		}
-		if (std::abs(rects[i - 1].right - rects[i].right) < mergeRadius) {
-			const auto v = std::max(rects[i - 1].right, rects[i].right);
-			rects[i - 1].right = rects[i].right = v;
-			traceback = true;
-		}
-		if (traceback) {
-			for (auto j = i; j >= 1; --j) {
-				if (std::abs(rects[j - 1].left - rects[j].left)
-					< mergeRadius) {
-					const auto v = std::min(
-						rects[j - 1].left,
-						rects[j].left);
-					rects[j - 1].left = rects[j].left = v;
-				}
-				if (std::abs(rects[j - 1].right - rects[j].right)
-					< mergeRadius) {
-					const auto v = std::max(
-						rects[j - 1].right,
-						rects[j].right);
-					rects[j - 1].right = rects[j].right = v;
-				}
-			}
-		}
-	}
-
-	struct V { float64 x = 0., y = 0.; };
-	auto verts = std::vector<V>();
-
-	verts.push_back({ rects[0].left, rects[0].top });
-	verts.push_back({ rects[0].right, rects[0].top });
-
-	for (auto i = 1; i < int(rects.size()); ++i) {
-		if (std::abs(rects[i].right - rects[i - 1].right) > 0.5) {
-			verts.push_back({ rects[i - 1].right, rects[i].top });
-			verts.push_back({ rects[i].right, rects[i].top });
-		}
-	}
-
-	const auto last = int(rects.size()) - 1;
-	verts.push_back({ rects[last].right, rects[last].bottom });
-	verts.push_back({ rects[last].left, rects[last].bottom });
-
-	for (auto i = last - 1; i >= 0; --i) {
-		if (std::abs(rects[i].left - rects[i + 1].left) > 0.5) {
-			verts.push_back({ rects[i + 1].left, rects[i + 1].top });
-			verts.push_back({ rects[i].left, rects[i + 1].top });
-		}
-	}
-
-	auto path = QPainterPath();
-	const auto n = int(verts.size());
-	for (auto i = 0; i < n; ++i) {
-		const auto &prev = verts[(i + n - 1) % n];
-		const auto &curr = verts[i];
-		const auto &next = verts[(i + 1) % n];
-
-		const auto dx1 = curr.x - prev.x;
-		const auto dy1 = curr.y - prev.y;
-		const auto len1 = std::sqrt(dx1 * dx1 + dy1 * dy1);
-
-		const auto dx2 = next.x - curr.x;
-		const auto dy2 = next.y - curr.y;
-		const auto len2 = std::sqrt(dx2 * dx2 + dy2 * dy2);
-
-		if (len1 < 0.1 || len2 < 0.1) {
-			if (i == 0) {
-				path.moveTo(curr.x, curr.y);
-			} else {
-				path.lineTo(curr.x, curr.y);
-			}
-			continue;
-		}
-
-		const auto r = std::min({
-			cornerRadius,
-			len1 / 2.,
-			len2 / 2.,
-		});
-		const auto bx = curr.x - dx1 / len1 * r;
-		const auto by = curr.y - dy1 / len1 * r;
-		const auto ax = curr.x + dx2 / len2 * r;
-		const auto ay = curr.y + dy2 / len2 * r;
-
-		if (i == 0) {
-			path.moveTo(bx, by);
-		} else {
-			path.lineTo(bx, by);
-		}
-		path.quadTo(curr.x, curr.y, ax, ay);
-	}
-	path.closeSubpath();
-	return path;
+	const auto gray = resolved >> 8;
+	return QColor(gray, gray, gray, resolved & 0xFF);
 }
 
 } // namespace
@@ -422,51 +247,42 @@ QPainterPath BuildConnectedBackground(
 QPainterPath BuildTextBackgroundPath(
 		std::vector<TextBackgroundLine> lines,
 		float64 fontSize) {
-	auto result = QPainterPath();
-	auto group = std::vector<TextBackgroundLine>();
-	const auto flush = [&] {
-		if (!group.empty()) {
-			result.addPath(BuildGroupBackgroundPath(
-				base::take(group),
-				fontSize));
-		}
+	struct Paths {
+		QPainterPath result;
+		QPainterPath group;
 	};
-	for (const auto &line : lines) {
-		if ((line.right - line.left) < 1.) {
-			flush();
-		} else {
-			group.push_back(line);
-		}
-	}
-	flush();
-	return result;
+	auto paths = Paths();
+	tdesktop_editor_text_background(
+		lines.data(),
+		lines.size(),
+		fontSize,
+		&paths,
+		[](void *context, std::uint8_t op, double x, double y,
+				double a, double b, double radius) {
+			auto &paths = *static_cast<Paths*>(context);
+			switch (EditorTextPathOp(op)) {
+			case EditorTextPathOp::Move: paths.group.moveTo(x, y); break;
+			case EditorTextPathOp::Line: paths.group.lineTo(x, y); break;
+			case EditorTextPathOp::Quad: paths.group.quadTo(x, y, a, b); break;
+			case EditorTextPathOp::RoundedRect:
+				paths.group.addRoundedRect(QRectF(x, y, a, b), radius, radius);
+				break;
+			case EditorTextPathOp::Close: paths.group.closeSubpath(); break;
+			case EditorTextPathOp::AddGroup:
+				paths.result.addPath(paths.group);
+				paths.group = QPainterPath();
+				break;
+			}
+		});
+	return paths.result;
 }
 
 QColor TextBackgroundColor(const QColor &color, TextStyle style) {
-	switch (style) {
-	case TextStyle::Framed:
-		return color;
-	case TextStyle::SemiTransparent:
-		return (ComputeBrightness(color)
-				>= kBrightnessSemiTransparentThreshold)
-			? QColor(0, 0, 0, kSemiTransparentAlpha)
-			: QColor(255, 255, 255, kSemiTransparentAlpha);
-	case TextStyle::Plain:
-		return QColor(Qt::transparent);
-	case TextStyle::Opaque:
-		return (ComputeBrightness(color)
-				>= kBrightnessSemiTransparentThreshold)
-			? QColor(0, 0, 0)
-			: QColor(255, 255, 255);
-	}
-	Unexpected("Text style in TextBackgroundColor.");
+	return ResolveTextColor(color, style, true);
 }
 
 int TextBackgroundPadding(float64 fontSize, TextStyle style) {
-	const auto hasBackground = (style == TextStyle::Framed)
-		|| (style == TextStyle::SemiTransparent)
-		|| (style == TextStyle::Opaque);
-	return hasBackground ? int(fontSize * kPaddingFactor) : 0;
+	return tdesktop_editor_text_padding(fontSize, std::uint8_t(style));
 }
 
 TextLayoutSpec ComputeTextLayoutSpec(
@@ -479,19 +295,12 @@ TextLayoutSpec ComputeTextLayoutSpec(
 	return {
 		.font = TextFont(fontSize, typeface),
 		.padding = padding,
-		.maxTextWidth = std::max(
-			int(shortSide * kMaxWidthFactor) - 2 * padding,
-			kMinContentWidth),
+		.maxTextWidth = tdesktop_editor_text_max_width(shortSide, padding),
 	};
 }
 
 QColor EffectiveTextColor(const QColor &color, TextStyle style) {
-	if (style != TextStyle::Framed) {
-		return color;
-	}
-	return (ComputeBrightness(color) >= kBrightnessFramedThreshold)
-		? QColor(0, 0, 0)
-		: QColor(255, 255, 255);
+	return ResolveTextColor(color, style, false);
 }
 
 ItemText::ItemText(
@@ -739,7 +548,7 @@ float64 ItemText::fontSize() const {
 }
 
 void ItemText::setFontSize(float64 fontSize) {
-	fontSize = std::max(fontSize, 1.);
+	fontSize = tdesktop_editor_text_min_font(fontSize);
 	if (_fontSize == fontSize) {
 		return;
 	}
@@ -761,15 +570,18 @@ float64 ItemText::editScale() const {
 	const auto handleMargin = std::max(
 		innerRect().width() - contentRect().width(),
 		0.);
-	return std::max(size() - handleMargin, 1.) / natural.width();
+	return tdesktop_editor_text_edit_scale(
+		natural.width(),
+		size(),
+		handleMargin);
 }
 
 void ItemText::bakeScale() {
 	const auto factor = editScale() * scale();
-	if (_text.isEmpty() || (std::abs(factor - 1.) < 0.001)) {
+	if (!tdesktop_editor_text_should_bake(_text.isEmpty(), factor)) {
 		return;
 	}
-	_fontSize = std::max(_fontSize * factor, 1.);
+	_fontSize = tdesktop_editor_text_min_font(_fontSize * factor);
 	setScale(1.);
 	renderContent();
 	update();
