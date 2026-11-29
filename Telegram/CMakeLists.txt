@@ -1787,6 +1787,7 @@ PRIVATE
     media/stories/media_stories_music.h
     media/stories/media_stories_post.cpp
     media/stories/media_stories_post.h
+    media/stories/media_stories_post_rust.h
     media/stories/media_stories_reactions.cpp
     media/stories/media_stories_reactions.h
     media/stories/media_stories_recent_views.cpp

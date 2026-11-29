@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "media/stories/media_stories_post.h"
 
+#include "media/stories/media_stories_post_rust.h"
+
 #include "apiwrap.h"
 #include "base/random.h"
 #include "base/variant.h"
@@ -70,6 +72,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 namespace Media::Stories {
 namespace {
+
+using namespace StoryMediaPostRust;
 
 constexpr auto kCanvasSampleSide = 240;
 
@@ -237,7 +241,7 @@ void SetupStoryEditorClose(
 		const Editor::PhotoModifications &mods,
 		bool withPaint = true) {
 	auto media = image;
-	if (mods.angle || mods.flipped) {
+	if (tdesktop_story_transform(mods.angle, mods.flipped)) {
 		auto transform = QTransform();
 		if (mods.flipped) {
 			transform.scale(-1, 1);
@@ -278,14 +282,12 @@ void SetupStoryEditorClose(
 		const auto base = static_cast<Editor::ItemBase*>(item.get());
 		const auto &source = *clip->source();
 		const auto placement = base->placement();
-		const auto width = placement.size;
-		const auto height = width * placement.aspectRatio;
-		const auto &position = placement.position;
-		rect = QRectF(
-			position.x() - width / 2.,
-			position.y() - height / 2.,
-			width,
-			height);
+		const auto fitted = tdesktop_story_video_rect(
+			placement.position.x(),
+			placement.position.y(),
+			placement.size,
+			placement.aspectRatio);
+		rect = QRectF(fitted.x, fitted.y, fitted.width, fitted.height);
 		return {
 			.path = source.path,
 			.content = source.content,
@@ -307,19 +309,17 @@ void SetupStoryEditorClose(
 		const QImage &image,
 		bool videoBased,
 		const Editor::PhotoModifications &mods) {
-	auto longSide = videoBased
-		? 0
-		: std::max(image.width(), image.height());
+	const auto photoSize = videoBased ? QSize() : image.size();
 	auto videoRect = QRectF();
 	const auto video = VideoObjectFromScene(mods.paint, videoRect);
-	longSide = std::max({
-		longSide,
+	return tdesktop_story_output_side(
+		photoSize.width(),
+		photoSize.height(),
 		video.thumbnail.width(),
 		video.thumbnail.height(),
-	});
-	return (longSide >= Api::kStoryPhotoHeight)
-		? Api::kStoryPhotoHeight
-		: Api::kStoryVideoHeight;
+		videoBased,
+		Api::kStoryPhotoHeight,
+		Api::kStoryVideoHeight);
 }
 
 [[nodiscard]] bool UntouchedVideoOnly(const Editor::Scene *scene) {
@@ -343,8 +343,13 @@ void SetupStoryEditorClose(
 }
 
 [[nodiscard]] bool StoryPassthroughDimensions(QSize size) {
-	return (size == QSize(Api::kStoryVideoWidth, Api::kStoryVideoHeight))
-		|| (size == QSize(Api::kStoryPhotoWidth, Api::kStoryPhotoHeight));
+	return tdesktop_story_passthrough_size(
+		size.width(),
+		size.height(),
+		Api::kStoryPhotoWidth,
+		Api::kStoryPhotoHeight,
+		Api::kStoryVideoWidth,
+		Api::kStoryVideoHeight);
 }
 
 [[nodiscard]] bool PhotoStoryPassthroughFits(
@@ -366,10 +371,11 @@ void SetupStoryEditorClose(
 	if (canvas.isEmpty() || rect.isEmpty()) {
 		return false;
 	}
-	return (std::abs(rect.width() - canvas.width()) < 0.001)
-		&& (std::abs(rect.height() - canvas.height()) < 0.001)
-		&& (std::abs(rect.center().x() - canvas.center().x()) < 0.001)
-		&& (std::abs(rect.center().y() - canvas.center().y()) < 0.001);
+	return tdesktop_story_placement_fits(
+		rect.width() - canvas.width(),
+		rect.height() - canvas.height(),
+		rect.center().x() - canvas.center().x(),
+		rect.center().y() - canvas.center().y());
 }
 
 [[nodiscard]] std::optional<Api::SendStoryMedia> StoryVideoPassthroughMedia(
@@ -378,28 +384,31 @@ void SetupStoryEditorClose(
 		const Editor::StoryVideoObject &video,
 		QImage cover) {
 	if (video.path.isEmpty()
-		|| video.flipped
-		|| (std::abs(video.volume - 1.) > 0.01)
-		|| (video.from > 0)
-		|| (video.till > 0
-			&& video.duration > 0
-			&& video.till < video.duration)
-		|| (std::abs(video.rotation) > 0.01)
-		|| (std::abs(video.scale - 1.) > 0.001)
+		|| !tdesktop_story_video_edits_allow_copy(
+			video.flipped,
+			video.volume,
+			video.from,
+			video.till,
+			video.duration,
+			video.rotation,
+			video.scale)
 		|| !VideoStoryPlacementFits(scene, videoRect)
 		|| (Core::MimeTypeForFile(QFileInfo(video.path)).name()
 			!= u"video/mp4"_q)) {
 		return std::nullopt;
 	}
 	const auto info = Media::Encode::ProbeSource(video.path);
-	if (info.empty()
-		|| !info.videoH264
-		|| !info.videoYuv420
-		|| (info.rotation != 0)
-		|| (info.hasAudio && !info.audioRemuxable)
-		|| (info.duration <= 0)
-		|| (info.duration > Api::kStoryVideoMaxDuration)
-		|| (info.fileSize > Api::kStoryVideoMaxFileSize)
+	if (!tdesktop_story_video_probe_allows_copy(
+			info.empty(),
+			info.videoH264,
+			info.videoYuv420,
+			info.rotation,
+			info.hasAudio,
+			info.audioRemuxable,
+			info.duration,
+			Api::kStoryVideoMaxDuration,
+			info.fileSize,
+			Api::kStoryVideoMaxFileSize)
 		|| !Media::Encode::IsFaststartMp4(video.path)) {
 		return std::nullopt;
 	}
@@ -440,10 +449,11 @@ void SetupStoryEditorClose(
 	const auto videoStory = videoBased
 		|| (!video.empty() && UntouchedVideoOnly(mods.paint.get()));
 	if (videoStory) {
-		const auto canvasTouched = mods.angle
-			|| mods.flipped
-			|| mods.crop.isValid()
-			|| !mods.canvasMediaRect.isEmpty();
+		const auto canvasTouched = tdesktop_story_canvas_touched(
+			mods.angle,
+			mods.flipped,
+			mods.crop.isValid(),
+			!mods.canvasMediaRect.isEmpty());
 		if (!canvasTouched && UntouchedVideoOnly(mods.paint.get())) {
 			if (auto passthrough = StoryVideoPassthroughMedia(
 					*mods.paint,
@@ -464,11 +474,15 @@ void SetupStoryEditorClose(
 			.path = original,
 		};
 	}
-	const auto animated = !video.empty()
-		|| (mods.paint
+	const auto hasVideo = !video.empty();
+	const auto animated = tdesktop_story_animated_export(
+		hasVideo,
+		!hasVideo && mods.paint
 			&& (mods.paint->hasAnimatedItems()
-				|| mods.paint->hasSoundResult()));
-	if (!animated) {
+				|| mods.paint->hasSoundResult()),
+		maxSide,
+		Api::kStoryVideoMaxDuration);
+	if (!animated.enabled) {
 		return Api::SendStoryPhoto{ std::move(composed) };
 	}
 	auto paintOnly = Editor::PhotoModifications();
@@ -477,10 +491,10 @@ void SetupStoryEditorClose(
 		ComposeStoryPhoto(image, background, mods, false),
 		paintOnly,
 		{
-			.maxSide = maxSide,
-			.maxDuration = Api::kStoryVideoMaxDuration,
+			.maxSide = animated.maxSide,
+			.maxDuration = animated.maxDuration,
 		});
-	job.silentLoop = false;
+	job.silentLoop = animated.silentLoop;
 	auto music = std::optional<Api::StoryMusicFile>();
 	if (const auto audio = mods.paint ? mods.paint->audio() : nullptr) {
 		if (!audio->empty() && audio->volume > 0.) {
@@ -885,11 +899,16 @@ void OpenStoryPhotoEditor(
 	const auto show = controller->uiShow();
 	const auto videoBased = !object.empty();
 	const auto original = initial ? QString() : std::move(originalPath);
-	background = background.valid()
-		? background
-		: (object.empty()
-			? Media::Encode::DominantCanvasBackground(image)
-			: Media::Encode::DominantCanvasBackground(object.thumbnail));
+	switch (tdesktop_story_background(background.valid(), videoBased)) {
+	case Background::Keep:
+		break;
+	case Background::Photo:
+		background = Media::Encode::DominantCanvasBackground(image);
+		break;
+	case Background::Thumbnail:
+		background = Media::Encode::DominantCanvasBackground(object.thumbnail);
+		break;
+	}
 	const auto photo = std::make_shared<Image>(Media::Encode::FitOnCanvas(
 		image,
 		QSize(Api::kStoryPhotoWidth, Api::kStoryPhotoHeight),
@@ -1041,9 +1060,9 @@ void EditStoryFile(
 			.thumbnail = video->thumbnail,
 			.duration = video->duration,
 			.hasAudio = video->hasAudio,
-			.till = (video->duration > Api::kStoryVideoMaxDuration)
-				? Api::kStoryVideoMaxDuration
-				: 0,
+			.till = tdesktop_story_initial_trim(
+				video->duration,
+				Api::kStoryVideoMaxDuration),
 		},
 		{},
 		{},
