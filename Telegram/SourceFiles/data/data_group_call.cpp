@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "data/data_group_call.h"
 
+#include "data/data_group_call_participants_bridge.h"
+
 #include "apiwrap.h"
 #include "base/unixtime.h"
 #include "calls/group/calls_group_call.h"
@@ -20,14 +22,16 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_user.h"
 #include "main/main_session.h"
 
+#include <type_traits>
+
 namespace Data {
 namespace {
 
+using namespace GroupCallParticipantsBridge;
+
 constexpr auto kRequestPerPage = 50;
-constexpr auto kSpeakingAfterActive = crl::time(6000);
 constexpr auto kActiveAfterJoined = crl::time(1000);
 constexpr auto kWaitForUpdatesTimeout = 3 * crl::time(1000);
-constexpr auto kReloadStaleTimeout = 16 * crl::time(1000);
 
 [[nodiscard]] QString ExtractNextOffset(const MTPphone_GroupCall &call) {
 	return call.match([&](const MTPDphone_groupCall &data) {
@@ -176,12 +180,11 @@ auto GroupCall::participants() const
 }
 
 void GroupCall::requestParticipants() {
-	if (!_savedFull) {
-		if (_participantsRequestId || _reloadRequestId) {
-			return;
-		} else if (_allParticipantsLoaded) {
-			return;
-		}
+	if (!tdesktop_group_call_page_needed(
+			bool(_savedFull),
+			_participantsRequestId || _reloadRequestId,
+			_allParticipantsLoaded)) {
+		return;
 	}
 	api().request(base::take(_participantsRequestId)).cancel();
 	_participantsRequestId = api().request(MTPphone_GetGroupParticipants(
@@ -235,20 +238,30 @@ void GroupCall::checkStaleParticipants() {
 	if (list.empty()) {
 		return;
 	}
-	auto existing = base::flat_set<UserId>();
+	auto existing = std::vector<std::uint64_t>();
 	existing.reserve(_participants.size() + 1);
-	existing.emplace(session().userId());
+	existing.push_back(session().userId().bare);
 	for (const auto &participant : _participants) {
 		if (const auto id = peerToUser(participant.peer->id)) {
-			existing.emplace(id);
+			existing.push_back(id.bare);
 		}
 	}
-	auto stale = base::flat_set<UserId>();
+	auto access = std::vector<std::uint64_t>();
+	access.reserve(list.size());
 	for (const auto &id : list) {
-		if (!existing.contains(id)) {
-			stale.reserve(list.size());
-			stale.emplace(id);
-		}
+		access.push_back(id.bare);
+	}
+	auto missing = std::vector<std::uint64_t>(access.size());
+	const auto count = tdesktop_group_call_stale_ids(
+		access.data(),
+		access.size(),
+		existing.data(),
+		existing.size(),
+		missing.data());
+	auto stale = base::flat_set<UserId>();
+	stale.reserve(count);
+	for (auto i = std::size_t(0); i != count; ++i) {
+		stale.emplace(UserId(missing[i]));
 	}
 	if (!stale.empty()) {
 		_staleParticipantIds.fire(std::move(stale));
@@ -393,14 +406,15 @@ void GroupCall::enqueueUpdate(const MTPUpdate &update) {
 	update.match([&](const MTPDupdateGroupCall &updateData) {
 		updateData.vcall().match([&](const MTPDgroupCall &data) {
 			const auto version = data.vversion().v;
-			if (!_applyingQueuedUpdates
-				&& (!_version || _version == version)) {
+			const auto action = tdesktop_group_call_dispatch(
+				_version, version, _applyingQueuedUpdates, true, false);
+			if (action == Action::Apply) {
 				DEBUG_LOG(("Group Call Participants: "
 					"Apply updateGroupCall %1 -> %2"
 					).arg(_version
 					).arg(version));
 				applyEnqueuedUpdate(update);
-			} else if (!_version || _version <= version) {
+			} else if (action == Action::Wait) {
 				DEBUG_LOG(("Group Call Participants: "
 					"Queue updateGroupCall %1 -> %2"
 					).arg(_version
@@ -422,14 +436,15 @@ void GroupCall::enqueueUpdate(const MTPUpdate &update) {
 			updateData.vparticipants().v,
 			true,
 			proj);
-		const auto required = increment ? (version - 1) : version;
-		if (!_applyingQueuedUpdates && (_version == required)) {
+		const auto action = tdesktop_group_call_dispatch(
+			_version, version, _applyingQueuedUpdates, false, increment);
+		if (action == Action::Apply) {
 			DEBUG_LOG(("Group Call Participants: "
 				"Apply updateGroupCallParticipant %1 (%2)"
 				).arg(_version
 				).arg(Logs::b(increment)));
 			applyEnqueuedUpdate(update);
-		} else if (_version <= required) {
+		} else if (action == Action::Wait) {
 			DEBUG_LOG(("Group Call Participants: "
 				"Queue updateGroupCallParticipant %1 -> %2 (%3)"
 				).arg(_version
@@ -511,10 +526,12 @@ void GroupCall::applyCallFields(const MTPDgroupCall &data) {
 		).arg(_version
 		).arg(data.vversion().v));
 	const auto initial = !_version;
-	_version = data.vversion().v;
-	if (!_version) {
+	const auto version = data.vversion().v;
+	_version = version;
+	if (!version) {
 		LOG(("API Error: Got zero version in groupCall."));
-		_version = 1;
+		_version = tdesktop_group_call_normalize_version(version);
+		_version = version;
 	}
 	_rtmp = data.is_rtmp_stream();
 	_creator = data.is_creator();
@@ -581,11 +598,12 @@ void GroupCall::applyEnqueuedUpdate(const MTPUpdate &update) {
 			"Set from updateGroupCallParticipants %1 -> %2"
 			).arg(_version
 			).arg(data.vversion().v));
-		_version = data.vversion().v;
-		if (!_version) {
+		const auto version = data.vversion().v;
+		_version = version;
+		if (!version) {
 			LOG(("API Error: "
 				"Got zero version in updateGroupCallParticipants."));
-			_version = 1;
+			_version = tdesktop_group_call_normalize_version(version);
 		}
 		applyParticipantsSlice(
 			data.vparticipants().v,
@@ -607,8 +625,9 @@ void GroupCall::processQueuedUpdates(bool initial) {
 		const auto version = entry.first.first;
 		const auto type = entry.first.second;
 		const auto incremented = (type == QueuedType::VersionedParticipant);
-		if ((version < _version)
-			|| (version == _version && incremented && !initial)) {
+		const auto action = tdesktop_group_call_queue_head(
+			_version, version, incremented, initial);
+		if (action == Action::Skip) {
 			// There is a case for a new conference call we receive:
 			// - updateGroupCall, version = 2
 			// - updateGroupCallParticipants, version = 2, versioned
@@ -616,8 +635,7 @@ void GroupCall::processQueuedUpdates(bool initial) {
 			// in that case we don't want to skip the participants update,
 			// so we pass the `initial` flag specifically for that case.
 			_queuedUpdates.erase(_queuedUpdates.begin());
-		} else if (version == _version
-			|| (version == _version + 1 && incremented)) {
+		} else if (action == Action::Apply) {
 			const auto update = entry.second;
 			_queuedUpdates.erase(_queuedUpdates.begin());
 			applyEnqueuedUpdate(update);
@@ -634,16 +652,19 @@ void GroupCall::processQueuedUpdates(bool initial) {
 }
 
 void GroupCall::computeParticipantsCount() {
-	_fullCount = (_allParticipantsLoaded && !_listenersHidden)
-		? int(_participants.size())
-		: std::max(int(_participants.size()), _serverParticipantsCount);
+	_fullCount = tdesktop_group_call_full_count(
+		int(_participants.size()),
+		_serverParticipantsCount,
+		_allParticipantsLoaded,
+		_listenersHidden);
 }
 
 void GroupCall::reloadIfStale() {
 	if (!fullCount() && !participantsLoaded()) {
 		reload();
-	} else if (!_reloadLastFinished
-		|| crl::now() > _reloadLastFinished + kReloadStaleTimeout) {
+	} else if (tdesktop_group_call_reload_stale(
+			_reloadLastFinished ? crl::now() : crl::time(0),
+			_reloadLastFinished)) {
 		reload();
 	}
 }
@@ -694,7 +715,8 @@ bool GroupCall::requestParticipantsAfterReload(
 		}, [](const auto &) {
 			return 0;
 		});
-		return (received < size) && (received < _participants.size());
+		return tdesktop_group_call_extend_reload(
+			received, size, _participants.size());
 	});
 }
 
@@ -724,9 +746,8 @@ void GroupCall::applyParticipantsSlice(
 						_participantUpdates.fire(std::move(update));
 					}
 				}
-				if (_serverParticipantsCount > 0) {
-					--_serverParticipantsCount;
-				}
+				_serverParticipantsCount = tdesktop_group_call_count_after_update(
+					_serverParticipantsCount, true, false);
 				return;
 			}
 			if (const auto about = data.vabout()) {
@@ -735,23 +756,29 @@ void GroupCall::applyParticipantsSlice(
 			const auto was = (i != end(_participants))
 				? std::make_optional(*i)
 				: std::nullopt;
-			const auto canSelfUnmute = !data.is_muted()
-				|| data.is_can_self_unmute();
-			const auto lastActive = data.vactive_date().value_or(
-				was ? was->lastActive : 0);
-			const auto volume = (was
-				&& !was->applyVolumeFromMin
-				&& data.is_min())
-				? was->volume
-				: data.vvolume().value_or(Calls::Group::kDefaultVolume);
-			const auto applyVolumeFromMin = (was && data.is_min())
-				? was->applyVolumeFromMin
-				: (data.is_min() || data.is_volume_by_admin());
-			const auto mutedByMe = (was && data.is_min())
-				? was->mutedByMe
-				: data.is_muted_by_you();
-			const auto onlyMinLoaded = data.is_min()
-				&& (!was || was->onlyMinLoaded);
+			const auto active = data.vactive_date();
+			// Prior rows can synchronously publish updates. Merge against
+			// the current participant at this point in the slice.
+			const auto merged = tdesktop_group_call_merge_participant({
+				.lastActive = active.value_or_empty(),
+				.volume = data.vvolume().value_or(Calls::Group::kDefaultVolume),
+				.hasLastActive = bool(active),
+				.minimal = data.is_min(),
+				.volumeByAdmin = data.is_volume_by_admin(),
+				.mutedByMe = data.is_muted_by_you(),
+				.muted = data.is_muted(),
+				.canSelfUnmute = data.is_can_self_unmute(),
+			}, was ? ParticipantState{
+				.lastActive = was->lastActive,
+				.volume = was->volume,
+				.applyVolumeFromMin = was->applyVolumeFromMin,
+				.mutedByMe = was->mutedByMe,
+				.onlyMinLoaded = was->onlyMinLoaded,
+				.sounding = was->sounding,
+				.speaking = was->speaking,
+				.additionalSounding = was->additionalSounding,
+				.additionalSpeaking = was->additionalSpeaking,
+			} : ParticipantState{}, bool(was));
 			const auto videoJoined = data.is_video_joined();
 			const auto raisedHandRating
 				= data.vraise_hand_rating().value_or_empty();
@@ -770,24 +797,20 @@ void GroupCall::applyParticipantsSlice(
 				.peer = participantPeer,
 				.videoParams = std::move(videoParams),
 				.date = data.vdate().v,
-				.lastActive = lastActive,
+				.lastActive = merged.state.lastActive,
 				.raisedHandRating = raisedHandRating,
 				.ssrc = uint32(data.vsource().v),
-				.volume = volume,
-				.sounding = canSelfUnmute && was && was->sounding,
-				.speaking = canSelfUnmute && was && was->speaking,
-				.additionalSounding = (canSelfUnmute
-					&& was
-					&& was->additionalSounding),
-				.additionalSpeaking = (canSelfUnmute
-					&& was
-					&& was->additionalSpeaking),
+				.volume = merged.state.volume,
+				.sounding = merged.state.sounding,
+				.speaking = merged.state.speaking,
+				.additionalSounding = merged.state.additionalSounding,
+				.additionalSpeaking = merged.state.additionalSpeaking,
 				.muted = data.is_muted(),
-				.mutedByMe = mutedByMe,
-				.canSelfUnmute = canSelfUnmute,
-				.onlyMinLoaded = onlyMinLoaded,
+				.mutedByMe = merged.state.mutedByMe,
+				.canSelfUnmute = merged.canSelfUnmute,
+				.onlyMinLoaded = merged.state.onlyMinLoaded,
 				.videoJoined = videoJoined,
-				.applyVolumeFromMin = applyVolumeFromMin,
+				.applyVolumeFromMin = merged.state.applyVolumeFromMin,
 			};
 			const auto adding = (i == end(_participants));
 			if (adding) {
@@ -825,9 +848,8 @@ void GroupCall::applyParticipantsSlice(
 				}
 				*i = value;
 			}
-			if (data.is_just_joined()) {
-				++_serverParticipantsCount;
-			}
+			_serverParticipantsCount = tdesktop_group_call_count_after_update(
+				_serverParticipantsCount, false, data.is_just_joined());
 			if (sliceSource != ApplySliceSource::FullReloaded) {
 				_participantUpdates.fire({
 					.was = was,
@@ -864,10 +886,9 @@ void GroupCall::applyLastSpoke(
 	Assert(participant != nullptr);
 
 	_speakingByActiveFinishes.remove(participant->peer);
-	const auto sounding = (when.anything + kSoundStatusKeptFor >= now)
-		&& participant->canSelfUnmute;
-	const auto speaking = sounding
-		&& (when.voice + kSoundStatusKeptFor >= now);
+	const auto [sounding, speaking] = tdesktop_group_call_sound_status(
+		when.anything, when.voice, now, kSoundStatusKeptFor,
+		participant->canSelfUnmute);
 	if (speaking) {
 		_participantSpeaking.fire({ participant });
 	}
@@ -924,10 +945,10 @@ void GroupCall::applyActiveUpdate(
 	}
 	const auto was = std::make_optional(*participant);
 	const auto now = crl::now();
-	const auto elapsed = TimeId((now - when.anything) / crl::time(1000));
-	const auto lastActive = base::unixtime::now() - elapsed;
-	const auto finishes = when.anything + kSpeakingAfterActive;
-	if (lastActive <= participant->lastActive || finishes <= now) {
+	const auto [finishes, lastActive, apply] =
+		tdesktop_group_call_active_status(
+			when.anything, now, base::unixtime::now(), participant->lastActive);
+	if (!apply) {
 		return;
 	}
 	_speakingByActiveFinishes[participant->peer] = finishes;
@@ -948,18 +969,22 @@ void GroupCall::applyActiveUpdate(
 
 void GroupCall::checkFinishSpeakingByActive() {
 	const auto now = crl::now();
-	auto nearest = crl::time(0);
+	auto deadlines = std::vector<std::int64_t>();
+	deadlines.reserve(_speakingByActiveFinishes.size());
+	for (const auto &[peer, when] : _speakingByActiveFinishes) {
+		deadlines.push_back(when);
+	}
+	auto expired = std::vector<std::uint8_t>(deadlines.size());
+	const auto nearest = tdesktop_group_call_expired_active(
+		deadlines.data(), deadlines.size(), now, expired.data());
 	auto stop = std::vector<not_null<PeerData*>>();
+	auto index = std::size_t(0);
 	for (auto i = begin(_speakingByActiveFinishes)
 		; i != end(_speakingByActiveFinishes);) {
-		const auto when = i->second;
-		if (now >= when) {
+		if (expired[index++]) {
 			stop.push_back(i->first);
 			i = _speakingByActiveFinishes.erase(i);
 		} else {
-			if (!nearest || nearest > when) {
-				nearest = when;
-			}
 			++i;
 		}
 	}
@@ -985,36 +1010,27 @@ void GroupCall::requestUnknownParticipants() {
 		|| (_unknownSpokenSsrcs.empty() && _unknownSpokenPeerIds.empty())) {
 		return;
 	}
-	const auto ssrcs = [&] {
-		if (_unknownSpokenSsrcs.size() < kRequestPerPage) {
-			return base::take(_unknownSpokenSsrcs);
+	const auto sizes = tdesktop_group_call_unknown_page(
+		_unknownSpokenSsrcs.size(),
+		_unknownSpokenPeerIds.size(),
+		kRequestPerPage);
+	const auto takePage = [](auto &pending, std::size_t count, bool takeAll) {
+		if (takeAll) {
+			return base::take(pending);
 		}
-		auto result = base::flat_map<uint32, LastSpokeTimes>();
-		result.reserve(kRequestPerPage);
-		while (result.size() < kRequestPerPage) {
-			const auto &[ssrc, when] = _unknownSpokenSsrcs.back();
-			result.emplace(ssrc, when);
-			_unknownSpokenSsrcs.erase(_unknownSpokenSsrcs.end() - 1);
-		}
-		return result;
-	}();
-	const auto participantPeerIds = [&] {
-		if (_unknownSpokenPeerIds.size() + ssrcs.size() < kRequestPerPage) {
-			return base::take(_unknownSpokenPeerIds);
-		}
-		auto result = base::flat_map<PeerId, LastSpokeTimes>();
-		const auto available = (kRequestPerPage - int(ssrcs.size()));
-		if (available > 0) {
-			result.reserve(available);
-			while (result.size() < available) {
-				const auto &back = _unknownSpokenPeerIds.back();
-				const auto &[participantPeerId, when] = back;
-				result.emplace(participantPeerId, when);
-				_unknownSpokenPeerIds.erase(_unknownSpokenPeerIds.end() - 1);
-			}
+		auto result = std::decay_t<decltype(pending)>();
+		result.reserve(count);
+		while (result.size() < count) {
+			const auto &[key, when] = pending.back();
+			result.emplace(key, when);
+			pending.erase(pending.end() - 1);
 		}
 		return result;
-	}();
+	};
+	const auto ssrcs = takePage(
+		_unknownSpokenSsrcs, sizes.ssrcs, sizes.takeAllSsrcs);
+	const auto participantPeerIds = takePage(
+		_unknownSpokenPeerIds, sizes.peers, sizes.takeAllPeers);
 	auto ssrcInputs = QVector<MTPint>();
 	ssrcInputs.reserve(ssrcs.size());
 	for (const auto &[ssrc, when] : ssrcs) {
@@ -1090,14 +1106,17 @@ void GroupCall::setInCall() {
 	if (_speakingByActiveFinishes.empty()) {
 		return;
 	}
-	auto restartTimer = true;
 	const auto latest = crl::now() + kActiveAfterJoined;
+	auto deadlines = std::vector<std::int64_t>();
+	deadlines.reserve(_speakingByActiveFinishes.size());
+	for (const auto &[peer, when] : _speakingByActiveFinishes) {
+		deadlines.push_back(when);
+	}
+	const auto restartTimer = tdesktop_group_call_cap_active(
+		deadlines.data(), deadlines.size(), latest);
+	auto index = std::size_t(0);
 	for (auto &[peer, when] : _speakingByActiveFinishes) {
-		if (when > latest) {
-			when = latest;
-		} else {
-			restartTimer = false;
-		}
+		when = deadlines[index++];
 	}
 	if (restartTimer) {
 		_speakingByActiveFinishTimer.callOnce(kActiveAfterJoined);
