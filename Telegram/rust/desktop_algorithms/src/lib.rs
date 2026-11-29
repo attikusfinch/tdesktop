@@ -43,6 +43,7 @@ mod editor_message_video;
 mod editor_paint_canvas;
 mod editor_photo_content;
 mod editor_photo_controls;
+mod editor_photo_modifications;
 mod editor_scene_draft;
 mod editor_scene_item_geometry;
 mod editor_scene_link_location;
