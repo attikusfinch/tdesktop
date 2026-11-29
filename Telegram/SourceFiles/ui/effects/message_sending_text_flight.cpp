@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "ui/effects/message_sending_text_flight.h"
 
+#include "ui/effects/message_sending_text_flight_rust.h"
+
 #include "data/data_session.h"
 #include "history/view/media/history_view_media.h"
 #include "history/view/history_view_element.h"
@@ -40,8 +42,12 @@ constexpr auto kDuration = crl::time(280);
 constexpr auto kSlideDuration = crl::time(160);
 constexpr auto kFadeDuration = crl::time(110);
 constexpr auto kGiveUpTimeout = crl::time(1000);
-constexpr auto kMorphMaxFieldHeights = 1.5;
-constexpr auto kMorphHiddenLines = 3;
+
+namespace Flight = MessageSendingTextFlightRust;
+
+[[nodiscard]] std::int32_t RoundPixel(double value) {
+	return int(base::SafeRound(value));
+}
 
 using SkipDrawingParts = ChatPaintContext::SkipDrawingParts;
 
@@ -58,17 +64,21 @@ struct MorphLayout {
 	int edgeRow = 0;
 };
 
-struct MorphCut {
-	int position = 0;
-	int allowance = 0;
-};
+[[nodiscard]] Flight::Rect ToRust(QRect rect) {
+	return { rect.x(), rect.y(), rect.width(), rect.height() };
+}
 
-struct ResizeSpan {
-	int source = 0;
-	int sourceSize = 0;
-	int target = 0;
-	int targetSize = 0;
-};
+[[nodiscard]] Flight::Point ToRust(QPoint point) {
+	return { point.x(), point.y() };
+}
+
+[[nodiscard]] QRect FromRust(Flight::Rect rect) {
+	return { rect.x, rect.y, rect.width, rect.height };
+}
+
+[[nodiscard]] QPoint FromRust(Flight::Point point) {
+	return { point.x, point.y };
+}
 
 [[nodiscard]] QRect InkGeometry(const QImage &image) {
 	const auto ink = OpaqueBounds(image);
@@ -76,11 +86,9 @@ struct ResizeSpan {
 		return QRect();
 	}
 	const auto ratio = int(image.devicePixelRatio());
-	const auto left = ink.x() / ratio;
-	const auto top = ink.y() / ratio;
-	const auto right = (ink.x() + ink.width() + ratio - 1) / ratio;
-	const auto bottom = (ink.y() + ink.height() + ratio - 1) / ratio;
-	return QRect(left, top, right - left, bottom - top);
+	return FromRust(Flight::tdesktop_message_sending_text_flight_ink(
+		ToRust(ink),
+		ratio));
 }
 
 [[nodiscard]] QImage CropImage(const QImage &image, QRect geometry) {
@@ -160,23 +168,28 @@ void ApplyTopFade(QImage &image, not_null<InputField*> field) {
 	return Premium::CubicBezier(0.25, 0.1, 0.25, 1., progress);
 }
 
+[[nodiscard]] float64 MixProgress(float64 progress) {
+	return Flight::tdesktop_message_sending_text_flight_mix(
+		progress,
+		kDuration,
+		kFadeDuration);
+}
+
 [[nodiscard]] int RevealHeight(
 		int height,
 		int lift,
 		int lead,
 		float64 progress) {
 	const auto rise = RiseProgress(progress);
-	if (lift <= 0) {
-		return anim::interpolate(height, 0, rise);
-	}
-	// WHY: the morph box's top closes its lead over the bubble on the fade,
-	// not on the rise, so that part of the lifted reveal follows the fade
-	// to keep the message above clear of the flying box.
-	const auto start = height - lift;
-	const auto follow = std::clamp(lead, 0, std::max(start, 0));
-	const auto fade = std::min(progress * kDuration / kFadeDuration, 1.);
-	return anim::interpolate(start - follow, 0, rise)
-		+ anim::interpolate(follow, 0, fade);
+	return Flight::tdesktop_message_sending_text_flight_reveal(
+		height,
+		lift,
+		lead,
+		rise,
+		progress,
+		kDuration,
+		kFadeDuration,
+		RoundPixel);
 }
 
 [[nodiscard]] QImage TransparentImage(QSize size) {
@@ -275,17 +288,9 @@ void ApplyTopFade(QImage &image, not_null<InputField*> field) {
 }
 
 [[nodiscard]] bool TooTallToMorph(int height) {
-	return (height > st::historyComposeFieldMaxHeight * kMorphMaxFieldHeights);
-}
-
-[[nodiscard]] MorphCut ComputeCut(int from, int till, int fallback) {
-	if (from >= till) {
-		return { .position = fallback };
-	}
-	return {
-		.position = from + (till - from) / 2,
-		.allowance = till - from,
-	};
+	return Flight::tdesktop_message_sending_text_flight_too_tall(
+		height,
+		st::historyComposeFieldMaxHeight);
 }
 
 [[nodiscard]] QRect InfoGeometry(QRect body, int width) {
@@ -318,115 +323,32 @@ void ApplyTopFade(QImage &image, not_null<InputField*> field) {
 	const auto &padding = st::msgPadding;
 	const auto infoLeft = style::RightToLeft();
 	const auto info = InfoGeometry(body, infoWidth);
-	const auto columnsLimit = info.isEmpty()
-		? (infoLeft ? (body.x() + radius) : (rect::right(body) - radius))
-		: (infoLeft ? rect::right(info) : info.x());
-	const auto columnsFrom = text.x() + std::max(
-		infoLeft ? infoWidth : 0,
-		radius - padding.left());
-	const auto columnsTill = rect::right(text) - std::max(
-		infoLeft ? 0 : infoWidth,
-		radius - padding.right());
-	const auto columns = infoLeft
-		? ComputeCut(
-			std::max(columnsFrom, columnsLimit),
-			columnsTill,
-			columnsLimit)
-		: ComputeCut(
-			columnsFrom,
-			std::min(columnsTill, columnsLimit),
-			columnsLimit - 1);
-	const auto rowsLimit = info.isEmpty()
-		? (rect::bottom(body) - radius)
-		: std::min(info.y(), rect::bottom(body) - radius);
-	const auto rows = ComputeCut(
-		text.y() + std::max(0, radius - padding.top()),
-		rowsLimit,
-		rowsLimit - 1);
-	const auto edgeRow = rows.allowance
-		? rows.position
-		: std::min(
-			std::max(body.y() + radius, text.y()),
-			rect::bottom(body) - radius - 1);
-	const auto dw = std::max(
-		source.width() - text.width(),
-		-columns.allowance);
-	const auto dh = std::max(
-		source.height() - text.height(),
-		-rows.allowance);
-	const auto width = bubble.width() + dw;
-	const auto height = bubble.height() + dh;
-	const auto sourceLeft = rightToLeft
-		? (rect::right(text) - source.width())
-		: text.x();
-	const auto fromLeft = rightToLeft
-		? (rect::right(bubble) - width)
-		: bubble.x();
+	const auto layout = Flight::tdesktop_message_sending_text_flight_morph_layout(
+		{ 0, 0, source.width(), source.height() },
+		ToRust(text),
+		ToRust(bubble),
+		ToRust(body),
+		ToRust(info),
+		infoWidth,
+		radius,
+		{ padding.left(), padding.right(), padding.top() },
+		infoLeft,
+		rightToLeft);
 	return {
-		.source = QRect(
-			QPoint(sourceLeft, rect::bottom(text) - source.height()),
-			source),
-		.from = QRect(fromLeft, rect::bottom(bubble) - height, width, height),
-		.cut = QPoint(columns.position, rows.position),
+		.source = FromRust(layout.source),
+		.from = FromRust(layout.from),
+		.cut = FromRust(layout.cut),
 		.info = info,
-		.edgeRow = edgeRow,
+		.edgeRow = layout.edgeRow,
 	};
-}
-
-[[nodiscard]] std::array<ResizeSpan, 3> ResizeSpans(
-		int size,
-		int target,
-		int cut) {
-	if (target == size) {
-		return { { { 0, size, 0, size } } };
-	} else if (target > size) {
-		const auto at = std::clamp(cut, 0, size);
-		const auto growth = target - size;
-		return { {
-			{ 0, at, 0, at },
-			{ std::min(at, size - 1), 1, at, growth },
-			{ at, size - at, at + growth, size - at },
-		} };
-	}
-	const auto crop = size - target;
-	const auto start = std::clamp(cut - crop / 2, 0, size - crop);
-	const auto kept = size - start - crop;
-	return { {
-		{ 0, start, 0, start },
-		{ start + crop, kept, start, kept },
-	} };
-}
-
-[[nodiscard]] std::array<ResizeSpan, 3> SplitSpan(
-		const ResizeSpan &span,
-		int from,
-		int till) {
-	if (span.sourceSize != span.targetSize) {
-		const auto inside = (span.source >= from) && (span.source < till);
-		return inside
-			? std::array<ResizeSpan, 3>{ { {}, span, {} } }
-			: std::array<ResizeSpan, 3>{ { span, {}, {} } };
-	}
-	const auto shift = span.target - span.source;
-	const auto part = [&](int start, int end) {
-		return ResizeSpan{ start, end - start, start + shift, end - start };
-	};
-	const auto end = span.source + span.sourceSize;
-	const auto first = std::clamp(from, span.source, end);
-	const auto last = std::clamp(till, first, end);
-	return { {
-		part(span.source, first),
-		part(first, last),
-		part(last, end),
-	} };
 }
 
 void PaintSpans(
 		QPainter &p,
 		const QImage &layer,
 		QPoint origin,
-		const ResizeSpan &column,
-		const std::array<ResizeSpan, 3> &rows) {
+		const Flight::Span &column,
+		const Flight::Span (&rows)[3]) {
 	if (!column.targetSize) {
 		return;
 	}
@@ -455,34 +377,14 @@ void PaintResized(
 		const QImage &layer,
 		const MessageSendingTextFlight::Morph &morph,
 		QRect target) {
-	const auto &source = morph.bubble;
-	const auto origin = target.topLeft();
-	const auto rowsAt = [&](int cut) {
-		return ResizeSpans(
-			source.height(),
-			target.height(),
-			cut - source.y());
-	};
-	const auto rows = rowsAt(morph.cut.y());
-	const auto columns = ResizeSpans(
-		source.width(),
-		target.width(),
-		morph.cut.x() - source.x());
-	if (target.height() <= source.height()
-		|| morph.edgeRow == morph.cut.y()) {
-		for (const auto &column : columns) {
-			PaintSpans(p, layer, origin, column, rows);
-		}
-		return;
-	}
-	const auto edgeRows = rowsAt(morph.edgeRow);
-	const auto infoFrom = morph.info.x() - source.x();
-	const auto infoTill = rect::right(morph.info) - source.x();
-	for (const auto &column : columns) {
-		const auto parts = SplitSpan(column, infoFrom, infoTill);
-		PaintSpans(p, layer, origin, parts[0], edgeRows);
-		PaintSpans(p, layer, origin, parts[1], rows);
-		PaintSpans(p, layer, origin, parts[2], edgeRows);
+	const auto plan = Flight::tdesktop_message_sending_text_flight_resize(
+		ToRust(morph.bubble),
+		ToRust(target),
+		ToRust(morph.cut),
+		ToRust(morph.info),
+		morph.edgeRow);
+	for (const auto &part : plan.parts) {
+		PaintSpans(p, layer, target.topLeft(), part.column, part.rows);
 	}
 }
 
@@ -502,9 +404,11 @@ void PaintResized(
 	const auto &font = field->st().style.font;
 	const auto hidden = field->scrollTopMax();
 	const auto top = field->scrollTop().current();
-	if (hidden > kMorphHiddenLines * font->height
-		|| top > hidden
-		|| top + font->descent < hidden
+	if (!Flight::tdesktop_message_sending_text_flight_scroll_eligible(
+			hidden,
+			top,
+			font->height,
+			font->descent)
 		|| edit->horizontalScrollBar()->value() != 0) {
 		return std::nullopt;
 	}
@@ -628,7 +532,11 @@ auto MessageSendingTextFlight::Prepare(
 		.bubbleRect = bubble,
 		.viewSize = QSize(view->width(), view->height()),
 	};
-	if (source.singleLine && (text.height() < size.height() + line / 2)) {
+	if (Flight::tdesktop_message_sending_text_flight_simple(
+			source.singleLine,
+			text.height(),
+			size.height(),
+			line)) {
 		return result;
 	} else if (TooTallToMorph(bubble.height())) {
 		return Refused();
@@ -732,13 +640,14 @@ void MessageSendingTextFlight::refresh() {
 	if (!_residual) {
 		_residual = _start - target;
 	}
-	const auto elapsed = _progress * kDuration;
-	const auto slide = std::min(elapsed / kSlideDuration, 1.);
-	const auto x = 1. - anim::easeOutQuint(1., slide);
-	const auto y = 1. - RiseProgress(_progress);
-	_position = target + QPoint(
-		int(base::SafeRound(_residual->x() * x)),
-		int(base::SafeRound(_residual->y() * y)));
+	const auto offset = Flight::tdesktop_message_sending_text_flight_offset(
+		ToRust(*_residual),
+		_progress,
+		kDuration,
+		kSlideDuration,
+		RiseProgress(_progress),
+		RoundPixel);
+	_position = target + FromRust(offset);
 	setGeometry(QRect(_position + _bounds.topLeft(), _bounds.size()));
 	update();
 	if (_progress == 1. && target == *_target) {
@@ -771,18 +680,22 @@ void MessageSendingTextFlight::refreshBounds(
 		context,
 		SkipDrawingParts::Content,
 		span);
-	if (!bubble.isEmpty()) {
-		_bounds = bubble.united(_sourceRect).united(_textRect);
-	}
+	_bounds = FromRust(Flight::tdesktop_message_sending_text_flight_refresh_bounds(
+		ToRust(bubble),
+		ToRust(_sourceRect),
+		ToRust(_textRect),
+		ToRust(_bounds)));
 }
 
 QPoint MessageSendingTextFlight::clampedTarget(int height) const {
-	const auto lowest = std::max(
-		_bandTop,
-		_bandBottom - height - st::historyPaddingBottom);
 	return QPoint(
 		_target->x(),
-		std::clamp(_target->y(), _bandTop, lowest));
+		Flight::tdesktop_message_sending_text_flight_target_y(
+			_target->y(),
+			_bandTop,
+			_bandBottom,
+			height,
+			st::historyPaddingBottom));
 }
 
 ChatPaintContext MessageSendingTextFlight::prepareContext(
@@ -800,8 +713,7 @@ void MessageSendingTextFlight::paintEvent(QPaintEvent *e) {
 	auto p = Painter(this);
 	p.translate(-_bounds.topLeft());
 
-	const auto elapsed = _progress * kDuration;
-	const auto mix = std::min(elapsed / kFadeDuration, 1.);
+	const auto mix = MixProgress(_progress);
 	const auto view = (mix > 0.) ? _toInfo.view() : nullptr;
 	if (!view || !_target) {
 		p.drawImage(_sourceRect.topLeft(), _source);
@@ -836,16 +748,12 @@ void MessageSendingTextFlight::paintMorph(
 		const ChatPaintContext &context,
 		float64 progress) const {
 	const auto &morph = *_morph;
-	const auto edge = [&](int from, int to) {
-		return anim::interpolate(from, to, progress);
-	};
-	const auto left = edge(morph.from.x(), morph.bubble.x());
-	const auto top = edge(morph.from.y(), morph.bubble.y());
-	const auto box = QRect(
-		left,
-		top,
-		edge(rect::right(morph.from), rect::right(morph.bubble)) - left,
-		edge(rect::bottom(morph.from), rect::bottom(morph.bubble)) - top);
+	const auto box = FromRust(
+		Flight::tdesktop_message_sending_text_flight_box(
+			ToRust(morph.from),
+			ToRust(morph.bubble),
+			progress,
+			RoundPixel));
 	p.setOpacity(progress);
 	PaintResized(
 		p,
