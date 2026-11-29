@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "media/audio/media_audio_track.h"
 
+#include "media/audio/media_audio_track_rust.h"
+
 #include "core/application.h"
 #include "core/core_settings.h"
 #include "core/file_location.h"
@@ -23,6 +25,19 @@ namespace {
 constexpr auto kMaxFileSize = 10 * 1024 * 1024;
 constexpr auto kDetachDeviceTimeout = crl::time(500); // destroy the audio device after 500ms of silence
 constexpr auto kTrackUpdateTimeout = crl::time(100);
+
+struct PeakOutput {
+	std::vector<uint16> &peaks;
+	uint16 &minimum;
+	uint16 &maximum;
+};
+
+extern "C" void AppendTrackPeak(void *context, std::uint16_t peak) {
+	const auto &output = *static_cast<PeakOutput*>(context);
+	output.peaks.push_back(peak);
+	accumulate_max(output.maximum, peak);
+	accumulate_min(output.minimum, peak);
+}
 
 ALuint CreateSource() {
 	auto source = ALuint(0);
@@ -63,21 +78,17 @@ void Track::fillFromData(bytes::vector &&data) {
 	const auto samplesCount = (loader.duration() * loader.samplesFrequency()) / 1000;
 	const auto peaksCount = _peakEachPosition ? (samplesCount / _peakEachPosition) : 0;
 	_peaks.reserve(peaksCount);
-	auto peakValue = uint16(0);
-	auto peakSamples = 0;
-	auto peakEachSample = (format == AL_FORMAT_STEREO8 || format == AL_FORMAT_STEREO16) ? (_peakEachPosition * 2) : _peakEachPosition;
 	_peakValueMin = 0x7FFF;
 	_peakValueMax = 0;
-	auto peakCallback = [this, &peakValue, &peakSamples, peakEachSample](uint16 sample) {
-		accumulate_max(peakValue, sample);
-		if (++peakSamples >= peakEachSample) {
-			peakSamples -= peakEachSample;
-			_peaks.push_back(peakValue);
-			accumulate_max(_peakValueMax, peakValue);
-			accumulate_min(_peakValueMin, peakValue);
-			peakValue = 0;
-		}
-	};
+	auto peakOutput = PeakOutput{ _peaks, _peakValueMin, _peakValueMax };
+	auto peakState = TrackRust::PeakState{};
+	const auto stereo = (format == AL_FORMAT_STEREO8)
+		|| (format == AL_FORMAT_STEREO16);
+	const auto eightBit = (format == AL_FORMAT_MONO8)
+		|| (format == AL_FORMAT_STEREO8);
+	const auto sixteenBit = (format == AL_FORMAT_MONO16)
+		|| (format == AL_FORMAT_STEREO16);
+	const auto peakEachSample = stereo ? (_peakEachPosition * 2) : _peakEachPosition;
 	do {
 		using Error = AudioPlayerLoader::ReadError;
 		const auto result = loader.readMore();
@@ -96,12 +107,15 @@ void Track::fillFromData(bytes::vector &&data) {
 		Assert(!sampleBytes.empty());
 		_samplesCount += sampleBytes.size() / loader.sampleSize();
 		_samples.insert(_samples.end(), sampleBytes.data(), sampleBytes.data() + sampleBytes.size());
-		if (peaksCount) {
-			if (format == AL_FORMAT_MONO8 || format == AL_FORMAT_STEREO8) {
-				Media::Audio::IterateSamples<uchar>(sampleBytes, peakCallback);
-			} else if (format == AL_FORMAT_MONO16 || format == AL_FORMAT_STEREO16) {
-				Media::Audio::IterateSamples<int16>(sampleBytes, peakCallback);
-			}
+		if (peaksCount && (eightBit || sixteenBit)) {
+			TrackRust::tdesktop_audio_track_push_peaks(
+				&peakState,
+				sampleBytes.data(),
+				sampleBytes.size(),
+				sixteenBit,
+				peakEachSample,
+				&peakOutput,
+				AppendTrackPeak);
 		}
 	} while (true);
 
@@ -144,7 +158,10 @@ void Track::fillFromFile(const QString &filePath) {
 
 void Track::playWithLooping(bool looping, float64 volumeOverride) {
 	_active = true;
-	if (failed() || _samples.empty()) {
+	const auto canPlay = TrackRust::tdesktop_audio_track_can_play(
+		failed(),
+		_samples.empty());
+	if (!canPlay) {
 		finish();
 		return;
 	}
@@ -155,7 +172,7 @@ void Track::playWithLooping(bool looping, float64 volumeOverride) {
 	alSourcef(
 		_alSource,
 		AL_GAIN,
-		(volumeOverride > 0)
+		TrackRust::tdesktop_audio_track_use_volume_override(volumeOverride)
 			? volumeOverride
 			: float64(Core::App().settings().notificationsVolume()) / 100.);
 	alSourcePlay(_alSource);
@@ -191,7 +208,11 @@ void Track::ensureSourceCreated() {
 }
 
 void Track::updateState() {
-	if (!isActive() || !alIsSource(_alSource)) {
+	const auto active = isActive();
+	const auto action = TrackRust::tdesktop_audio_track_source_action(
+		active,
+		active && alIsSource(_alSource));
+	if (action != TrackRust::SourceAction::Update) {
 		return;
 	}
 
@@ -208,16 +229,18 @@ void Track::updateState() {
 }
 
 float64 Track::getPeakValue(crl::time when) const {
-	if (!isActive() || !_samplesCount || _peaks.empty() || _peakValueMin == _peakValueMax) {
-		return 0.;
-	}
-	auto sampleIndex = (_alPosition + ((when - _stateUpdatedAt) * _sampleRate / 1000));
-	while (sampleIndex < 0) {
-		sampleIndex += _samplesCount;
-	}
-	sampleIndex = sampleIndex % _samplesCount;
-	auto peakIndex = (sampleIndex / _peakEachPosition) % _peaks.size();
-	return (_peaks[peakIndex] - _peakValueMin) / float64(_peakValueMax - _peakValueMin);
+	return TrackRust::tdesktop_audio_track_peak_at(
+		isActive(),
+		_peaks.data(),
+		_peaks.size(),
+		_peakValueMin,
+		_peakValueMax,
+		_samplesCount,
+		_peakEachPosition,
+		_alPosition,
+		when,
+		_stateUpdatedAt,
+		_sampleRate);
 }
 
 void Track::detachFromDevice() {
@@ -233,7 +256,11 @@ void Track::detachFromDevice() {
 }
 
 void Track::reattachToDevice() {
-	if (!isActive() || alIsSource(_alSource)) {
+	const auto active = isActive();
+	const auto action = TrackRust::tdesktop_audio_track_source_action(
+		active,
+		active && alIsSource(_alSource));
+	if (action != TrackRust::SourceAction::Reattach) {
 		return;
 	}
 	ensureSourceCreated();
