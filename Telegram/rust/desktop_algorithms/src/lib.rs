@@ -124,6 +124,7 @@ mod message_slices;
 mod message_views;
 mod mosaic_layout;
 mod notify_settings;
+mod outline_segments;
 mod peer_colors;
 mod peer_search;
 mod pip_playback_controls;
