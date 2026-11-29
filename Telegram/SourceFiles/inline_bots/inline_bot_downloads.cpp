@@ -7,6 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "inline_bots/inline_bot_downloads.h"
 
+#include "inline_bots/inline_bot_downloads_rust.h"
 #include "inline_bots/inline_bot_storage_rust.h"
 
 #include "base/weak_qptr.h"
@@ -28,6 +29,13 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "base/call_delayed.h"
 
 namespace InlineBots {
+namespace {
+
+static_assert(int(DownloadsAction::Open) == 0);
+static_assert(int(DownloadsAction::Retry) == 1);
+static_assert(int(DownloadsAction::Cancel) == 2);
+
+} // namespace
 
 Downloads::Downloads(not_null<Main::Session*> session)
 : _session(session) {
@@ -57,8 +65,10 @@ void Downloads::load(
 		PeerId botId,
 		DownloadId id,
 		DownloadsEntry &entry) {
-	entry.loading = 1;
-	entry.failed = 0;
+	const auto transition = Rust::tdesktop_inline_download_transition(
+		Rust::DownloadEvent::Start, 0, 0);
+	entry.loading = transition.loading;
+	entry.failed = transition.failed;
 
 	auto &loader = _loaders[id];
 	Assert(!loader.loader);
@@ -99,10 +109,12 @@ void Downloads::progress(PeerId botId, DownloadId id) {
 		&DownloadsEntry::id);
 	Assert(j != end(list));
 
-	if (total < 0 || ready > total) {
+	const auto transition = Rust::tdesktop_inline_download_transition(
+		Rust::DownloadEvent::Progress, total, ready);
+	if (transition.effect == Rust::DownloadEffect::Fail) {
 		fail(botId, id);
 		return;
-	} else if (ready == total) {
+	} else if (transition.effect == Rust::DownloadEffect::Wait) {
 		// Wait for 'done' signal.
 		return;
 	}
@@ -125,10 +137,14 @@ void Downloads::fail(PeerId botId, DownloadId id, bool cancel) {
 		id,
 		&DownloadsEntry::id);
 	Assert(k != end(list));
-	k->loading = 0;
-	k->failed = 1;
+	const auto transition = Rust::tdesktop_inline_download_transition(
+		cancel ? Rust::DownloadEvent::Cancel : Rust::DownloadEvent::Fail,
+		0,
+		0);
+	k->loading = transition.loading;
+	k->failed = transition.failed;
 
-	if (cancel) {
+	if (transition.effect == Rust::DownloadEffect::Remove) {
 		auto copy = *k;
 		list.erase(k);
 		applyProgress(botId, copy, 0, 0);
@@ -143,7 +159,9 @@ void Downloads::done(PeerId botId, DownloadId id) {
 		return;
 	}
 	const auto total = i->second.loader->fullSize();
-	if (total <= 0) {
+	const auto transition = Rust::tdesktop_inline_download_transition(
+		Rust::DownloadEvent::Done, total, total);
+	if (transition.effect == Rust::DownloadEffect::Fail) {
 		fail(botId, id);
 		return;
 	}
@@ -155,7 +173,7 @@ void Downloads::done(PeerId botId, DownloadId id) {
 		id,
 		&DownloadsEntry::id);
 	Assert(j != end(list));
-	j->loading = 0;
+	j->loading = transition.loading;
 
 	applyProgress(botId, id, total, total);
 }
@@ -209,8 +227,9 @@ void Downloads::action(
 		not_null<UserData*> bot,
 		DownloadId id,
 		DownloadsAction type) {
-	switch (type) {
-	case DownloadsAction::Open: {
+	switch (Rust::tdesktop_inline_download_action(int(type))) {
+	case Rust::DownloadAction::Ignore: return;
+	case Rust::DownloadAction::Open: {
 		const auto i = ranges::find(
 			_lists[bot->id].list,
 			id,
@@ -220,7 +239,7 @@ void Downloads::action(
 		}
 		File::ShowInFolder(i->path);
 	} break;
-	case DownloadsAction::Cancel: {
+	case Rust::DownloadAction::Cancel: {
 		const auto i = _loaders.find(id);
 		if (i == end(_loaders)) {
 			return;
@@ -228,7 +247,7 @@ void Downloads::action(
 		const auto botId = i->second.botId;
 		fail(botId, id, true);
 	} break;
-	case DownloadsAction::Retry: {
+	case Rust::DownloadAction::Retry: {
 		const auto i = ranges::find(
 			_lists[bot->id].list,
 			id,

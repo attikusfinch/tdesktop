@@ -68,6 +68,7 @@ mod group_members_row;
 mod history_emoji_effects;
 mod image_locations;
 mod inline_bot_attach;
+mod inline_bot_downloads;
 mod inline_bot_layout;
 mod inline_bot_panel;
 mod inline_bot_result;
