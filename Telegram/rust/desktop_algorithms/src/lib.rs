@@ -22,6 +22,7 @@ mod compose_stash;
 mod country_phones;
 mod dialogs_main;
 mod dialogs_pinned;
+mod download_sessions;
 mod downloads_history;
 mod drafts;
 mod editor_crop;
