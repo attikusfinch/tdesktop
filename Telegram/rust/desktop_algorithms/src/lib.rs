@@ -177,6 +177,7 @@ mod storage_media_prepare;
 mod storage_peer_codec;
 mod storage_user_photos;
 mod stories;
+mod story_media_post;
 mod streamed_file_download;
 mod streaming_audio_track;
 mod streaming_cache;
