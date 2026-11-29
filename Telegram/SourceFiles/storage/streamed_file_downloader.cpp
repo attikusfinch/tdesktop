@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "storage/streamed_file_downloader.h"
 
+#include "storage/streamed_file_downloader_rust.h"
+
 #include "media/streaming/media_streaming_loader.h"
 #include "media/streaming/media_streaming_reader.h"
 
@@ -14,9 +16,9 @@ namespace Storage {
 namespace {
 
 using namespace Media::Streaming;
+using namespace StreamedFileDownloadRust;
 
 constexpr auto kPartSize = Loader::kPartSize;
-constexpr auto kRequestPartsCount = 32;
 
 } // namespace
 
@@ -53,9 +55,7 @@ StreamedFileDownloader::StreamedFileDownloader(
 , _cacheKey(cacheKey)
 , _fileLocationKey(fileLocationKey)
 , _reader(std::move(reader))
-, _partsCount((size + kPartSize - 1) / kPartSize) {
-	_partIsSaved.resize(_partsCount, false);
-
+, _state(tg_streamed_file_download_new(size, kPartSize)) {
 	_reader->partsForDownloader(
 	) | rpl::on_next([=](const LoadedPart &part) {
 		if (part.offset == LoadedPart::kFailedOffset) {
@@ -82,38 +82,28 @@ Data::FileOrigin StreamedFileDownloader::fileOrigin() const {
 	return _origin;
 }
 
-void StreamedFileDownloader::requestParts() {
-	while (!_finished
-		&& _nextPartIndex < _partsCount
-		&& _partsRequested < kRequestPartsCount) {
-		requestPart();
-	}
-	_reader->continueDownloaderFromMainThread();
+void StreamedFileDownloader::StateDeleter::operator()(
+		StreamedFileDownloadRust::State *state) const {
+	tg_streamed_file_download_drop(state);
 }
 
-void StreamedFileDownloader::requestPart() {
-	Expects(!_finished);
-
-	const auto index = std::find(
-		begin(_partIsSaved) + _nextPartIndex,
-		end(_partIsSaved),
-		false
-	) - begin(_partIsSaved);
-	if (index == _partsCount) {
-		_nextPartIndex = _partsCount;
-		return;
+void StreamedFileDownloader::requestParts() {
+	while (!_finished) {
+		const auto offset = tg_streamed_file_download_next_offset(_state.get());
+		if (offset < 0) {
+			break;
+		}
+		_reader->loadForDownloader(this, offset);
+		tg_streamed_file_download_requested(_state.get());
 	}
-	_nextPartIndex = index + 1;
-	_reader->loadForDownloader(this, index * kPartSize);
-	++_partsRequested;
+	_reader->continueDownloaderFromMainThread();
 }
 
 QByteArray StreamedFileDownloader::readLoadedPart(int64 offset) {
 	Expects(offset >= 0 && offset < _fullSize);
 	Expects(!(offset % kPartSize));
 
-	const auto index = (offset / kPartSize);
-	return _partIsSaved[index]
+	return tg_streamed_file_download_is_saved(_state.get(), offset)
 		? readLoadedPartBack(offset, kPartSize)
 		: QByteArray();
 }
@@ -127,8 +117,7 @@ std::optional<MediaKey> StreamedFileDownloader::fileLocationKey() const {
 }
 
 void StreamedFileDownloader::cancelHook() {
-	_partsRequested = 0;
-	_nextPartIndex = 0;
+	tg_streamed_file_download_cancel(_state.get());
 
 	_reader->cancelForDownloader(this);
 }
@@ -146,22 +135,14 @@ void StreamedFileDownloader::savePart(const LoadedPart &part) {
 	}
 
 	const auto offset = part.offset;
-	const auto index = offset / kPartSize;
-	Assert(index >= 0 && index < _partsCount);
-	if (_partIsSaved[index]) {
+	if (!tg_streamed_file_download_mark_saved(_state.get(), offset)) {
 		return;
-	}
-	_partIsSaved[index] = true;
-	++_partsSaved;
-
-	if (index < _nextPartIndex) {
-		--_partsRequested;
 	}
 	if (!writeResultPart(offset, bytes::make_span(part.bytes))) {
 		return;
 	}
 	_reader->doneForDownloader(offset);
-	if (_partsSaved == _partsCount) {
+	if (tg_streamed_file_download_complete(_state.get())) {
 		finalizeResult();
 	} else {
 		requestParts();

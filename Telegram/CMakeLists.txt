@@ -1815,6 +1815,7 @@ PRIVATE
     media/streaming/media_streaming_utility.h
     media/streaming/media_streaming_video_track.cpp
     media/streaming/media_streaming_video_track.h
+    media/streaming/media_streaming_video_track_rust.h
     media/streaming/media_streaming_native_frame_mac.h
     media/media_video_frames.cpp
     media/media_video_frames.h
@@ -2255,6 +2256,7 @@ PRIVATE
     storage/storage_user_photos.h
     storage/streamed_file_downloader.cpp
     storage/streamed_file_downloader.h
+    storage/streamed_file_downloader_rust.h
     support/support_autocomplete.cpp
     support/support_autocomplete.h
     support/support_common.cpp
