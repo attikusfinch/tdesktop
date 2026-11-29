@@ -7,9 +7,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "editor/photo_editor_controls.h"
 
+#include "editor/photo_editor_controls_rust.h"
+
 #include "editor/controllers/controllers.h"
 #include "editor/audio_track_timeline.h"
 #include "editor/editor_keys_legend.h"
+#include "editor/scene/scene_media_rust.h"
 #include "editor/video_item_timeline.h"
 #include "lang/lang_keys.h"
 #include "lottie/lottie_icon.h"
@@ -36,6 +39,17 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 namespace Editor {
 namespace {
+
+using namespace PhotoControlsRust;
+
+using Mode = PhotoEditorMode::Mode;
+static_assert(int(Mode::Transform) == 0);
+static_assert(int(Mode::Paint) == 1);
+static_assert(int(Mode::Out) == 2);
+
+[[nodiscard]] bool TimelineShown(bool video, const bool &audio) {
+	return tdesktop_editor_photo_controls_timeline_shown(video, !video && audio);
+}
 
 [[nodiscard]] bool AnyModifierPressed() {
 	return QGuiApplication::keyboardModifiers()
@@ -501,16 +515,20 @@ public:
 	}
 
 	void setActive(bool active, anim::type animated) {
-		if (_active == active) {
+		if (!SceneMediaRust::tdesktop_editor_scene_change_duration_link(
+				_active,
+				active)) {
 			return;
 		}
 		_active = active;
-		const auto last = _icon->framesCount() - 1;
+		const auto frames = tdesktop_editor_photo_controls_shortest_frames(
+			active,
+			_icon->framesCount());
 		const auto repaint = [=] { update(); };
 		if (animated == anim::type::instant) {
-			_icon->jumpTo(active ? last : 0, repaint);
+			_icon->jumpTo(frames.to, repaint);
 		} else {
-			_icon->animate(repaint, active ? 0 : last, active ? last : 0);
+			_icon->animate(repaint, frames.from, frames.to);
 		}
 	}
 	QString tooltipText() const override {
@@ -773,7 +791,7 @@ PhotoEditorControls::PhotoEditorControls(
 	return KeysLegendContext{
 		.mode = _mode.current().mode,
 		.fixedCrop = _fixedCrop,
-		.timeline = _videoTimelineShown || _audioTimelineShown,
+		.timeline = TimelineShown(_videoTimelineShown, _audioTimelineShown),
 		.canvasMode = _canvasMode,
 		.storyPhoto = _storyPhoto,
 	};
@@ -840,7 +858,10 @@ PhotoEditorControls::PhotoEditorControls(
 
 		_keysLegend->moveToLeft(st::photoEditorKeysButtonLeft, buttonsTop);
 		_keysLegend->setVisible(
-			current->x() >= _keysLegend->x() + _keysLegend->width());
+			tdesktop_editor_photo_controls_legend_fits(
+				current->x(),
+				_keysLegend->x(),
+				_keysLegend->width()));
 
 		if (_about) {
 			const auto &margin = st::photoEditorAboutMargin;
@@ -855,13 +876,16 @@ PhotoEditorControls::PhotoEditorControls(
 
 	_mode.changes(
 	) | rpl::on_next([=](const PhotoEditorMode &mode) {
-		if (mode.mode == PhotoEditorMode::Mode::Out) {
+		if (!tdesktop_editor_photo_controls_mode_shows_bar(int(mode.mode))) {
 			return;
 		}
-		const auto animated = (_paintBottomButtons->isVisible()
-				== _transformButtons->isVisible())
-			? anim::type::instant
-			: anim::type::normal;
+		const auto paintVisible = _paintBottomButtons->isVisible();
+		const auto transformVisible = _transformButtons->isVisible();
+		const auto animated = tdesktop_editor_photo_controls_animate_bar(
+			paintVisible,
+			transformVisible)
+			? anim::type::normal
+			: anim::type::instant;
 		showAnimated(mode.mode, animated);
 	}, lifetime());
 
@@ -904,17 +928,18 @@ PhotoEditorControls::PhotoEditorControls(
 		_redoButton->clicks() | rpl::map_to(Undo::Redo),
 		_keyPresses.events(
 		) | rpl::filter([=](not_null<QKeyEvent*> e) {
-			using Mode = PhotoEditorMode::Mode;
 			return (e->matches(QKeySequence::Undo)
 					&& !_undoButton->isHidden()
 					&& !_undoButton->testAttribute(
 						Qt::WA_TransparentForMouseEvents)
-					&& (_mode.current().mode == Mode::Paint))
+					&& tdesktop_editor_photo_controls_history_mode(
+						int(_mode.current().mode)))
 				|| (e->matches(QKeySequence::Redo)
 					&& !_redoButton->isHidden()
 					&& !_redoButton->testAttribute(
 						Qt::WA_TransparentForMouseEvents)
-					&& (_mode.current().mode == Mode::Paint));
+					&& tdesktop_editor_photo_controls_history_mode(
+						int(_mode.current().mode)));
 		}) | rpl::map([=](not_null<QKeyEvent*> e) {
 			return e->matches(QKeySequence::Undo) ? Undo::Undo : Undo::Redo;
 		})));
@@ -1232,7 +1257,8 @@ rpl::producer<> PhotoEditorControls::doneRequests() const {
 		) | rpl::filter([=](not_null<QKeyEvent*> e) {
 			const auto key = e->key();
 			return ((key == Qt::Key_Enter) || (key == Qt::Key_Return))
-				&& !_toggledBarAnimation.animating();
+				&& tdesktop_editor_photo_controls_accept_action_key(
+					_toggledBarAnimation.animating());
 		}) | rpl::to_empty);
 }
 
@@ -1244,7 +1270,8 @@ rpl::producer<> PhotoEditorControls::cancelRequests() const {
 	) | rpl::filter([=](not_null<QKeyEvent*> e) {
 		const auto key = e->key();
 		return (key == Qt::Key_Escape)
-			&& !_toggledBarAnimation.animating();
+			&& tdesktop_editor_photo_controls_accept_action_key(
+				_toggledBarAnimation.animating());
 	}) | rpl::to_empty);
 }
 
@@ -1278,11 +1305,10 @@ int PhotoEditorControls::bottomButtonsTop() const {
 void PhotoEditorControls::showAnimated(
 		PhotoEditorMode::Mode mode,
 		anim::type animated) {
-	using Mode = PhotoEditorMode::Mode;
-
 	const auto duration = st::photoEditorBarAnimationDuration;
 
-	const auto isTransform = (mode == Mode::Transform);
+	const auto isTransform = tdesktop_editor_photo_controls_transform_bar(
+		int(mode));
 	if (_about) {
 		_about->toggle(isTransform, animated);
 	}
@@ -1320,13 +1346,16 @@ void PhotoEditorControls::showAnimated(
 	};
 
 	auto animationCallback = [=](float64 value) {
-		if (shouldVisibleBar == visibleBar) {
+		const auto step = tdesktop_editor_photo_controls_bar_step(
+			shouldVisibleBar == visibleBar,
+			value);
+		if (step == BarStep::ShowTarget) {
 			showShouldVisibleBar();
 			return;
 		}
 		visibleBar->moveToLeft(buttonsLeft, computeTop(value));
 
-		if (value == 1.) {
+		if (step == BarStep::SwapBars) {
 			shouldVisibleBar->show();
 			shouldVisibleBar->moveToLeft(buttonsLeft, computeTop(1.));
 			visibleBar->hide();
@@ -1353,7 +1382,9 @@ void PhotoEditorControls::updateInputMask() {
 	const auto add = [&](not_null<const QWidget*> widget) {
 		if (!widget->isHidden()) {
 			const auto geometry = widget->geometry() & visibleRect;
-			if (!geometry.isEmpty()) {
+			if (tdesktop_editor_photo_controls_mask_rect(
+					geometry.width(),
+					geometry.height())) {
 				region += geometry;
 			}
 		}
@@ -1362,11 +1393,8 @@ void PhotoEditorControls::updateInputMask() {
 	add(_paintBottomButtons);
 	add(_paintTopButtons);
 	add(_keysLegend);
-	if (_about && !_about->isHidden()) {
-		const auto geometry = _about->geometry() & visibleRect;
-		if (!geometry.isEmpty()) {
-			region += geometry;
-		}
+	if (_about) {
+		add(_about.get());
 	}
 	if (region.isEmpty()) {
 		clearMask();
@@ -1465,12 +1493,12 @@ rpl::producer<> PhotoEditorControls::audioRemoveRequests() const {
 
 void PhotoEditorControls::updateTrimShortest() {
 	const auto shown = _trimShortestAvailable
-		&& (_videoTimelineShown || _audioTimelineShown);
+		&& TimelineShown(_videoTimelineShown, _audioTimelineShown);
 	if (shown == _trimShortest->toggled()) {
 		return;
 	}
 	_trimShortest->toggle(shown, anim::type::normal);
-	if (shown || _videoTimelineShown || _audioTimelineShown) {
+	if (shown || TimelineShown(_videoTimelineShown, _audioTimelineShown)) {
 		updateTimelinesGeometry();
 	}
 }
@@ -1484,25 +1512,25 @@ void PhotoEditorControls::updateTimelineGeometry(
 		not_null<Ui::RpWidget*> timeline) {
 	const auto bar = _paintTopButtons->geometry();
 	const auto skip = st::photoEditorTimelineSkip;
-	const auto left = _undoButton->width() + skip;
-	const auto trimShortest = _trimShortest->toggled()
-		? (_trimShortest->width() + skip)
-		: 0;
-	const auto width = bar.width()
-		- left
-		- trimShortest
-		- _redoButton->width()
-		- skip;
-	timeline->resizeToWidth(std::max(width, 1));
-	timeline->moveToLeft(bar.x() + left, bar.y());
-	_trimShortest->moveToLeft(
-		bar.x() + left + std::max(width, 1) + skip,
-		bar.y());
+	const auto undoWidth = _undoButton->width();
+	const auto shortestShown = _trimShortest->toggled();
+	const auto shortestWidth = shortestShown ? _trimShortest->width() : 0;
+	const auto layout = tdesktop_editor_photo_controls_timeline_layout(
+		bar.x(),
+		bar.width(),
+		skip,
+		undoWidth,
+		shortestShown,
+		shortestWidth,
+		_redoButton->width());
+	timeline->resizeToWidth(layout.width);
+	timeline->moveToLeft(layout.left, bar.y());
+	_trimShortest->moveToLeft(layout.shortestLeft, bar.y());
 }
 
 bool PhotoEditorControls::handleKeyPress(not_null<QKeyEvent*> e) const {
 	if ((e->key() == Qt::Key_Question) || (e->text() == u"?"_q)) {
-		if (!e->isAutoRepeat()) {
+		if (tdesktop_editor_photo_controls_toggle_legend(e->isAutoRepeat())) {
 			_keysLegend->toggle();
 		}
 		return true;

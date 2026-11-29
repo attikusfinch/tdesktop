@@ -1070,6 +1070,7 @@ PRIVATE
     editor/photo_editor_content_rust.h
     editor/photo_editor_controls.cpp
     editor/photo_editor_controls.h
+    editor/photo_editor_controls_rust.h
     editor/photo_editor_layer_widget.cpp
     editor/photo_editor_layer_widget.h
     editor/scene/scene_draft.cpp
@@ -2624,6 +2625,7 @@ PRIVATE
     ui/image/image_location_factory.h
     ui/image/image_opaque_bounds.cpp
     ui/image/image_opaque_bounds.h
+    ui/image/image_opaque_bounds_rust.h
     ui/text/format_song_document_name.cpp
     ui/text/format_song_document_name.h
     ui/widgets/expandable_peer_list.cpp
