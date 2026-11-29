@@ -19,6 +19,7 @@ mod chat_theme_background;
 mod chat_theme_picker;
 mod chat_theme_readability;
 mod clip_reader;
+mod clip_streaming_support;
 mod cloud_themes;
 mod compose_stash;
 mod country_phones;
