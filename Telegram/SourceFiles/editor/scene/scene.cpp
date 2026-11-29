@@ -12,6 +12,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "editor/scene/scene_item_line.h"
 #include "editor/scene/scene_item_shape.h"
 #include "editor/scene/scene_item_text.h"
+#include "editor/scene/scene_media_rust.h"
 #include "editor/scene/scene_text_editing.h"
 #include "editor/video/video_clip.h"
 #include "editor/photo_editor_common.h"
@@ -443,14 +444,16 @@ Scene::Scene(const QRectF &rect)
 void Scene::refreshVideoClipSelection() {
 	const auto selected = selectedItems();
 	auto clip = std::shared_ptr<VideoClip>();
-	if (selected.size() == 1) {
+	if (SceneMediaRust::tdesktop_editor_scene_single_selection(
+			selected.size())) {
 		if (const auto item = itemShared(selected.front())) {
 			if (const auto raw = item->videoClip()) {
 				clip = std::shared_ptr<VideoClip>(item, raw);
 			}
 		}
 	}
-	if (clip.get() == _selectedVideoClip) {
+	if (!SceneMediaRust::tdesktop_editor_scene_media_changed(
+			clip.get(), _selectedVideoClip)) {
 		return;
 	}
 	_selectedVideoClip = clip.get();
@@ -1016,7 +1019,8 @@ void Scene::updateVideoClipsSound() {
 	const auto apply = [&](bool enabled) {
 		for (const auto &item : _items) {
 			const auto clip = item->videoClip();
-			if (clip && ((clip == _selectedVideoClip) == enabled)) {
+			if (SceneMediaRust::tdesktop_editor_scene_apply_sound(
+					clip, _selectedVideoClip, enabled)) {
 				clip->setSoundEnabled(enabled);
 			}
 		}
@@ -1026,13 +1030,14 @@ void Scene::updateVideoClipsSound() {
 }
 
 bool Scene::hasSoundResult() const {
-	if (_audio && (_audio->volume > 0.)) {
+	if (SceneMediaRust::tdesktop_editor_scene_audio_sounding(
+			_audio != nullptr, _audio ? _audio->volume : 0.)) {
 		return true;
 	}
 	for (const auto &item : _items) {
 		const auto clip = item->videoClip();
-		if (clip
-			&& item->isNormalStatus()
+		if (SceneMediaRust::tdesktop_editor_scene_eligible_clip(
+				clip != nullptr, clip && item->isNormalStatus())
 			&& clip->animated()
 			&& clip->sounding()) {
 			return true;
@@ -1050,10 +1055,12 @@ void Scene::releaseAnimations() {
 }
 
 void Scene::setAudio(std::shared_ptr<AudioTrack> audio) {
-	if (audio && audio->empty()) {
+	if (SceneMediaRust::tdesktop_editor_scene_discard_audio(
+			audio != nullptr, audio && audio->empty())) {
 		audio = nullptr;
 	}
-	if (_audio == audio) {
+	if (!SceneMediaRust::tdesktop_editor_scene_media_changed(
+			_audio.get(), audio.get())) {
 		return;
 	}
 	_audio = std::move(audio);
@@ -1073,9 +1080,8 @@ rpl::producer<> Scene::audioChanges() const {
 }
 
 void Scene::setAudioSelected(bool selected) {
-	if (selected && !_audio) {
-		return;
-	} else if (_audioSelected == selected) {
+	if (!SceneMediaRust::tdesktop_editor_scene_change_audio_selection(
+			selected, _audio != nullptr, _audioSelected)) {
 		return;
 	}
 	if (selected) {
@@ -1101,7 +1107,9 @@ bool Scene::canEqualizeDurations() const {
 		return false;
 	}
 	for (const auto &item : _items) {
-		if (item->isNormalStatus() && item->videoClip()) {
+		const auto normal = item->isNormalStatus();
+		if (SceneMediaRust::tdesktop_editor_scene_eligible_clip(
+				normal && item->videoClip(), normal)) {
 			return true;
 		}
 	}
@@ -1115,10 +1123,8 @@ void Scene::equalizeDurations() {
 			? item->videoClip()
 			: nullptr;
 		if (clip) {
-			const auto loop = clip->loopDuration();
-			if (loop > 0 && (!shortest || loop < shortest)) {
-				shortest = loop;
-			}
+			shortest = SceneMediaRust::tdesktop_editor_scene_shortest_loop(
+				shortest, clip->loopDuration());
 		}
 	}
 	matchDurations(shortest);
@@ -1128,27 +1134,32 @@ void Scene::matchDurations(crl::time duration) {
 	auto clips = std::vector<VideoClip*>();
 	auto shortest = duration;
 	if (_audio) {
-		shortest = std::min(shortest, _audio->duration - _audio->from);
+		shortest = SceneMediaRust::tdesktop_editor_scene_limit_duration(
+			shortest, _audio->duration, _audio->from);
 	}
 	for (const auto &item : _items) {
 		const auto clip = item->isNormalStatus()
 			? item->videoClip()
 			: nullptr;
 		const auto full = clip ? clip->duration() : crl::time(0);
-		if (full > 0) {
-			shortest = std::min(shortest, full - clip->trim().from);
+		if (SceneMediaRust::tdesktop_editor_scene_positive_duration(full)) {
+			shortest = SceneMediaRust::tdesktop_editor_scene_limit_duration(
+				shortest, full, clip->trim().from);
 			clips.push_back(clip);
 		}
 	}
-	if (shortest <= 0) {
+	if (!SceneMediaRust::tdesktop_editor_scene_positive_duration(shortest)) {
 		return;
 	}
 	for (const auto clip : clips) {
 		const auto from = clip->trim().from;
-		clip->setTrim({ from, from + shortest });
+		const auto till = SceneMediaRust::tdesktop_editor_scene_trim_end(
+			from, shortest);
+		clip->setTrim({ from, till });
 	}
 	if (_audio) {
-		_audio->till = _audio->from + shortest;
+		_audio->till = SceneMediaRust::tdesktop_editor_scene_trim_end(
+			_audio->from, shortest);
 	}
 }
 
@@ -1157,7 +1168,8 @@ bool Scene::durationsLinked() const {
 }
 
 void Scene::setDurationsLinked(bool linked) {
-	if (_durationsLinked == linked) {
+	if (!SceneMediaRust::tdesktop_editor_scene_change_duration_link(
+			_durationsLinked, linked)) {
 		return;
 	}
 	_durationsLinked = linked;
@@ -1171,7 +1183,9 @@ rpl::producer<> Scene::durationsLinkChanges() const {
 }
 
 void Scene::checkDurationsLink() {
-	if (_durationsLinked && !canEqualizeDurations()) {
+	const auto linked = _durationsLinked;
+	if (SceneMediaRust::tdesktop_editor_scene_unlink_durations(
+			linked, linked && canEqualizeDurations())) {
 		_durationsLinked = false;
 	} else if (_durationsLinked) {
 		equalizeDurations();

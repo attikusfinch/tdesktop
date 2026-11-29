@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "editor/scene/scene_item_message.h"
 
+#include "editor/scene/scene_item_message_rust.h"
+
 #include "data/data_document.h"
 #include "editor/scene/scene.h"
 #include "editor/video/video_segment_player.h"
@@ -18,7 +20,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/effects/radial_animation.h"
 #include "ui/widgets/popup_menu.h"
 #include "ui/painter.h"
-#include "ui/rect.h"
 #include "window/themes/window_theme.h"
 
 #include "styles/style_chat.h"
@@ -27,42 +28,23 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <QtCore/QCoreApplication>
 #include <QGraphicsSceneMouseEvent>
 
+#include <cmath>
+
 namespace Editor {
 namespace {
 
-constexpr auto kMaxRatio = 8;
-constexpr auto kPlaybackFrameSide = 1024;
+using namespace ItemMessageRust;
 
 [[nodiscard]] bool OnMainThread() {
 	return QThread::currentThread() == QCoreApplication::instance()->thread();
 }
 
-[[nodiscard]] int RatioFor(float64 width, int logicalWidth) {
-	return std::clamp(int(std::ceil(width / logicalWidth)), 1, kMaxRatio);
+[[nodiscard]] Rect ToRust(QRect rect) {
+	return { rect.x(), rect.y(), rect.width(), rect.height() };
 }
 
-[[nodiscard]] QRect CoverRect(QRect hole, QSize video) {
-	if (video.isEmpty() || hole.isEmpty()) {
-		return hole;
-	}
-	const auto scale = std::max(
-		hole.width() / float64(video.width()),
-		hole.height() / float64(video.height()));
-	const auto size = QSize(
-		int(std::ceil(video.width() * scale)),
-		int(std::ceil(video.height() * scale)));
-	return QRect(
-		rect::center(hole) - QPoint(size.width() / 2, size.height() / 2),
-		size);
-}
-
-[[nodiscard]] QSize PlaybackFrameSize(QSize frames) {
-	const auto ratio = style::DevicePixelRatio();
-	const auto side = std::max(frames.width(), frames.height());
-	const auto fit = std::min(1., kPlaybackFrameSide / float64(side));
-	return QSize(
-		std::max(int(std::round(frames.width() * fit / ratio)), 1),
-		std::max(int(std::round(frames.height() * fit / ratio)), 1));
+[[nodiscard]] QRect FromRust(Rect rect) {
+	return { rect.x, rect.y, rect.width, rect.height };
 }
 
 } // namespace
@@ -131,7 +113,10 @@ void ItemMessage::updateSize() {
 		return;
 	}
 	_size = size;
-	setAspectRatio(_size.height() / float64(_size.width()));
+	setAspectRatio(tdesktop_editor_message_aspect({
+		_size.width(),
+		_size.height(),
+	}));
 }
 
 int ItemMessage::neededRatio(not_null<QPainter*> p) const {
@@ -142,11 +127,15 @@ int ItemMessage::neededRatio(not_null<QPainter*> p) const {
 	const auto device = p->device();
 	const auto scale = std::hypot(transform.m11(), transform.m12())
 		* (device ? device->devicePixelRatio() : 1.);
-	return RatioFor(visibleRect().width() * scale, _size.width());
+	return tdesktop_editor_message_ratio(
+		visibleRect().width() * scale,
+		_size.width());
 }
 
 void ItemMessage::ensureRatio(int ratio) {
-	if (ratio <= _ratio || !_renderer->ready() || !OnMainThread()) {
+	if (!tdesktop_editor_message_ratio_upgrade(ratio, _ratio)
+		|| !_renderer->ready()
+		|| !OnMainThread()) {
 		return;
 	}
 	auto image = _renderer->render(ratio);
@@ -171,23 +160,31 @@ void ItemMessage::watchVideo() {
 
 void ItemMessage::checkVideo() {
 	const auto video = _source->video();
-	if (!video) {
+	const auto action = tdesktop_editor_message_video_action(
+		video != nullptr,
+		video && isNormalStatus(),
+		_clip != nullptr);
+	if (action == VideoAction::Ignore) {
 		return;
-	} else if (!isNormalStatus()) {
+	} else if (action == VideoAction::Clear) {
 		_radial = nullptr;
 		return;
-	} else if (!_clip) {
+	} else if (action == VideoAction::TryClip) {
 		if (auto source = video->source()) {
 			createClip(std::move(source));
 		}
 	}
+	// Read the clip again after createClip(), which notifies the scene.
 	const auto loading = !_clip && video->loading();
-	if (loading && !_radial) {
+	const auto radial = tdesktop_editor_message_radial(
+		loading,
+		_radial != nullptr);
+	if (radial == RadialAction::Start) {
 		_radial = std::make_unique<Ui::RadialAnimation>([=](crl::time now) {
 			updateRadial(now);
 		});
 		_radial->start(video->progress());
-	} else if (loading) {
+	} else if (radial == RadialAction::Update) {
 		_radial->update(video->progress(), false, crl::now());
 	} else {
 		_radial = nullptr;
@@ -233,7 +230,7 @@ void ItemMessage::notifyVideoClipChanged() {
 }
 
 QRect ItemMessage::holeRect() const {
-	return QRect(_mediaRect.topLeft() * _ratio, _mediaRect.size() * _ratio);
+	return FromRust(tdesktop_editor_message_hole(ToRust(_mediaRect), _ratio));
 }
 
 QRect ItemMessage::framesRect() const {
@@ -243,13 +240,14 @@ QRect ItemMessage::framesRect() const {
 	}
 	const auto thumbnail = _clip->source()->thumbnail.size();
 	const auto video = _source->video();
-	return CoverRect(
-		hole,
-		(!thumbnail.isEmpty()
-			? thumbnail
-			: video
-			? video->document()->dimensions
-			: QSize()));
+	const auto dimensions = !thumbnail.isEmpty()
+		? thumbnail
+		: video
+		? video->document()->dimensions
+		: QSize();
+	return FromRust(tdesktop_editor_message_cover(
+		ToRust(hole),
+		{ dimensions.width(), dimensions.height() }));
 }
 
 Media::Encode::AnimatedEntity::Cutout ItemMessage::cutout() const {
@@ -269,9 +267,14 @@ const QImage &ItemMessage::composeFrame() {
 	Expects(_clip != nullptr);
 
 	const auto hole = holeRect();
-	const auto frame = hole.isEmpty()
-		? QImage()
-		: _clip->frame(PlaybackFrameSize(framesRect().size()));
+	auto frame = QImage();
+	if (!hole.isEmpty()) {
+		const auto frames = framesRect();
+		const auto size = tdesktop_editor_message_playback_size(
+			{ frames.width(), frames.height() },
+			style::DevicePixelRatio());
+		frame = _clip->frame(QSize(size.width, size.height));
+	}
 	if (frame.isNull()) {
 		return _composite.isNull() ? _image : _composite;
 	}
@@ -283,24 +286,29 @@ void ItemMessage::paintLoading(QPainter *p) const {
 		return;
 	}
 	const auto rect = visibleRect();
-	const auto scale = rect.width() / _size.width();
-	const auto center = rect.topLeft()
-		+ rect::center(QRectF(_mediaRect)) * scale;
-	const auto side = st::msgFileLayout.thumbSize * scale;
-	const auto line = st::msgFileRadialLine * scale;
+	const auto geometry = tdesktop_editor_message_loading_geometry(
+		rect.x(),
+		rect.y(),
+		rect.width(),
+		_size.width(),
+		ToRust(_mediaRect),
+		st::msgFileLayout.thumbSize,
+		st::msgFileRadialLine);
 	const auto inner = QRectF(
-		center.x() - side / 2. + line,
-		center.y() - side / 2. + line,
-		side - 2 * line,
-		side - 2 * line);
+		geometry.x,
+		geometry.y,
+		geometry.side,
+		geometry.side);
 	PainterHighQualityEnabler hq(*p);
-	_radial->draw(*p, inner, line, st::historyFileThumbRadialFg);
+	_radial->draw(*p, inner, geometry.line, st::historyFileThumbRadialFg);
 }
 
 void ItemMessage::save(SaveState state) {
 	ItemBase::save(state);
 	if (!_size.isEmpty()) {
-		ensureRatio(RatioFor(visibleRect().width(), _size.width()));
+		ensureRatio(tdesktop_editor_message_ratio(
+			visibleRect().width(),
+			_size.width()));
 	}
 	((state == SaveState::Keep) ? _kept : _saved) = _clip
 		? std::make_optional(_clip->state())
@@ -330,9 +338,13 @@ void ItemMessage::paint(
 		}
 	}
 	if (!_image.isNull()) {
-		const auto &image = (_cutout && w)
+		const auto content = tdesktop_editor_message_content(
+			_cutout,
+			w != nullptr,
+			!_composite.isNull());
+		const auto &image = (content == Content::Frame)
 			? composeFrame()
-			: (_cutout && !_composite.isNull())
+			: (content == Content::Composite)
 			? _composite
 			: _image;
 		p->setRenderHint(QPainter::SmoothPixmapTransform);
@@ -392,7 +404,7 @@ VideoClip *ItemMessage::videoClip() {
 Media::Encode::AnimatedEntity ItemMessage::animatedEntity(
 		const QTransform &sceneToCanvas) const {
 	auto result = ItemAnimated::animatedEntity(sceneToCanvas);
-	if (_cutout && !_image.isNull()) {
+	if (tdesktop_editor_message_export_cutout(_cutout, !_image.isNull())) {
 		result.cutout = cutout();
 	}
 	return result;

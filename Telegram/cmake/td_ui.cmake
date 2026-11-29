@@ -236,6 +236,7 @@ PRIVATE
     editor/editor_zoom_rust.h
     editor/scene/scene.cpp
     editor/scene/scene.h
+    editor/scene/scene_media_rust.h
     editor/scene/scene_item_animated.cpp
     editor/scene/scene_item_animated.h
     editor/scene/scene_item_base.cpp

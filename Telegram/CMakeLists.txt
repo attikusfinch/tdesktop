@@ -1073,6 +1073,7 @@ PRIVATE
     editor/scene/scene_draft_rust.h
     editor/scene/scene_item_message.cpp
     editor/scene/scene_item_message.h
+    editor/scene/scene_item_message_rust.h
     editor/scene/scene_item_reaction.cpp
     editor/scene/scene_item_reaction.h
     editor/scene/scene_item_reaction_rust.h
