@@ -1739,6 +1739,7 @@ PRIVATE
     media/audio/media_audio_local_cache.h
     media/audio/media_audio_track.cpp
     media/audio/media_audio_track.h
+    media/audio/media_audio_track_rust.h
     media/audio/media_child_ffmpeg_loader.cpp
     media/audio/media_child_ffmpeg_loader.h
     media/player/media_player_controls_rust.h

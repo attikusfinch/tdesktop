@@ -4,6 +4,7 @@ mod album_layout;
 mod attach_prepare;
 mod audio_waveform;
 mod authorization_sessions;
+mod audio_track_peaks;
 mod audio_trim;
 mod auto_download;
 mod birthday;
