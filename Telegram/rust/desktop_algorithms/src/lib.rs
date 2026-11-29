@@ -4,6 +4,7 @@ mod album_layout;
 mod attach_album_preview;
 mod attach_album_thumbnail;
 mod attach_prepare;
+mod attach_single_media_layout;
 mod audio_waveform;
 mod authorization_sessions;
 mod audio_track_peaks;

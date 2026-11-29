@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "ui/chat/attach/attach_abstract_single_media_preview.h"
 
+#include "ui/chat/attach/attach_abstract_single_media_preview_rust.h"
+
 #include "editor/photo_editor_common.h"
 #include "ui/chat/attach/attach_controls.h"
 #include "ui/chat/attach/attach_prepare.h"
@@ -23,11 +25,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "styles/style_layers.h"
 
 namespace Ui {
-namespace {
-
-constexpr auto kMinPreviewWidth = 20;
-
-} // namespace
+using namespace SingleMediaPreviewRust;
 
 AbstractSingleMediaPreview::AbstractSingleMediaPreview(
 	QWidget *parent,
@@ -107,56 +105,30 @@ QImage AbstractSingleMediaPreview::generatePriceTagBackground() const {
 }
 
 void AbstractSingleMediaPreview::preparePreview(QImage preview) {
-	auto maxW = 0;
-	auto maxH = 0;
 	if (_animated && drawBackground()) {
-		auto limitW = st::sendMediaPreviewSize;
-		auto limitH = st::confirmMaxHeight;
-		maxW = std::max(preview.width(), 1);
-		maxH = std::max(preview.height(), 1);
-		if (maxW * limitH > maxH * limitW) {
-			if (maxW < limitW) {
-				maxH = maxH * limitW / maxW;
-				maxW = limitW;
-			}
-		} else {
-			if (maxH < limitH) {
-				maxW = maxW * limitH / maxH;
-				maxH = limitH;
-			}
-		}
+		const auto size = tdesktop_attach_single_media_prepare_size(
+			preview.width(),
+			preview.height(),
+			st::sendMediaPreviewSize,
+			st::confirmMaxHeight);
 		const auto ratio = style::DevicePixelRatio();
 		preview = Images::Prepare(
 			std::move(preview),
-			QSize(maxW, maxH) * ratio,
-			{ .outer = { maxW, maxH } });
+			QSize(size.width, size.height) * ratio,
+			{ .outer = { size.width, size.height } });
 	}
-	auto originalWidth = preview.width();
-	auto originalHeight = preview.height();
-	if (!originalWidth || !originalHeight) {
-		originalWidth = originalHeight = 1;
-	}
-	_previewWidth = st::sendMediaPreviewSize;
-	if (preview.width() < _previewWidth) {
-		_previewWidth = std::max(preview.width(), kMinPreviewWidth);
-	}
-	auto maxthumbh = std::min(
-		int(base::SafeRound(1.5 * _previewWidth)),
-		st::confirmMaxHeight);
-	_previewHeight = int(base::SafeRound(originalHeight
-		* float64(_previewWidth)
-		/ originalWidth));
-	if (_previewHeight > maxthumbh) {
-		_previewWidth = int(base::SafeRound(_previewWidth
-			* float64(maxthumbh)
-			/ _previewHeight));
-		accumulate_max(_previewWidth, kMinPreviewWidth);
-		_previewHeight = maxthumbh;
-	}
-	_previewLeft = (st::boxWideWidth - _previewWidth) / 2;
-	if (_previewHeight < _minThumbH) {
-		_previewTop = (_minThumbH - _previewHeight) / 2;
-	}
+	const auto layout = tdesktop_attach_single_media_layout(
+		preview.width(),
+		preview.height(),
+		st::sendMediaPreviewSize,
+		st::confirmMaxHeight,
+		st::boxWideWidth,
+		_minThumbH,
+		_previewTop);
+	_previewWidth = layout.preview.width;
+	_previewHeight = layout.preview.height;
+	_previewLeft = layout.preview.left;
+	_previewTop = layout.preview.top;
 
 	preview = std::move(preview).scaled(
 		_previewWidth * style::DevicePixelRatio(),
@@ -168,15 +140,14 @@ void AbstractSingleMediaPreview::preparePreview(QImage preview) {
 	_preview.setDevicePixelRatio(style::DevicePixelRatio());
 	_previewBlurred = QPixmap();
 
-	resize(width(), std::max(_previewHeight, _minThumbH));
+	resize(width(), layout.widgetHeight);
 }
 
 bool AbstractSingleMediaPreview::isOverPreview(QPoint position) const {
-	return QRect(
-		_previewLeft,
-		_previewTop,
-		_previewWidth,
-		_previewHeight).contains(position);
+	return tdesktop_attach_single_media_contains(
+		{ _previewLeft, _previewTop, _previewWidth, _previewHeight },
+		position.x(),
+		position.y());
 }
 
 void AbstractSingleMediaPreview::resizeEvent(QResizeEvent *e) {
@@ -198,40 +169,48 @@ void AbstractSingleMediaPreview::paintEvent(QPaintEvent *e) {
 		}
 	});
 
+	const auto previewRect = SingleMediaPreviewRust::Rect{
+		_previewLeft, _previewTop, _previewWidth, _previewHeight,
+	};
 	auto hq = std::optional<PainterHighQualityEnabler>();
 	if (drawBackground()) {
 		const auto &padding = st::boxPhotoPadding;
+		const auto background = tdesktop_attach_single_media_background(
+			previewRect,
+			width(),
+			padding.left(),
+			padding.right());
 		const auto bgRect = QRect(
 			padding.left(),
 			0,
-			width() - padding.left() - padding.right(),
+			background.width,
 			height());
 		const auto radius = st::bubbleRadiusSmall;
 		auto clipPath = QPainterPath();
 		clipPath.addRoundedRect(bgRect, radius, radius);
 		hq.emplace(p);
 		p.setClipPath(clipPath);
-		if (_previewLeft > padding.left()) {
+		if (background.leftGap > 0) {
 			p.fillRect(
 				padding.left(),
 				_previewTop,
-				_previewLeft - padding.left(),
+				background.leftGap,
 				_previewHeight,
 				_st.files.confirmBg);
 		}
-		if ((_previewLeft + _previewWidth) < (width() - padding.right())) {
+		if (background.rightGap > 0) {
 			p.fillRect(
 				_previewLeft + _previewWidth,
 				_previewTop,
-				width() - padding.right() - _previewLeft - _previewWidth,
+				background.rightGap,
 				_previewHeight,
 				_st.files.confirmBg);
 		}
-		if (_previewTop > 0) {
+		if (background.fillAll) {
 			p.fillRect(
 				padding.left(),
 				0,
-				width() - padding.right() - padding.left(),
+				background.width,
 				height(),
 				_st.files.confirmBg);
 		}
@@ -253,13 +232,15 @@ void AbstractSingleMediaPreview::paintEvent(QPaintEvent *e) {
 					_spoiler->index(crl::now(), paused)));
 		}
 	}
-	if (_animated && !isAnimatedPreviewReady() && !_spoiler) {
-		const auto innerSize = st::msgFileLayout.thumbSize;
-		auto inner = QRect(
-			_previewLeft + (_previewWidth - innerSize) / 2,
-			_previewTop + (_previewHeight - innerSize) / 2,
-			innerSize,
-			innerSize);
+	const auto animationReady = _animated && isAnimatedPreviewReady();
+	if (tdesktop_attach_single_media_show_play(
+			_animated,
+			animationReady,
+			_spoiler != nullptr)) {
+		const auto play = tdesktop_attach_single_media_play_rect(
+			previewRect,
+			st::msgFileLayout.thumbSize);
+		const auto inner = QRect(play.left, play.top, play.width, play.height);
 		p.setPen(Qt::NoPen);
 		p.setBrush(st::msgDateImgBg);
 
@@ -271,25 +252,32 @@ void AbstractSingleMediaPreview::paintEvent(QPaintEvent *e) {
 		auto icon = &st::historyFileInPlay;
 		icon->paintInCenter(p, inner);
 	}
-	if (_canShowHighQualityBadge && _sendWay.sendLargePhotos()) {
+	const auto badges = tdesktop_attach_single_media_badges(
+		_canShowHighQualityBadge,
+		_canShowAnimatedBadge,
+		_videoQuality != 0,
+		_ttlSeconds != 0,
+		_sendWay.sendLargePhotos(),
+		_sendWay.sendImagesAsPhotos());
+	if (badges.highQuality) {
 		PaintHighQualityBadge(
 			p,
 			_st,
 			QRect(_previewLeft, _previewTop, _previewWidth, _previewHeight));
 	}
-	if (_canShowAnimatedBadge) {
+	if (badges.animated) {
 		PaintAnimatedBadge(
 			p,
 			_st,
 			QRect(_previewLeft, _previewTop, _previewWidth, _previewHeight));
 	}
-	if (_videoQuality && _sendWay.sendImagesAsPhotos()) {
+	if (badges.videoQuality) {
 		PaintVideoQualityBadge(
 			p,
 			QRect(_previewLeft, _previewTop, _previewWidth, _previewHeight),
 			_videoQuality);
 	}
-	if (_ttlSeconds && _sendWay.sendImagesAsPhotos()) {
+	if (badges.ttl) {
 		PaintMediaTtlBadge(
 			p,
 			QRect(_previewLeft, _previewTop, _previewWidth, _previewHeight),
@@ -319,8 +307,10 @@ void AbstractSingleMediaPreview::mouseReleaseEvent(QMouseEvent *e) {
 
 bool AbstractSingleMediaPreview::canModify() const {
 	// Video edits only apply when the file is sent as a video.
-	return isPhoto()
-		|| (_modifyAllowed && _sendWay.sendImagesAsPhotos());
+	return tdesktop_attach_single_media_can_modify(
+		isPhoto(),
+		_modifyAllowed,
+		_sendWay.sendImagesAsPhotos());
 }
 
 void AbstractSingleMediaPreview::applyCursor(style::cursor cursor) {
