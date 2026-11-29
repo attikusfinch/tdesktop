@@ -39,6 +39,7 @@ mod editor_crop;
 mod editor_history;
 mod editor_link_pill;
 mod editor_message_render;
+mod editor_message_video;
 mod editor_paint_canvas;
 mod editor_photo_content;
 mod editor_photo_controls;
