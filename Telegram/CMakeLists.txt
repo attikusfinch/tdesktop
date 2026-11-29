@@ -2221,6 +2221,7 @@ PRIVATE
     storage/file_download_mtproto.h
     storage/file_download_web.cpp
     storage/file_download_web.h
+    storage/file_download_web_rust.h
     storage/file_upload.cpp
     storage/file_upload.h
     storage/file_upload_rust.h
