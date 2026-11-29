@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "editor/editor_message_render.h"
 
+#include "editor/editor_message_render_rust.h"
+
 #include "data/data_cloud_file.h"
 #include "data/data_document.h"
 #include "data/data_peer.h"
@@ -33,6 +35,39 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 namespace Editor {
 namespace {
+
+using MessageRenderRust::Render;
+using MessageRenderRust::Size;
+using MessageRenderRust::tdesktop_editor_message_hole;
+using MessageRenderRust::tdesktop_editor_message_render_action;
+using MessageRenderRust::tdesktop_editor_message_render_bounds;
+using MessageRenderRust::tdesktop_editor_message_render_has_bounds;
+using MessageRenderRust::tdesktop_editor_message_render_layout;
+using MessageRenderRust::tdesktop_editor_message_render_mask;
+using MessageRenderRust::tdesktop_editor_message_render_mask_path;
+using MessageRenderRust::tdesktop_editor_message_render_project;
+using MessageRenderRust::tdesktop_editor_message_render_userpic_top;
+using MessageRenderRust::tdesktop_editor_message_render_width;
+using RustRect = MessageRenderRust::Rect;
+
+[[nodiscard]] RustRect ToRust(QRect rect) {
+	return { rect.x(), rect.y(), rect.width(), rect.height() };
+}
+
+[[nodiscard]] Size ToRust(QSize size) {
+	return { size.width(), size.height() };
+}
+
+[[nodiscard]] QRect FromRust(RustRect rect) {
+	return { rect.x, rect.y, rect.width, rect.height };
+}
+
+[[nodiscard]] QSize PixelSize(Size size, int ratio) {
+	const auto scaled = tdesktop_editor_message_hole(
+		{ 0, 0, size.width, size.height },
+		ratio);
+	return { scaled.width, scaled.height };
+}
 
 [[nodiscard]] std::unique_ptr<Ui::ChatTheme> MakeChatTheme(
 		std::optional<bool> dark,
@@ -61,36 +96,28 @@ namespace {
 }
 
 [[nodiscard]] QPainterPath HolePath(
-		QRect rect,
+		QSize size,
 		Ui::BubbleRounding rounding,
 		int ratio) {
 	const auto topLeft = CornerRadius(rounding.topLeft, ratio);
 	const auto topRight = CornerRadius(rounding.topRight, ratio);
 	const auto bottomLeft = CornerRadius(rounding.bottomLeft, ratio);
 	const auto bottomRight = CornerRadius(rounding.bottomRight, ratio);
-	const auto left = float64(rect.x());
-	const auto top = float64(rect.y());
-	const auto right = float64(rect.x() + rect.width());
-	const auto bottom = float64(rect.y() + rect.height());
-	const auto corner = [](float64 x, float64 y, float64 radius) {
-		return QRectF(x, y, 2 * radius, 2 * radius);
-	};
+	const auto path = tdesktop_editor_message_render_mask_path(
+		ToRust(size),
+		topLeft,
+		topRight,
+		bottomLeft,
+		bottomRight);
 	auto result = QPainterPath();
-	result.moveTo(left + topLeft, top);
-	result.lineTo(right - topRight, top);
-	result.arcTo(corner(right - 2 * topRight, top, topRight), 90, -90);
-	result.lineTo(right, bottom - bottomRight);
-	result.arcTo(
-		corner(
-			right - 2 * bottomRight,
-			bottom - 2 * bottomRight,
-			bottomRight),
-		0,
-		-90);
-	result.lineTo(left + bottomLeft, bottom);
-	result.arcTo(corner(left, bottom - 2 * bottomLeft, bottomLeft), 270, -90);
-	result.lineTo(left, top + topLeft);
-	result.arcTo(corner(left, top, topLeft), 180, -90);
+	result.moveTo(path.startX, path.startY);
+	for (const auto &corner : path.corners) {
+		result.lineTo(corner.lineX, corner.lineY);
+		result.arcTo(
+			QRectF(corner.arcX, corner.arcY, corner.diameter, corner.diameter),
+			corner.angle,
+			-90);
+	}
 	result.closeSubpath();
 	return result;
 }
@@ -228,18 +255,22 @@ void MessageRenderer::layout() {
 	if (base::take(_recreate)) {
 		createView();
 	}
-	if (!_layoutDirty || !_element) {
+	if (!tdesktop_editor_message_render_layout(_layoutDirty, bool(_element))) {
 		return;
 	}
 	_layoutDirty = false;
 	_element->initDimensions();
-	_width = st::msgMargin.left()
-		+ st::msgMaxWidth
-		+ st::msgMargin.right()
-		+ (_element->hasFromPhoto() ? st::msgPhotoSkip : 0);
+	_width = tdesktop_editor_message_render_width(
+		st::msgMargin.left(),
+		st::msgMaxWidth,
+		st::msgMargin.right(),
+		_element->hasFromPhoto() ? st::msgPhotoSkip : 0);
 	_element->resizeGetHeight(_width);
 	_base = renderFull(1);
-	_bounds = Ui::OpaqueBounds(_base).marginsAdded(Margins(1)) & _base.rect();
+	const auto opaque = Ui::OpaqueBounds(_base);
+	_bounds = FromRust(tdesktop_editor_message_render_bounds(
+		ToRust(opaque),
+		ToRust(_base.size())));
 }
 
 QSize MessageRenderer::size() {
@@ -249,17 +280,27 @@ QSize MessageRenderer::size() {
 
 QRect MessageRenderer::mediaRect() {
 	layout();
-	return _bounds.isEmpty()
-		? QRect()
-		: elementMediaRect().translated(-_bounds.topLeft());
+	if (!tdesktop_editor_message_render_has_bounds(ToRust(_bounds))) {
+		return QRect();
+	}
+	const auto media = elementMediaRect();
+	return FromRust(tdesktop_editor_message_render_project(
+		ToRust(media),
+		-_bounds.x(),
+		-_bounds.y()));
 }
 
 QRect MessageRenderer::elementMediaRect() const {
 	const auto media = _element ? _element->media() : nullptr;
-	return media
-		? media->contentRectForReactions().translated(
-			_element->mediaTopLeft())
-		: QRect();
+	if (!media) {
+		return QRect();
+	}
+	const auto rect = media->contentRectForReactions();
+	const auto offset = _element->mediaTopLeft();
+	return FromRust(tdesktop_editor_message_render_project(
+		ToRust(rect),
+		offset.x(),
+		offset.y()));
 }
 
 QImage MessageRenderer::videoMask(int ratio) {
@@ -268,11 +309,14 @@ QImage MessageRenderer::videoMask(int ratio) {
 	layout();
 	const auto video = _source->video();
 	const auto rect = elementMediaRect();
-	if (!video || rect.isEmpty()) {
+	const auto size = tdesktop_editor_message_render_mask(
+		video != nullptr,
+		ToRust(rect));
+	if (size.width == 0) {
 		return QImage();
 	}
 	auto mask = QImage(
-		rect.size() * ratio,
+		PixelSize(size, ratio),
 		QImage::Format_ARGB32_Premultiplied);
 	mask.fill(Qt::transparent);
 	auto p = QPainter(&mask);
@@ -283,7 +327,7 @@ QImage MessageRenderer::videoMask(int ratio) {
 		p.drawEllipse(mask.rect());
 	} else {
 		p.drawPath(HolePath(
-			mask.rect(),
+			mask.size(),
 			_element->media()->adjustedBubbleRounding(),
 			ratio));
 	}
@@ -294,15 +338,19 @@ QImage MessageRenderer::render(int ratio) {
 	Expects(ratio > 0);
 
 	layout();
-	if (!_element || _bounds.isEmpty()) {
+	const auto action = tdesktop_editor_message_render_action(
+		bool(_element),
+		ToRust(_bounds),
+		ratio);
+	if (action == Render::Empty) {
 		return QImage();
 	}
-	const auto full = (ratio == 1 && !_base.isNull())
+	const auto full = (action == Render::TryBase && !_base.isNull())
 		? _base
 		: renderFull(ratio);
-	const auto bounds = QRect(
-		_bounds.topLeft() * ratio,
-		_bounds.size() * ratio);
+	const auto bounds = FromRust(tdesktop_editor_message_hole(
+		ToRust(_bounds),
+		ratio));
 	auto result = full.copy(bounds);
 	result.setDevicePixelRatio(ratio);
 	return result;
@@ -311,7 +359,7 @@ QImage MessageRenderer::render(int ratio) {
 QImage MessageRenderer::renderFull(int ratio) {
 	const auto full = QSize(_width, _element->height());
 	auto result = QImage(
-		full * ratio,
+		PixelSize(ToRust(full), ratio),
 		QImage::Format_ARGB32_Premultiplied);
 	result.setDevicePixelRatio(ratio);
 	result.fill(Qt::transparent);
@@ -337,7 +385,10 @@ void MessageRenderer::paintUserpic(Painter &p, int width, int height) {
 	}
 	const auto item = _element->data();
 	const auto left = st::historyPhotoLeft;
-	const auto top = height - _element->marginBottom() - st::msgPhotoSize;
+	const auto top = tdesktop_editor_message_render_userpic_top(
+		height,
+		_element->marginBottom(),
+		st::msgPhotoSize);
 	const auto size = st::msgPhotoSize;
 	if (const auto from = _element->displayFrom()) {
 		from->paintUserpicLeft(p, _userpic, left, top, width, size);

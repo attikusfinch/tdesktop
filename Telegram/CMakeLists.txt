@@ -1050,6 +1050,7 @@ PRIVATE
     editor/editor_link_box.h
     editor/editor_message_render.cpp
     editor/editor_message_render.h
+    editor/editor_message_render_rust.h
     editor/editor_message_source.cpp
     editor/editor_message_source.h
     editor/editor_message_video.cpp
@@ -1066,6 +1067,7 @@ PRIVATE
     editor/photo_editor.h
     editor/photo_editor_content.cpp
     editor/photo_editor_content.h
+    editor/photo_editor_content_rust.h
     editor/photo_editor_controls.cpp
     editor/photo_editor_controls.h
     editor/photo_editor_layer_widget.cpp
