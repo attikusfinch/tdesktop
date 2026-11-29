@@ -144,6 +144,7 @@ mod poll_results;
 mod premium_limits;
 mod pts_waiter;
 mod reaction_button;
+mod reaction_fly;
 mod reaction_participants;
 mod reaction_selector;
 mod reaction_strip;

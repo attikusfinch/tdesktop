@@ -7,6 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "ui/effects/reaction_fly_animation.h"
 
+#include "ui/effects/reaction_fly_animation_rust.h"
 #include "base/random.h"
 #include "data/data_document.h"
 #include "data/data_document_media.h"
@@ -21,14 +22,15 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace Ui {
 namespace {
 
-constexpr auto kFlyDuration = crl::time(300);
-constexpr auto kMiniCopies = 7;
-constexpr auto kMiniCopiesDurationMax = crl::time(1400);
-constexpr auto kMiniCopiesDurationMin = crl::time(700);
-constexpr auto kMiniCopiesScaleInDuration = crl::time(200);
-constexpr auto kMiniCopiesScaleOutDuration = crl::time(200);
-constexpr auto kMiniCopiesMaxScaleMin = 0.6;
-constexpr auto kMiniCopiesMaxScaleMax = 0.9;
+using namespace ReactionFlyRust;
+
+extern "C" {
+
+static int RandomMiniIndex(int count) {
+	return base::RandomIndex(count);
+}
+
+} // extern "C"
 
 } // namespace
 
@@ -140,7 +142,7 @@ ReactionFlyAnimation::ReactionFlyAnimation(
 	resolve(_effect, aroundAnimation, size * 2);
 	if (!args.flyIcon.isNull()) {
 		_flyIcon = std::move(args.flyIcon);
-		_fly.start(flyCallback(), 0., 1., kFlyDuration);
+		_fly.start(flyCallback(), 0., 1., tdesktop_reaction_fly_duration());
 	} else if (!_center && !_effect && _miniCopies.empty()) {
 		return;
 	} else {
@@ -170,12 +172,12 @@ QRect ReactionFlyAnimation::paintGetArea(
 				return 1.;
 			}
 			const auto left = _effect->framesCount() - _effect->frameIndex();
-			const auto duration = left * 1000. / rate;
-			progress = (duration < _scaleOutDuration)
-				? (duration / double(_scaleOutDuration))
-				: 1.;
+			progress = tdesktop_reaction_fly_effect_scale_progress(
+				left,
+				rate,
+				_scaleOutDuration);
 		}
-		return (1. * progress + _scaleOutTarget * (1. - progress));
+		return tdesktop_reaction_fly_scale(progress, _scaleOutTarget);
 	}();
 	auto hq = std::optional<PainterHighQualityEnabler>();
 	if (scale < 1.) {
@@ -226,11 +228,12 @@ QRect ReactionFlyAnimation::paintGetArea(
 		anim::interpolate(from.height(), target.height(), progress));
 	const auto wide = rect.marginsAdded(margins);
 	if (clip.isEmpty() || wide.intersects(clip)) {
-		if (progress < 1.) {
-			p.setOpacity(1. - progress);
+		const auto phase = tdesktop_reaction_fly_phase(progress);
+		if (phase.paintSource) {
+			p.setOpacity(phase.sourceOpacity);
 			p.drawImage(rect, _flyIcon);
 		}
-		if (progress > 0.) {
+		if (phase.paintCenter) {
 			p.setOpacity(progress);
 			paintCenterFrame(p, wide, colored, now);
 		}
@@ -287,10 +290,6 @@ void ReactionFlyAnimation::paintMiniCopies(
 	const auto size = QSize(_customSize, _customSize);
 	const auto progress = _minis.value(1.);
 	const auto middle = center - QPoint(_customSize / 2, _customSize / 2);
-	const auto scaleIn = kMiniCopiesScaleInDuration
-		/ float64(kMiniCopiesDurationMax);
-	const auto scaleOut = kMiniCopiesScaleOutDuration
-		/ float64(kMiniCopiesDurationMax);
 	auto context = Text::CustomEmoji::Context{
 		.textColor = colored,
 		.size = size,
@@ -299,23 +298,22 @@ void ReactionFlyAnimation::paintMiniCopies(
 		.internal = { .forceFirstFrame = _forceFirstFrame },
 	};
 	for (const auto &mini : _miniCopies) {
-		if (progress >= mini.duration) {
+		const auto phase = tdesktop_reaction_fly_mini_phase(
+			progress,
+			mini.duration,
+			mini.maxScale);
+		if (!phase.visible) {
 			continue;
 		}
-		const auto value = progress / mini.duration;
-		context.scale = (progress < scaleIn)
-			? (mini.maxScale * progress / scaleIn)
-			: (progress <= mini.duration - scaleOut)
-			? mini.maxScale
-			: (mini.maxScale * (mini.duration - progress) / scaleOut);
+		context.scale = phase.scale;
 		context.position = middle + QPoint(
-			anim::interpolate(0, mini.finalX, value),
+			anim::interpolate(0, mini.finalX, phase.progress),
 			computeParabolicTop(
 				mini.cached,
 				0,
 				mini.finalY,
 				mini.flyUp,
-				value));
+				phase.progress));
 		_custom->paint(p, context);
 	}
 }
@@ -326,59 +324,27 @@ void ReactionFlyAnimation::generateMiniCopies(
 	if (!_custom) {
 		return;
 	}
-	const auto random = [] {
-		constexpr auto count = 16384;
-		return base::RandomIndex(count) / float64(count - 1);
-	};
-	const auto between = [](int a, int b) {
-		return (a > b)
-			? (b + base::RandomIndex(a - b + 1))
-			: (a + base::RandomIndex(b - a + 1));
-	};
-	_miniCopies.reserve(kMiniCopies);
-	for (auto i = 0; i != kMiniCopies; ++i) {
-		const auto scale = kMiniCopiesMaxScaleMin
-			+ (kMiniCopiesMaxScaleMax - kMiniCopiesMaxScaleMin) * random();
-		const auto maxScale = scale * miniCopyMultiplier;
-		const auto duration = between(
-			kMiniCopiesDurationMin,
-			kMiniCopiesDurationMax);
-		const auto maxSize = int(std::ceil(maxScale * _customSize));
-		const auto maxHalf = (maxSize + 1) / 2;
-		const auto flyUpTill = std::max(size - maxHalf, size / 4 + 1);
+	const auto count = tdesktop_reaction_fly_mini_count();
+	_miniCopies.reserve(count);
+	for (auto i = std::size_t(0); i != count; ++i) {
+		const auto mini = tdesktop_reaction_fly_generate_mini(
+			size,
+			_customSize,
+			miniCopyMultiplier,
+			RandomMiniIndex);
 		_miniCopies.push_back({
-			.maxScale = maxScale,
-			.duration = duration / float64(kMiniCopiesDurationMax),
-			.flyUp = between(size / 4, flyUpTill),
-			.finalX = between(-size, size),
-			.finalY = between(size - (size / 4), size),
+			.maxScale = mini.maxScale,
+			.duration = mini.duration,
+			.flyUp = mini.flyUp,
+			.finalX = mini.finalX,
+			.finalY = mini.finalY,
 		});
 	}
 }
 
 FlyParabola ComputeFlyParabola(int from, int to, int top) {
-	// result = a * t * t + b * t + c
-
-	// y = a * t * t + b * t
-	// shift = y_1 = y(1) = a + b
-	// y_0 = y(t_0) = a * t_0 * t_0 + b * t_0
-	// 0 = 2 * a * t_0 + b
-	// b = y_1 - a
-	// a = y_1 / (1 - 2 * t_0)
-	// b = 2 * t_0 * y_1 / (2 * t_0 - 1)
-	// t_0 = (y_0 / y_1) +- sqrt((y_0 / y_1) * (y_0 / y_1 - 1))
-	const auto y_1 = to - from;
-	const auto y_0 = std::min(0, y_1) - top;
-	const auto ratio = y_1 ? (float64(y_0) / y_1) : 0.;
-	const auto root = y_1 ? sqrt(ratio * (ratio - 1)) : 0.;
-	const auto t_0 = !y_1
-		? 0.5
-		: (y_1 > 0)
-		? (ratio + root)
-		: (ratio - root);
-	const auto a = y_1 ? (y_1 / (1 - 2 * t_0)) : (-4 * y_0);
-	const auto b = y_1 - a;
-	return { a, b };
+	const auto result = tdesktop_reaction_fly_parabola(from, to, top);
+	return { result.a, result.b };
 }
 
 int ReactionFlyAnimation::computeParabolicTop(
@@ -387,7 +353,6 @@ int ReactionFlyAnimation::computeParabolicTop(
 		int to,
 		int top,
 		float64 progress) const {
-	const auto t = progress;
 	const auto y_1 = to - from;
 	if (cache.key != y_1) {
 		const auto parabola = ComputeFlyParabola(from, to, top);
@@ -396,7 +361,10 @@ int ReactionFlyAnimation::computeParabolicTop(
 		cache.b = parabola.b;
 	}
 
-	return int(base::SafeRound(cache.a * t * t + cache.b * t + from));
+	return int(base::SafeRound(tdesktop_reaction_fly_parabola_value(
+		{ cache.a, cache.b },
+		from,
+		progress)));
 }
 
 void ReactionFlyAnimation::startAnimations() {
@@ -410,7 +378,7 @@ void ReactionFlyAnimation::startAnimations() {
 		_noEffectScaleAnimation.start(callback(), 1, 0, _scaleOutDuration);
 	}
 	if (!_miniCopies.empty()) {
-		_minis.start(callback(), 0., 1., kMiniCopiesDurationMax);
+		_minis.start(callback(), 0., 1., tdesktop_reaction_fly_mini_duration());
 	}
 }
 

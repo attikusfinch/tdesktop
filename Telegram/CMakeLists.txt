@@ -2609,6 +2609,7 @@ PRIVATE
     ui/effects/peer_qr_surface.h
     ui/effects/reaction_fly_animation.cpp
     ui/effects/reaction_fly_animation.h
+    ui/effects/reaction_fly_animation_rust.h
     ui/effects/thanos_effect.cpp
     ui/effects/thanos_effect.h
     ui/effects/thanos_effect_controller.cpp
