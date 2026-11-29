@@ -36,6 +36,7 @@ mod drafts;
 mod editor_audio_timeline;
 mod editor_color_picker;
 mod editor_crop;
+mod editor_enhance;
 mod editor_history;
 mod editor_link_pill;
 mod editor_message_render;

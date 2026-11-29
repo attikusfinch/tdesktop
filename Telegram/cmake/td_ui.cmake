@@ -213,6 +213,7 @@ PRIVATE
     editor/editor_crop_rust.h
     editor/editor_enhance.cpp
     editor/editor_enhance.h
+    editor/editor_enhance_rust.h
     editor/editor_enhance_indicator.cpp
     editor/editor_enhance_indicator.h
     editor/editor_keys_legend.cpp
