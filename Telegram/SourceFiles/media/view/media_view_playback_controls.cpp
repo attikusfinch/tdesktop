@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "media/view/media_view_playback_controls.h"
+#include "media/view/media_view_playback_controls_rust.h"
 
 #include "lang/lang_keys.h"
 #include "media/audio/media_audio.h"
@@ -25,11 +26,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 namespace Media {
 namespace View {
-namespace  {
 
-constexpr auto kEps = 0.005;
-
-} // namespace
+using namespace PlaybackControlsRust;
 
 PlaybackControls::PlaybackControls(
 	QWidget *parent,
@@ -141,13 +139,12 @@ PlaybackControls::PlaybackControls(
 }
 
 void PlaybackControls::handleSeekProgress(float64 progress) {
-	if (!_lastDurationMs) return;
-
-	const auto positionMs = std::clamp(
-		static_cast<crl::time>(progress * _lastDurationMs),
-		crl::time(0),
-		_lastDurationMs);
-	if (_seekPositionMs != positionMs) {
+	const auto positionMs = tdesktop_playback_controls_seek(
+		progress,
+		_lastDurationMs,
+		_seekPositionMs,
+		false);
+	if (positionMs >= 0) {
 		_seekPositionMs = positionMs;
 		refreshTimeTexts();
 		updateTimestampLabel();
@@ -158,12 +155,14 @@ void PlaybackControls::handleSeekProgress(float64 progress) {
 }
 
 void PlaybackControls::handleSeekFinished(float64 progress) {
-	if (!_lastDurationMs) return;
-
-	const auto positionMs = std::clamp(
-		static_cast<crl::time>(progress * _lastDurationMs),
-		crl::time(0),
-		_lastDurationMs);
+	const auto positionMs = tdesktop_playback_controls_seek(
+		progress,
+		_lastDurationMs,
+		_seekPositionMs,
+		true);
+	if (positionMs < 0) {
+		return;
+	}
 	_seekPositionMs = -1;
 	refreshTimeTexts();
 
@@ -283,14 +282,10 @@ void PlaybackControls::updateVolumeToggleIcon() {
 
 float64 PlaybackControls::countDownloadedTillPercent(
 		const Player::TrackState &state) const {
-	if (_loadingReady > 0 && _loadingReady == _loadingTotal) {
-		return 1.;
-	}
-	const auto header = state.fileHeaderSize;
-	if (!header || _loadingReady <= header || _loadingTotal <= header) {
-		return 0.;
-	}
-	return (_loadingReady - header) / float64(_loadingTotal - header);
+	return tdesktop_playback_controls_buffered(
+		_loadingReady,
+		_loadingTotal,
+		state.fileHeaderSize);
 }
 
 void PlaybackControls::setTimestamps(std::vector<TimestampData> timestamps) {
@@ -298,8 +293,11 @@ void PlaybackControls::setTimestamps(std::vector<TimestampData> timestamps) {
 	_playbackSlider->setDividerStyle(
 		Ui::MediaSlider::DividerStyle::Gaps);
 	_timestamps = std::move(timestamps);
+	_timestampPositions.clear();
+	_timestampPositions.reserve(_timestamps.size());
 	for (const auto &ts : _timestamps) {
-		if (ts.position > 0.) {
+		_timestampPositions.push_back(ts.position);
+		if (tdesktop_playback_controls_has_divider(ts.position)) {
 			_playbackSlider->addDivider(
 				ts.position,
 				st::mediaviewPlaybackTimestamp);
@@ -327,20 +325,26 @@ bool PlaybackControls::hasTimestamps() const {
 
 auto PlaybackControls::nextTimestamp(float64 progress) const
 -> std::optional<TimestampData> {
-	for (const auto &ts : _timestamps) {
-		if (ts.position > progress + kEps) {
-			return ts;
-		}
+	const auto index = tdesktop_playback_controls_chapter(
+		_timestampPositions.data(),
+		_timestampPositions.size(),
+		progress,
+		Chapter::Next);
+	if (index >= 0) {
+		return _timestamps[index];
 	}
 	return std::nullopt;
 }
 
 auto PlaybackControls::prevTimestamp(float64 progress) const
 -> std::optional<TimestampData> {
-	for (auto i = int(_timestamps.size()) - 1; i >= 0; --i) {
-		if (_timestamps[i].position < progress - kEps) {
-			return _timestamps[i];
-		}
+	const auto index = tdesktop_playback_controls_chapter(
+		_timestampPositions.data(),
+		_timestampPositions.size(),
+		progress,
+		Chapter::Previous);
+	if (index >= 0) {
+		return _timestamps[index];
 	}
 	return std::nullopt;
 }
@@ -349,14 +353,11 @@ void PlaybackControls::updateTimestampLabel() {
 	if (!_timestampLabel) {
 		return;
 	}
-	const auto progress = _playbackSlider->value();
-	auto index = -1;
-	for (auto i = int(_timestamps.size()) - 1; i >= 0; --i) {
-		if (_timestamps[i].position <= progress) {
-			index = i;
-			break;
-		}
-	}
+	const auto index = tdesktop_playback_controls_chapter(
+		_timestampPositions.data(),
+		_timestampPositions.size(),
+		_playbackSlider->value(),
+		Chapter::Current);
 	if (index == _currentTimestampIndex) {
 		return;
 	}
@@ -380,14 +381,13 @@ void PlaybackControls::setLoadingProgress(int64 ready, int64 total) {
 	}
 	_loadingReady = ready;
 	_loadingTotal = total;
-	if (_loadingReady != 0 && _loadingReady != _loadingTotal) {
+	if (tdesktop_playback_controls_show_download(_loadingReady, _loadingTotal)) {
 		if (!_downloadProgress) {
 			_downloadProgress.create(this, st::mediaviewPlayProgressLabel);
 			_downloadProgress->setVisible(!_fadeAnimation->animating());
 			_loadingPercent = -1;
 		}
-		const auto progress = total ? (ready / float64(total)) : 0.;
-		const auto percent = int(base::SafeRound(progress * 100));
+		const auto percent = tdesktop_playback_controls_download_percent(ready, total);
 		if (_loadingPercent != percent) {
 			_loadingPercent = percent;
 			_downloadProgress->setText(QString::number(percent) + '%');
@@ -417,24 +417,17 @@ void PlaybackControls::updatePlayPauseResumeState(const Player::TrackState &stat
 }
 
 void PlaybackControls::updateTimeTexts(const Player::TrackState &state) {
-	qint64 position = 0;
+	const auto time = tdesktop_playback_controls_time(
+		state.position,
+		state.length,
+		state.frequency,
+		Player::IsStoppedAtEnd(state.state),
+		Player::IsStoppedOrStopping(state.state));
+	_lastDurationMs = time.durationMs;
 
-	if (Player::IsStoppedAtEnd(state.state)) {
-		position = state.length;
-	} else if (!Player::IsStoppedOrStopping(state.state)) {
-		position = state.position;
-	} else {
-		position = 0;
-	}
-	auto playFrequency = state.frequency;
-	auto playAlready = position / playFrequency;
-	auto playLeft = (state.length / playFrequency) - playAlready;
-
-	_lastDurationMs = (state.length * crl::time(1000)) / playFrequency;
-
-	_timeAlready = Ui::FormatDurationText(playAlready);
+	_timeAlready = Ui::FormatDurationText(time.text.already);
 	auto minus = QChar(8722);
-	_timeLeft = minus + Ui::FormatDurationText(playLeft);
+	_timeLeft = minus + Ui::FormatDurationText(time.text.left);
 
 	if (_seekPositionMs < 0) {
 		refreshTimeTexts();
@@ -446,12 +439,12 @@ void PlaybackControls::refreshTimeTexts() {
 	auto timeAlready = _timeAlready;
 	auto timeLeft = _timeLeft;
 	if (_seekPositionMs >= 0) {
-		auto playAlready = _seekPositionMs / crl::time(1000);
-		auto playLeft = (_lastDurationMs / crl::time(1000)) - playAlready;
-
-		timeAlready = Ui::FormatDurationText(playAlready);
+		const auto time = tdesktop_playback_controls_seek_time(
+			_seekPositionMs,
+			_lastDurationMs);
+		timeAlready = Ui::FormatDurationText(time.already);
 		auto minus = QChar(8722);
-		timeLeft = minus + Ui::FormatDurationText(playLeft);
+		timeLeft = minus + Ui::FormatDurationText(time.left);
 	}
 
 	_playedAlready->setText(timeAlready, &alreadyChanged);

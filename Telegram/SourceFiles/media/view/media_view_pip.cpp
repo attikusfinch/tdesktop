@@ -18,6 +18,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "main/main_account.h"
 #include "main/main_session.h"
 #include "media/audio/media_audio.h"
+#include "media/player/media_player_progress_rust.h"
 #include "media/streaming/media_streaming_document.h"
 #include "media/streaming/media_streaming_player.h"
 #include "media/streaming/media_streaming_utility.h"
@@ -47,6 +48,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 namespace Media {
 namespace View {
+
+using namespace PipControlsRust;
+
 namespace {
 
 constexpr auto kPipLoaderPriority = 2;
@@ -1040,38 +1044,41 @@ void Pip::handleMouseMove(QPoint position) {
 }
 
 void Pip::setOverState(OverState state) {
-	if (_over == state) {
+	const auto update = tg_pip_hover_update(_over, state);
+	if (!update.changed) {
 		return;
 	}
-	const auto wasShown = ResolveShownOver(_over);
 	_over = state;
-	const auto nowAreShown = (ResolveShownOver(_over) != OverState::None);
-	if ((wasShown != OverState::None) != nowAreShown) {
+	if (update.visibilityChanged) {
 		_controlsShown.start(
 			[=] { _panel.update(); },
-			nowAreShown ? 0. : 1.,
-			nowAreShown ? 1. : 0.,
+			update.visible ? 0. : 1.,
+			update.visible ? 1. : 0.,
 			st::fadeWrapDuration,
 			anim::linear);
 	}
-	if (!_pressed) {
-		updateActiveState(wasShown);
+	if (_pressed == OverState::Unpressed) {
+		updateActiveState(update.previousShown);
 	}
 	_panel.update();
 }
 
 Pip::OverState Pip::shownActiveState() const {
-	return ResolveShownOver(_pressed.value_or(_over));
+	return tg_pip_shown_active(_over, _pressed);
 }
 
 float64 Pip::activeValue(const Button &button) const {
-	const auto shownState = ResolveShownOver(button.state);
+	const auto shownState = tg_pip_shown_active(
+		button.state,
+		OverState::Unpressed);
 	return button.active.value((shownActiveState() == shownState) ? 1. : 0.);
 }
 
 void Pip::updateActiveState(OverState wasShown) {
 	const auto check = [&](Button &button) {
-		const auto shownState = ResolveShownOver(button.state);
+		const auto shownState = tg_pip_shown_active(
+			button.state,
+			OverState::Unpressed);
 		const auto nowIsShown = (shownActiveState() == shownState);
 		if ((wasShown == shownState) != nowIsShown) {
 			button.active.start(
@@ -1090,12 +1097,6 @@ void Pip::updateActiveState(OverState wasShown) {
 	check(_volumeController);
 }
 
-Pip::OverState Pip::ResolveShownOver(OverState state) {
-	return (state == OverState::VolumeController)
-		? OverState::VolumeToggle
-		: state;
-}
-
 void Pip::handleMousePress(QPoint position, Qt::MouseButton button) {
 	const auto weak = base::make_weak(_panel.widget());
 	const auto guard = gsl::finally([&] {
@@ -1107,7 +1108,7 @@ void Pip::handleMousePress(QPoint position, Qt::MouseButton button) {
 		return;
 	}
 	_pressed = _over;
-	if (_over == OverState::Playback || _over == OverState::VolumeController) {
+	if (tg_pip_drags_control(_pressed)) {
 		_panel.setDragDisabled(true);
 	}
 	seekUpdate(position);
@@ -1128,30 +1129,34 @@ void Pip::handleMouseRelease(QPoint position, Qt::MouseButton button) {
 
 	volumeControllerUpdate(position);
 
-	const auto pressed = base::take(_pressed);
-	if (pressed && *pressed == OverState::Playback) {
+	const auto pressed = std::exchange(_pressed, OverState::Unpressed);
+	const auto action = tg_pip_release_action(pressed, _over, _panel.dragging());
+	switch (action) {
+	case ReleaseAction::Seek:
 		_panel.setDragDisabled(false);
 		seekFinish(_playbackProgress->value());
-	} else if (pressed && *pressed == OverState::VolumeController) {
+		return;
+	case ReleaseAction::Volume:
 		_panel.setDragDisabled(false);
 		_panel.update();
-	} else if (_panel.dragging() || !pressed || *pressed != _over) {
-		_lastHandledPress = std::nullopt;
-	} else {
-		_lastHandledPress = _over;
-		switch (_over) {
-		case OverState::Close: _panel.widget()->close(); break;
-		case OverState::Enlarge: _closeAndContinue(); break;
-		case OverState::VolumeToggle: volumeToggled(); break;
-		case OverState::Other: playbackPauseResume(); break;
-		}
+		return;
+	case ReleaseAction::Cancel:
+		_lastHandledPress = OverState::Unpressed;
+		return;
+	default: break;
+	}
+	_lastHandledPress = _over;
+	switch (action) {
+	case ReleaseAction::Close: _panel.widget()->close(); break;
+	case ReleaseAction::Enlarge: _closeAndContinue(); break;
+	case ReleaseAction::ToggleVolume: volumeToggled(); break;
+	case ReleaseAction::TogglePlayback: playbackPauseResume(); break;
+	default: break;
 	}
 }
 
 void Pip::handleDoubleClick(Qt::MouseButton button) {
-	if (_over != OverState::Other
-		|| !_lastHandledPress
-		|| *_lastHandledPress != _over) {
+	if (!tg_pip_double_click(_over, _lastHandledPress)) {
 		return;
 	}
 	playbackPauseResume(); // Un-click the first click.
@@ -1159,12 +1164,12 @@ void Pip::handleDoubleClick(Qt::MouseButton button) {
 }
 
 void Pip::seekUpdate(QPoint position) {
-	if (!_pressed || *_pressed != OverState::Playback) {
+	if (_pressed != OverState::Playback) {
 		return;
 	}
-	const auto unbound = (position.x() - _playback.icon.x())
-		/ float64(_playback.icon.width());
-	const auto progress = std::clamp(unbound, 0., 1.);
+	const auto progress = tg_pip_slider_value(
+		position.x() - _playback.icon.x(),
+		_playback.icon.width());
 	seekProgress(progress);
 }
 
@@ -1175,14 +1180,14 @@ void Pip::seekProgress(float64 value) {
 
 	_playbackProgress->setValue(value, false);
 
-	const auto positionMs = std::clamp(
-		static_cast<crl::time>(value * _lastDurationMs),
-		crl::time(0),
+	const auto positionMs = PlayerProgressRust::tdesktop_player_progress_seek_position(
+		value,
 		_lastDurationMs);
 	if (_seekPositionMs != positionMs) {
 		_seekPositionMs = positionMs;
-		if (!_instance->player().paused()
-			&& !_instance->player().finished()) {
+		if (tg_pip_seek_should_pause(
+				_instance->player().paused(),
+				_instance->player().finished())) {
 			_pausedBySeek = true;
 			playbackPauseResume();
 		}
@@ -1195,12 +1200,13 @@ void Pip::seekFinish(float64 value) {
 		return;
 	}
 
-	const auto positionMs = std::clamp(
-		static_cast<crl::time>(value * _lastDurationMs),
-		crl::time(0),
+	const auto positionMs = PlayerProgressRust::tdesktop_player_progress_seek_position(
+		value,
 		_lastDurationMs);
 	_seekPositionMs = -1;
-	_startPaused = !_pausedBySeek && !_instance->player().finished();
+	_startPaused = tg_pip_seek_start_paused(
+		_pausedBySeek,
+		_instance->player().finished());
 	restartAtSeekPosition(positionMs);
 }
 
@@ -1215,17 +1221,17 @@ void Pip::volumeChanged(float64 volume) {
 
 void Pip::volumeToggled() {
 	const auto volume = Core::App().settings().videoVolume();
-	volumeChanged(volume ? 0. : _lastPositiveVolume);
+	volumeChanged(tg_pip_toggled_volume(volume, _lastPositiveVolume));
 	_panel.update();
 }
 
 void Pip::volumeControllerUpdate(QPoint position) {
-	if (!_pressed || *_pressed != OverState::VolumeController) {
+	if (_pressed != OverState::VolumeController) {
 		return;
 	}
-	const auto unbound = (position.x() - _volumeController.icon.x())
-		/ float64(_volumeController.icon.width());
-	const auto value = std::clamp(unbound, 0., 1.);
+	const auto value = tg_pip_slider_value(
+		position.x() - _volumeController.icon.x(),
+		_volumeController.icon.width());
 	volumeChanged(value);
 	_panel.update();
 }
@@ -1665,27 +1671,26 @@ void Pip::handleStreamingUpdate(Streaming::Update &&update) {
 void Pip::updatePlaybackState() {
 	const auto state = _instance->player().prepareLegacyState();
 	updatePlayPauseResumeState(state);
-	if (state.position == kTimeUnknown
-		|| state.length == kTimeUnknown
-		|| _pausedBySeek) {
+	if (!tg_pip_update_progress(
+			state.position,
+			state.length,
+			kTimeUnknown,
+			_pausedBySeek)) {
 		return;
 	}
 	_playbackProgress->updateState(state);
 	updatePowerSaveBlocker(state);
 
-	qint64 position = 0;
-	if (Player::IsStoppedAtEnd(state.state)) {
-		position = state.length;
-	} else if (!Player::IsStoppedOrStopping(state.state)) {
-		position = state.position;
-	} else {
-		position = 0;
-	}
-	const auto playFrequency = state.frequency;
-	_lastDurationMs = (state.length * crl::time(1000)) / playFrequency;
+	const auto times = tg_pip_playback_times(
+		state.position,
+		state.length,
+		state.frequency,
+		Player::IsStoppedAtEnd(state.state),
+		Player::IsStoppedOrStopping(state.state));
+	_lastDurationMs = times.durationMs;
 
 	if (_seekPositionMs < 0) {
-		updatePlaybackTexts(position, state.length, playFrequency);
+		updatePlaybackTexts(times.position, state.length, state.frequency);
 	}
 }
 
@@ -1705,11 +1710,10 @@ void Pip::updatePlaybackTexts(
 		int64 position,
 		int64 length,
 		int64 frequency) {
-	const auto playAlready = position / frequency;
-	const auto playLeft = (length / frequency) - playAlready;
-	const auto already = Ui::FormatDurationText(playAlready);
+	const auto seconds = tg_pip_playback_seconds(position, length, frequency);
+	const auto already = Ui::FormatDurationText(seconds.elapsed);
 	const auto minus = QChar(8722);
-	const auto left = minus + Ui::FormatDurationText(playLeft);
+	const auto left = minus + Ui::FormatDurationText(seconds.remaining);
 	if (_timeAlready == already && _timeLeft == left) {
 		return;
 	}
@@ -1724,19 +1728,23 @@ void Pip::handleStreamingError(Streaming::Error &&error) {
 }
 
 void Pip::playbackPauseResume() {
-	if (_instance->player().failed()) {
+	const auto &player = _instance->player();
+	switch (tg_pip_playback_action(
+			player.failed().has_value(),
+			player.finished(),
+			player.active(),
+			player.paused())) {
+	case PlaybackAction::Close:
 		_panel.widget()->close();
-	} else if (_instance->player().finished()
-		|| !_instance->player().active()) {
+		return;
+	case PlaybackAction::Restart:
 		_startPaused = false;
 		restartAtSeekPosition(0);
-	} else if (_instance->player().paused()) {
-		_instance->resume();
-		updatePlaybackState();
-	} else {
-		_instance->pause();
-		updatePlaybackState();
+		return;
+	case PlaybackAction::Resume: _instance->resume(); break;
+	case PlaybackAction::Pause: _instance->pause(); break;
 	}
+	updatePlaybackState();
 }
 
 void Pip::restartAtSeekPosition(crl::time position) {
@@ -1865,21 +1873,13 @@ QRect Pip::countRadialRect() const {
 }
 
 Pip::OverState Pip::computeState(QPoint position) const {
-	if (!_panel.inner().contains(position)) {
-		return OverState::None;
-	} else if (_close.area.contains(position)) {
-		return OverState::Close;
-	} else if (_enlarge.area.contains(position)) {
-		return OverState::Enlarge;
-	} else if (_playback.area.contains(position)) {
-		return OverState::Playback;
-	} else if (_volumeToggle.area.contains(position)) {
-		return OverState::VolumeToggle;
-	} else if (_volumeController.area.contains(position)) {
-		return OverState::VolumeController;
-	} else {
-		return OverState::Other;
-	}
+	return tg_pip_hit_state(
+		_panel.inner().contains(position),
+		_close.area.contains(position),
+		_enlarge.area.contains(position),
+		_playback.area.contains(position),
+		_volumeToggle.area.contains(position),
+		_volumeController.area.contains(position));
 }
 
 void Pip::waitingAnimationCallback() {

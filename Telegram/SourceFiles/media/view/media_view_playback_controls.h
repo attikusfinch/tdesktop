@@ -142,6 +142,7 @@ private:
 	object_ptr<Ui::LabelSimple> _downloadProgress = { nullptr };
 	object_ptr<Ui::CrossFadeLabel> _timestampLabel = { nullptr };
 	std::vector<TimestampData> _timestamps;
+	std::vector<float64> _timestampPositions;
 	int _currentTimestampIndex = -1;
 	std::unique_ptr<Player::SpeedController> _speedController;
 	std::unique_ptr<Ui::FadeAnimation> _fadeAnimation;

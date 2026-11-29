@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #pragma once
 
 #include "data/data_file_origin.h"
+#include "media/view/media_view_pip_controls_rust.h"
 #include "media/streaming/media_streaming_instance.h"
 #include "media/media_common.h"
 #include "ui/effects/animations.h"
@@ -159,15 +160,7 @@ public:
 	[[nodiscard]] std::shared_ptr<Streaming::Document> shared() const;
 
 private:
-	enum class OverState {
-		None,
-		Close,
-		Enlarge,
-		Playback,
-		VolumeToggle,
-		VolumeController,
-		Other,
-	};
+	using OverState = PipControlsRust::OverState;
 	enum class ThumbState {
 		Empty,
 		Inline,
@@ -227,8 +220,6 @@ private:
 	[[nodiscard]] float64 activeValue(const Button &button) const;
 	void updateActiveState(OverState was);
 	void updatePlaybackTexts(int64 position, int64 length, int64 frequency);
-
-	[[nodiscard]] static OverState ResolveShownOver(OverState state);
 
 	[[nodiscard]] Ui::GL::ChosenRenderer chooseRenderer(
 		Ui::GL::Capabilities capabilities);
@@ -299,8 +290,8 @@ private:
 	crl::time _seekPositionMs = -1;
 	crl::time _lastDurationMs = 0;
 	OverState _over = OverState::None;
-	std::optional<OverState> _pressed;
-	std::optional<OverState> _lastHandledPress;
+	OverState _pressed = OverState::Unpressed;
+	OverState _lastHandledPress = OverState::Unpressed;
 	Button _close;
 	Button _enlarge;
 	Button _playback;
