@@ -266,6 +266,7 @@ PRIVATE
     editor/video/video_clip.h
     editor/video/video_editor_common.cpp
     editor/video/video_editor_common.h
+    editor/video/video_editor_settings_rust.h
 
     ui/boxes/about_cocoon_box.h
     ui/boxes/about_cocoon_box.cpp
