@@ -297,8 +297,7 @@ pub extern "C" fn tdesktop_inline_download_progress(
 
 #[repr(C)]
 pub struct Download {
-    url: Utf16,
-    path: Utf16,
+    entry: *const c_void,
     total: u64,
     ready: u64,
 }
@@ -309,6 +308,10 @@ pub struct DownloadBot {
     count: usize,
 }
 
+type WriteDownloadU32 = unsafe extern "C" fn(*mut c_void, u32);
+type WriteDownloadGroup = unsafe extern "C" fn(*mut c_void, u64, u32);
+type WriteDownloadEntry = unsafe extern "C" fn(*mut c_void, *const c_void);
+
 #[no_mangle]
 pub unsafe extern "C" fn tdesktop_inline_downloads_serialize(
     bots: *const DownloadBot,
@@ -316,89 +319,55 @@ pub unsafe extern "C" fn tdesktop_inline_downloads_serialize(
     entries: *const Download,
     entry_count: usize,
     context: *mut c_void,
-    write: WriteBytes,
+    write_u32: WriteDownloadU32,
+    write_group: WriteDownloadGroup,
+    write_entry: WriteDownloadEntry,
 ) {
     let mut entries = unsafe { input_slice(entries, entry_count) };
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&1u32.to_be_bytes());
-    bytes.extend_from_slice(&(bot_count as u32).to_be_bytes());
+    unsafe {
+        write_u32(context, 1);
+        write_u32(context, bot_count as u32);
+    }
     for bot in unsafe { input_slice(bots, bot_count) } {
-        bytes.extend_from_slice(&bot.id.to_be_bytes());
-        let count_offset = bytes.len();
-        bytes.extend_from_slice(&0u32.to_be_bytes());
+        unsafe { write_group(context, bot.id, bot.count as u32) };
         let (group, rest) = entries.split_at(bot.count);
         entries = rest;
-        let mut count = 0u32;
-        for entry in group
-            .iter()
-            .filter(|entry| complete(entry.total, entry.ready))
-        {
-            for text in [entry.url, entry.path] {
-                let units = (!text.data.is_null()).then(|| unsafe { text.units() });
-                write_string(&mut bytes, units);
-            }
-            bytes.extend_from_slice(&entry.total.to_be_bytes());
-            count += 1;
+        for entry in group.iter().filter(|entry| complete(entry.total, entry.ready)) {
+            unsafe { write_entry(context, entry.entry) };
         }
-        bytes[count_offset..count_offset + 4].copy_from_slice(&count.to_be_bytes());
     }
-    unsafe { write(context, bytes.as_ptr(), bytes.len()) };
 }
 
-type ReadDownloads = unsafe extern "C" fn(*mut c_void, u64, *const Download, usize) -> bool;
-
-fn decode_downloads(
-    mut reader: Reader<'_>,
-    context: *mut c_void,
-    read: ReadDownloads,
-) -> Option<()> {
-    if reader.u32()? != 1 {
-        return None;
-    }
-    let mut strings = Vec::new();
-    let mut entries = Vec::new();
-    let bot_count = reader.count(4096, 12)?;
-    for index in 0..bot_count {
-        let id = reader.u64()?;
-        let count = reader.u32()? as usize;
-        if count > 16384 {
-            return None;
-        }
-        entries.clear();
-        strings.clear();
-        for _ in 0..count {
-            // Older writers counted unfinished downloads but omitted their records.
-            if index + 1 == bot_count && reader.0.is_empty() {
-                break;
-            }
-            let url = reader.string()?;
-            let path = reader.string()?;
-            let total = reader.u64()?;
-            if total == 0 || total > (i64::MAX as u64) {
-                return None;
-            }
-            entries.push(Download {
-                url: Utf16::borrowed(&url),
-                path: Utf16::borrowed(&path),
-                total,
-                ready: total,
-            });
-            strings.push((url, path));
-        }
-        if !unsafe { read(context, id, entries.as_ptr(), entries.len()) } {
-            return None;
-        }
-    }
-    reader.0.is_empty().then_some(())
-}
+type ReadDownloadU32 = unsafe extern "C" fn(*mut c_void) -> u32;
+type ReadDownloadGroup = unsafe extern "C" fn(*mut c_void, *mut u32) -> u64;
+type BeginDownloadGroup = unsafe extern "C" fn(*mut c_void, u64, u32) -> bool;
+type ReadDownloadEntry = unsafe extern "C" fn(*mut c_void);
 
 #[no_mangle]
 pub unsafe extern "C" fn tdesktop_inline_downloads_deserialize(
-    data: *const u8,
-    size: usize,
     context: *mut c_void,
-    read: ReadDownloads,
+    read_u32: ReadDownloadU32,
+    read_group: ReadDownloadGroup,
+    begin_group: BeginDownloadGroup,
+    read_entry: ReadDownloadEntry,
 ) -> bool {
-    let reader = Reader(unsafe { input_slice(data, size) });
-    decode_downloads(reader, context, read).is_some()
+    if unsafe { read_u32(context) } != 1 {
+        return false;
+    }
+    let bot_count = unsafe { read_u32(context) };
+    if !(1..=4096).contains(&bot_count) {
+        return false;
+    }
+    for _ in 0..bot_count {
+        let mut count = 0;
+        let id = unsafe { read_group(context, &mut count) };
+        if count > 16384 || !unsafe { begin_group(context, id, count) } {
+            return false;
+        }
+        // Qt's extracted values are used even when the stream has an error.
+        for _ in 0..count {
+            unsafe { read_entry(context) };
+        }
+    }
+    true
 }

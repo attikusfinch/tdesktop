@@ -28,6 +28,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "base/call_delayed.h"
 
+#include <QtCore/QBuffer>
+#include <QtCore/QDataStream>
+
 namespace InlineBots {
 namespace {
 
@@ -300,42 +303,61 @@ void Downloads::read() {
 
 	Assert(_lists.empty());
 
+	auto stream = QDataStream(&bytes, QIODevice::ReadOnly);
+	stream.setVersion(QDataStream::Qt_5_1);
+
 	struct Decoded {
+		QDataStream &stream;
+		DownloadId &lastId;
 		base::flat_map<PeerId, List> lists;
-		DownloadId lastId = 0;
+		List *current = nullptr;
 	};
-	auto decoded = Decoded{ .lastId = _autoIncrementId };
+	auto decoded = Decoded{ stream, _autoIncrementId, {} };
+	const auto readU32 = [](void *context) -> std::uint32_t {
+		auto &result = *static_cast<Decoded*>(context);
+		quint32 value = 0;
+		result.stream >> value;
+		return value;
+	};
 	const auto readGroup = [](
 			void *context,
+			std::uint32_t *count) -> std::uint64_t {
+		auto &result = *static_cast<Decoded*>(context);
+		quint64 rawBotId = 0;
+		quint32 entries = 0;
+		result.stream >> rawBotId >> entries;
+		*count = entries;
+		return rawBotId;
+	};
+	const auto beginGroup = [](
+			void *context,
 			std::uint64_t rawBotId,
-			const Rust::Download *entries,
-			std::size_t count) {
+			std::uint32_t count) {
 		auto &result = *static_cast<Decoded*>(context);
 		const auto botId = DeserializePeerId(rawBotId);
 		if (!botId || !peerIsUser(botId) || result.lists.contains(botId)) {
 			return false;
 		}
-		auto &list = result.lists[botId].list;
-		list.reserve(count);
-		for (auto i = std::size_t(); i != count; ++i) {
-			const auto &entry = entries[i];
-			list.push_back({
-				.id = ++result.lastId,
-				.url = Rust::FromUtf16(entry.url),
-				.path = Rust::FromUtf16(entry.path),
-				.ready = entry.ready,
-				.total = entry.total,
-			});
-		}
+		result.current = &result.lists[botId];
+		result.current->list.reserve(count);
 		return true;
 	};
+	const auto readEntry = [](void *context) {
+		auto &result = *static_cast<Decoded*>(context);
+		auto entry = DownloadsEntry();
+		auto size = int64();
+		result.stream >> entry.url >> entry.path >> size;
+		entry.total = entry.ready = size;
+		entry.id = ++result.lastId;
+		result.current->list.push_back(std::move(entry));
+	};
 	if (Rust::tdesktop_inline_downloads_deserialize(
-			reinterpret_cast<const std::uint8_t*>(bytes.constData()),
-			std::size_t(bytes.size()),
 			&decoded,
-			readGroup)) {
+			readU32,
+			readGroup,
+			beginGroup,
+			readEntry)) {
 		_lists = std::move(decoded.lists);
-		_autoIncrementId = decoded.lastId;
 	}
 }
 
@@ -350,21 +372,41 @@ void Downloads::write() {
 		});
 		for (const auto &entry : list.list) {
 			entries.push_back({
-				.url = Rust::ToUtf16(entry.url),
-				.path = Rust::ToUtf16(entry.path),
+				.entry = &entry,
 				.total = entry.total,
 				.ready = entry.ready,
 			});
 		}
 	}
 	auto bytes = QByteArray();
+	auto buffer = QBuffer(&bytes);
+	buffer.open(QIODevice::WriteOnly);
+	auto stream = QDataStream(&buffer);
+	stream.setVersion(QDataStream::Qt_5_1);
+	const auto writeU32 = [](void *context, std::uint32_t value) {
+		*static_cast<QDataStream*>(context) << quint32(value);
+	};
+	const auto writeGroup = [](
+			void *context,
+			std::uint64_t id,
+			std::uint32_t count) {
+		*static_cast<QDataStream*>(context) << quint64(id) << quint32(count);
+	};
+	const auto writeEntry = [](void *context, const void *data) {
+		const auto &entry = *static_cast<const DownloadsEntry*>(data);
+		*static_cast<QDataStream*>(context)
+			<< entry.url << entry.path << entry.total;
+	};
 	Rust::tdesktop_inline_downloads_serialize(
 		bots.data(),
 		bots.size(),
 		entries.data(),
 		entries.size(),
-		&bytes,
-		Rust::SaveBytes);
+		&stream,
+		writeU32,
+		writeGroup,
+		writeEntry);
+	buffer.close();
 	_session->local().writeInlineBotsDownloads(bytes);
 }
 
