@@ -9,6 +9,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "base/object_ptr.h"
 #include "ui/chat/attach/attach_abstract_single_preview.h"
+#include "ui/chat/attach/attach_abstract_single_file_preview_rust.h"
 #include "ui/chat/attach/attach_controls.h"
 #include "ui/effects/round_checkbox.h"
 
@@ -77,8 +78,6 @@ private:
 	[[nodiscard]] QRect captionRect() const;
 	[[nodiscard]] QRect nameRect() const;
 	[[nodiscard]] bool isOverName(QPoint point) const;
-	[[nodiscard]] bool selectingByClick(
-		Qt::KeyboardModifiers modifiers) const;
 	void applyCursor(style::cursor cursor);
 
 	const style::ComposeControls &_st;
@@ -94,11 +93,7 @@ private:
 	RoundCheckbox _selectCheck;
 
 	style::cursor _cursor = style::cur_default;
-	bool _namePressed = false;
-	bool _renameEnabled = false;
-	bool _selectable = false;
-	bool _selectionMode = false;
-	bool _selectPressed = false;
+	SingleFilePreviewRust::Interaction _interaction = {};
 
 };
 
