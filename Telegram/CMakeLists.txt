@@ -1779,6 +1779,7 @@ PRIVATE
     media/stories/media_stories_caption_full_view.h
     media/stories/media_stories_controller.cpp
     media/stories/media_stories_controller.h
+    media/stories/media_stories_controller_rust.h
     media/stories/media_stories_delegate.cpp
     media/stories/media_stories_delegate.h
     media/stories/media_stories_header.cpp
