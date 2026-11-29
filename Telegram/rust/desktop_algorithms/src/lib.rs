@@ -33,6 +33,7 @@ mod dialogs_pinned;
 mod download_sessions;
 mod downloads_history;
 mod drafts;
+mod editor_audio_timeline;
 mod editor_color_picker;
 mod editor_crop;
 mod editor_history;

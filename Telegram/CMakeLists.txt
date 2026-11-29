@@ -1041,6 +1041,7 @@ PRIVATE
     editor/controllers/stickers_panel_controller.h
     editor/editor_audio_timeline.cpp
     editor/editor_audio_timeline.h
+    editor/editor_audio_timeline_rust.h
     editor/editor_caption_bar.cpp
     editor/editor_caption_bar.h
     editor/editor_gif.cpp

@@ -7,6 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "editor/editor_audio_timeline.h"
 
+#include "editor/editor_audio_timeline_rust.h"
 #include "editor/video/video_segment_player.h"
 #include "editor/video/video_timeline_seeker.h"
 #include "editor/editor_audio_menu.h"
@@ -19,15 +20,17 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "styles/style_audio_disc_button.h"
 #include "styles/style_editor.h"
 
+#include <array>
 #include <QtCore/QFileInfo>
 #include <QtGui/QContextMenuEvent>
 #include <QtGui/QLinearGradient>
 
 namespace Editor {
+
+using namespace AudioTimelineRust;
+
 namespace {
 
-constexpr auto kWaveformBarDuration = crl::time(20);
-constexpr auto kMaxWaveformBars = 16384;
 constexpr auto kLoadedDuration = crl::time(600);
 
 [[nodiscard]] TrimTimelineDescriptor TrimDescriptor(const AudioTrack &track) {
@@ -79,9 +82,12 @@ const std::shared_ptr<AudioTrack> &AudioTimeline::track() const {
 }
 
 void AudioTimeline::setPlaying(bool playing) {
-	if (playing == (_player != nullptr)) {
-		return;
-	} else if (!playing) {
+	switch (tdesktop_editor_audio_timeline_play_action(
+		playing,
+		_player != nullptr)) {
+	case PlayAction::Keep: return;
+	case PlayAction::Start: break;
+	case PlayAction::Stop:
 		_seeker = nullptr;
 		_player = nullptr;
 		return;
@@ -119,10 +125,7 @@ void AudioTimeline::contextMenuEvent(QContextMenuEvent *e) {
 }
 
 void AudioTimeline::loadWaveform() {
-	const auto count = int(std::clamp(
-		duration() / kWaveformBarDuration,
-		crl::time(1),
-		crl::time(kMaxWaveformBars)));
+	const auto count = tdesktop_editor_audio_timeline_bar_count(duration());
 	const auto weak = base::make_weak(this);
 	_waveformCancel = std::make_shared<std::atomic<bool>>(false);
 	const auto cancel = _waveformCancel;
@@ -134,10 +137,9 @@ void AudioTimeline::loadWaveform() {
 				return;
 			}
 			_waveform = result;
-			_waveformMax = 0;
-			for (const auto bar : result->bars) {
-				accumulate_max(_waveformMax, int(bar));
-			}
+			_waveformMax = tdesktop_editor_audio_timeline_peak(
+				result->bars.data(),
+				result->bars.size());
 			_loadedAnimation.start(
 				[=] { update(); },
 				0.,
@@ -163,55 +165,58 @@ void AudioTimeline::paintWaveform(QPainter &p, const QRect &strip) {
 		return;
 	}
 	const auto &bars = _waveform->bars;
-	const auto count = int(bars.size());
-	const auto slots = std::max(
-		strip.width() / st::photoEditorAudioTimelineBarSkip,
-		1);
-	const auto spacing = strip.width() / float64(slots);
-	const auto from = float64(visibleFrom());
-	const auto span = visibleSpan();
-	const auto barDuration = float64(duration()) / count;
+	const auto slots = tdesktop_editor_audio_timeline_slots(
+		strip.width(),
+		st::photoEditorAudioTimelineBarSkip);
 	const auto barWidth = float64(st::photoEditorAudioTimelineBarWidth);
-	const auto minHeight = float64(st::photoEditorAudioTimelineBarMin);
-	const auto ratio = st::photoEditorAudioTimelineBarRatio;
+	const auto view = WaveformView{
+		.duration = duration(),
+		.from = visibleFrom(),
+		.span = visibleSpan(),
+		.barWidth = barWidth,
+		.minHeight = float64(st::photoEditorAudioTimelineBarMin),
+		.ratio = st::photoEditorAudioTimelineBarRatio,
+		.x = strip.x(),
+		.bottom = rect::bottom(strip),
+		.width = strip.width(),
+		.height = strip.height(),
+		.slots = slots,
+		.peak = _waveformMax,
+	};
 	auto color = st::videoTimelineFg->c;
 	color.setAlphaF(st::photoEditorAudioTimelineBarOpacity * loaded);
 	p.setPen(Qt::NoPen);
 	p.setBrush(color);
-	const auto bottom = float64(rect::bottom(strip));
-	for (auto i = 0; i != slots; ++i) {
-		const auto slotFrom = (from + i * span / slots) / barDuration;
-		const auto slotTill = (from + (i + 1) * span / slots) / barDuration;
-		const auto first = std::clamp(
-			int(std::floor(slotFrom)),
-			0,
-			count - 1);
-		const auto last = std::clamp(
-			int(std::ceil(slotTill)) - 1,
+	std::array<Bar, 64> batch;
+	for (auto first = 0; first < slots;) {
+		const auto count = std::min(slots - first, int(batch.size()));
+		tdesktop_editor_audio_timeline_bars(
+			bars.data(),
+			bars.size(),
+			view,
 			first,
-			count - 1);
-		auto peak = uint16(0);
-		for (auto j = first; j <= last; ++j) {
-			accumulate_max(peak, bars[j]);
+			batch.data(),
+			count);
+		for (auto i = 0; i < count; ++i) {
+			const auto &bar = batch[i];
+			p.drawRoundedRect(
+				QRectF(bar.x, bar.y, barWidth, bar.height),
+				barWidth / 2.,
+				barWidth / 2.);
 		}
-		const auto x = strip.x()
-			+ i * spacing
-			+ (spacing - barWidth) / 2.;
-		const auto height = std::max(
-			peak / float64(_waveformMax) * strip.height() * ratio,
-			minHeight);
-		p.drawRoundedRect(
-			QRectF(x, bottom - height, barWidth, height),
-			barWidth / 2.,
-			barWidth / 2.);
+		first += count;
 	}
 }
 
 void AudioTimeline::paintText(QPainter &p, const QRect &strip) {
-	const auto left = std::max(xAt(from()), strip.x());
-	const auto right = std::min(xAt(till()), rect::right(strip));
-	const auto skip = st::photoEditorAudioTimelineTextSkip;
-	const auto available = right - left - 2 * skip;
+	const auto left = xAt(from());
+	const auto right = xAt(till());
+	const auto available = tdesktop_editor_audio_timeline_available(
+		left,
+		right,
+		strip.x(),
+		rect::right(strip),
+		st::photoEditorAudioTimelineTextSkip);
 	const auto icon = st::photoEditorAudioTimelineIcon;
 	if (available <= icon) {
 		return;
@@ -221,16 +226,25 @@ void AudioTimeline::paintText(QPainter &p, const QRect &strip) {
 	const auto dotSkip = (_performer.isEmpty() || _title.isEmpty())
 		? 0
 		: int(st::photoEditorAudioTimelineDotSkip);
-	const auto full = icon
-		+ st::photoEditorAudioTimelineIconSkip
-		+ (_performer.isEmpty() ? 0 : authorFont->width(_performer))
-		+ dotSkip
-		+ (_title.isEmpty() ? 0 : titleFont->width(_title));
-	const auto shown = std::min(full, available);
-	const auto x = (left + right) / 2 - shown / 2;
+	const auto author = _performer.isEmpty()
+		? 0
+		: authorFont->width(_performer);
+	const auto title = _title.isEmpty() ? 0 : titleFont->width(_title);
+	const auto label = tdesktop_editor_audio_timeline_label(
+		left,
+		right,
+		strip.x(),
+		rect::right(strip),
+		available,
+		icon,
+		st::photoEditorAudioTimelineIconSkip,
+		author,
+		dotSkip,
+		title);
+	const auto shown = label.width;
 	const auto centerY = rect::center(strip).y();
-	if (full <= available) {
-		paintTextLine(p, x, centerY, shown);
+	if (!label.fade) {
+		paintTextLine(p, label.x, centerY, shown);
 		return;
 	}
 	const auto ratio = style::DevicePixelRatio();
@@ -250,7 +264,7 @@ void AudioTimeline::paintText(QPainter &p, const QRect &strip) {
 		q.setCompositionMode(QPainter::CompositionMode_DestinationIn);
 		q.fillRect(QRectF(shown - fade, 0, fade, strip.height()), gradient);
 	}
-	p.drawImage(x, strip.y(), image);
+	p.drawImage(label.x, strip.y(), image);
 }
 
 void AudioTimeline::paintTextLine(
@@ -272,7 +286,10 @@ void AudioTimeline::paintTextLine(
 		const auto &font = st::photoEditorAudioTimelineAuthorFont;
 		p.setFont(font);
 		p.drawText(
-			QPointF(x, centerY - font->height / 2. + font->ascent),
+			QPointF(x, tdesktop_editor_audio_timeline_baseline(
+				centerY,
+				font->height,
+				font->ascent)),
 			_performer);
 		x += font->width(_performer);
 	}
@@ -291,7 +308,10 @@ void AudioTimeline::paintTextLine(
 		const auto &font = st::photoEditorAudioTimelineFont;
 		p.setFont(font);
 		p.drawText(
-			QPointF(x, centerY - font->height / 2. + font->ascent),
+			QPointF(x, tdesktop_editor_audio_timeline_baseline(
+				centerY,
+				font->height,
+				font->ascent)),
 			_title);
 	}
 	p.setClipping(false);
