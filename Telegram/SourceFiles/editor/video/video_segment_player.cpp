@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "editor/video/video_segment_player.h"
 
+#include "editor/video/video_segment_player_rust.h"
+
 #include "logs.h"
 #include "media/player/media_player_instance.h"
 #include "media/streaming/media_streaming_common.h"
@@ -16,6 +18,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "media/streaming/media_streaming_player.h"
 
 namespace Editor {
+
+using namespace VideoSegmentPlayerRust;
 namespace {
 
 [[nodiscard]] Media::Streaming::FrameRequest FrameRequestFor(
@@ -85,18 +89,16 @@ bool SegmentPlayer::ready() const {
 		&& (_options.audio || !_instance->player().videoSize().isEmpty());
 }
 
-crl::time SegmentPlayer::segmentTill() const {
-	return (_till > _from)
-		? _till
-		: std::numeric_limits<crl::time>::max();
+bool SegmentPlayer::held() const {
+	return tdesktop_video_segment_player_held(_paused, _seeking);
 }
 
 void SegmentPlayer::setSegment(crl::time from, crl::time till) {
-	_from = std::max(from, crl::time(0));
-	_till = (till > _from) ? till : 0;
-	const auto outside = (_position < _from)
-		|| (_position >= segmentTill());
-	if (outside && !held()) {
+	const auto segment = tdesktop_video_segment_player_segment(from, till);
+	_from = segment.from;
+	_till = segment.till;
+	if (tdesktop_video_segment_player_restart_outside(
+			segment, _position, held())) {
 		restart(_from);
 	}
 }
@@ -118,13 +120,20 @@ void SegmentPlayer::restart(crl::time position) {
 	}
 	using namespace Media::Streaming;
 	keepLastFrame();
-	_position = std::clamp(position, _from, segmentTill());
+	_position = tdesktop_video_segment_player_clamp({ _from, _till }, position);
 	auto options = PlaybackOptions();
-	options.mode = _options.audio
-		? Mode::Audio
-		: (_sound && !_soundFailed)
-		? Mode::Both
-		: Mode::Video;
+	switch (tdesktop_video_segment_player_mode(
+			_options.audio, _sound, _soundFailed)) {
+	case PlaybackMode::Audio:
+		options.mode = Mode::Audio;
+		break;
+	case PlaybackMode::Both:
+		options.mode = Mode::Both;
+		break;
+	case PlaybackMode::Video:
+		options.mode = Mode::Video;
+		break;
+	}
 	options.position = _position;
 	options.volume = _volume;
 	options.loop = false;
@@ -185,7 +194,8 @@ void SegmentPlayer::setVolume(float64 volume) {
 }
 
 void SegmentPlayer::setSound(bool sound) {
-	if (_options.audio || (_sound == sound)) {
+	if (!tdesktop_video_segment_player_change_sound(
+			_options.audio, _sound, sound)) {
 		return;
 	}
 	_sound = sound;
@@ -222,9 +232,11 @@ void SegmentPlayer::handleError() {
 		"retrying: %3"
 		).arg(_path
 		).arg(_options.audio
-		).arg(_sound && !_soundFailed && !_options.audio));
+		).arg(tdesktop_video_segment_player_use_sound(
+		_options.audio, _sound, _soundFailed)));
 	_instance = nullptr;
-	if (_sound && !_soundFailed && !_options.audio) {
+	if (tdesktop_video_segment_player_use_sound(
+			_options.audio, _sound, _soundFailed)) {
 		_soundFailed = true;
 		start();
 	}
@@ -233,16 +245,20 @@ void SegmentPlayer::handleError() {
 
 void SegmentPlayer::handlePosition(crl::time position) {
 	_position = position;
-	if (held()) {
+	switch (tdesktop_video_segment_player_position(
+			{ _from, _till }, _position, held())) {
+	case PositionAction::Hold:
 		_instance->pause();
 		_repaints.fire({});
-		return;
-	} else if (_position >= segmentTill()) {
+		break;
+	case PositionAction::Repeat:
 		restart(_from);
-		return;
+		break;
+	case PositionAction::Publish:
+		_positionUpdates.fire_copy(_position);
+		_repaints.fire({});
+		break;
 	}
-	_positionUpdates.fire_copy(_position);
-	_repaints.fire({});
 }
 
 QImage SegmentPlayer::frame(QSize size) {

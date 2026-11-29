@@ -8,14 +8,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "editor/video/video_timeline_seeker.h"
 
 #include "editor/video/video_segment_player.h"
+#include "editor/video/video_timeline_rust.h"
 #include "editor/editor_trim_timeline.h"
 
 namespace Editor {
-namespace {
-
-constexpr auto kSeekThrottle = crl::time(120);
-
-} // namespace
 
 TimelineSeeker::TimelineSeeker(
 	not_null<TrimTimeline*> timeline,
@@ -67,8 +63,9 @@ TimelineSeeker::~TimelineSeeker() {
 
 void TimelineSeeker::seek(crl::time position) {
 	_pending = position;
-	if (!_timer.isActive()) {
-		_timer.callOnce(kSeekThrottle);
+	if (const auto delay = VideoTimelineRust::tdesktop_video_timeline_seek_delay(
+			_timer.isActive())) {
+		_timer.callOnce(delay);
 	}
 }
 
@@ -78,9 +75,12 @@ void TimelineSeeker::finishDragging() {
 	_pending = -1;
 	const auto from = _timeline->from();
 	const auto till = _timeline->till();
-	const auto resume = std::clamp(latest, from, till);
+	const auto resume = VideoTimelineRust::tdesktop_video_timeline_resume(
+		latest,
+		from,
+		till);
 	_player->setSeeking(false);
-	_player->restart((resume >= till) ? from : resume);
+	_player->restart(resume);
 }
 
 } // namespace Editor

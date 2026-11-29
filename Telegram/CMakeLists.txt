@@ -1085,8 +1085,10 @@ PRIVATE
     editor/video/video_quality_slider.h
     editor/video/video_segment_player.cpp
     editor/video/video_segment_player.h
+    editor/video/video_segment_player_rust.h
     editor/video/video_timeline.cpp
     editor/video/video_timeline.h
+    editor/video/video_timeline_rust.h
     editor/video/video_timeline_seeker.cpp
     editor/video/video_timeline_seeker.h
     editor/video_item_timeline.cpp
