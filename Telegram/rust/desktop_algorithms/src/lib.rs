@@ -198,6 +198,7 @@ mod user_privacy;
 mod video_editor_settings;
 mod video_segment_player;
 mod video_timeline;
+mod video_transcode_geometry;
 mod voice_codec;
 mod voice_record_bar;
 mod voice_transcription;

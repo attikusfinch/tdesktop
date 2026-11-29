@@ -356,6 +356,7 @@ PRIVATE
     media/media_video_canvas.h
     media/media_video_encode.cpp
     media/media_video_encode.h
+    media/media_video_encode_rust.h
 
     media/stories/media_stories_discard_prompt.cpp
     media/stories/media_stories_discard_prompt.h
