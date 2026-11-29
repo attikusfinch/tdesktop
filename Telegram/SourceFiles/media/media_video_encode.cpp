@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "media/media_video_encode.h"
 
+#include "media/media_video_encode_rust.h"
+
 #include "core/mime_type.h"
 #include "core/private_temp_directory.h"
 #include "ffmpeg/ffmpeg_bytes_io_wrap.h"
@@ -32,8 +34,6 @@ namespace {
 using namespace FFmpeg;
 
 constexpr auto kVideoTimeBase = AVRational{ 1, 1'000'000 };
-constexpr auto kMinBitrate = 600'000;
-constexpr auto kMaxBitrate = 6'800'000;
 constexpr auto kWebmStickerCrf = 28;
 constexpr auto kWebmStickerCrfLadder = std::array<std::optional<int>, 6>{
 	std::nullopt,
@@ -52,18 +52,6 @@ constexpr auto kStaleTempTimeout = 24 * 60 * 60;
 constexpr auto kMp3InMp4MinFrequency = 16'000;
 constexpr auto kSkippedFrameSide = 2;
 
-// MAX_FRAME_RATE in openh264, a faster source overshoots by the ratio.
-constexpr auto kRateControlFps = 60.;
-
-// Measured: silence costs this much of the nominal 64 kbps.
-constexpr auto kSilentAudioBitrate = 7'000;
-
-// Measured mp4 overhead: fixed boxes plus per-sample tables.
-constexpr auto kContainerBytes = 2'000;
-constexpr auto kContainerBytesPerVideoFrame = 12;
-constexpr auto kContainerBytesPerAudioFrame = 10;
-constexpr auto kAudioFrameSamples = 1'024;
-
 // Broken source timestamps would grow silent track without bound.
 constexpr auto kMaxSilentAudioFill = crl::time(4 * 60 * 60 * 1000);
 constexpr auto kSilentAudioFillMargin = crl::time(1000);
@@ -76,18 +64,24 @@ constexpr auto kSilentAudioFillMargin = crl::time(1000);
 	return Media::Encode::TempFileTemplate(u"mp4"_q);
 }
 
-[[nodiscard]] int EvenDown(int value) {
-	return value & ~1;
+[[nodiscard]] VideoTranscodeRust::Size RustSize(QSize size) {
+	return { size.width(), size.height() };
+}
+
+[[nodiscard]] QSize EvenSize(QSize size) {
+	const auto result = VideoTranscodeRust::tg_video_transcode_even_size(
+		RustSize(size));
+	return QSize(result.width, result.height);
 }
 
 [[nodiscard]] float64 SanitizedFps(float64 fps) {
-	return (fps > 1. && fps < 121.) ? fps : 30.;
+	return VideoTranscodeRust::tg_video_transcode_sanitized_fps(fps);
 }
 
 [[nodiscard]] int TargetBitrate(QSize size, float64 fps) {
-	const auto pixels = int64(size.width()) * size.height();
-	const auto bits = float64(pixels) * SanitizedFps(fps) * 0.07;
-	return int(std::clamp(bits, float64(kMinBitrate), float64(kMaxBitrate)));
+	return VideoTranscodeRust::tg_video_transcode_target_bitrate(
+		RustSize(size),
+		fps);
 }
 
 void CopyDisplayMatrix(not_null<AVStream*> from, not_null<AVStream*> to) {
@@ -1411,9 +1405,7 @@ private:
 		return {};
 	}
 	const auto fps = std::clamp(still.fps, 1., 60.);
-	const auto target = QSize(
-		std::max(EvenDown(still.base.width()), 2),
-		std::max(EvenDown(still.base.height()), 2));
+	const auto target = EvenSize(still.base.size());
 	auto base = still.base.convertToFormat(
 		QImage::Format_ARGB32_Premultiplied);
 	if (base.size() != target) {
@@ -1612,17 +1604,7 @@ private:
 }
 
 [[nodiscard]] int NormalizeAngle(int angle) {
-	auto result = angle % 360;
-	if (result < 0) {
-		result += 360;
-	}
-	return (result % 90) ? 0 : result;
-}
-
-[[nodiscard]] QSize EvenSize(QSize size) {
-	return QSize(
-		std::max(EvenDown(size.width()), 2),
-		std::max(EvenDown(size.height()), 2));
+	return VideoTranscodeRust::tg_video_transcode_normalize_angle(angle);
 }
 
 struct GeometryPlan {
@@ -1640,7 +1622,6 @@ struct GeometryPlan {
 		const VideoSource &source,
 		QSize display) {
 	auto plan = GeometryPlan();
-	plan.userRotation = NormalizeAngle(source.rotation);
 	plan.flipped = source.flipped;
 
 	const auto full = QRect(QPoint(), display);
@@ -1650,29 +1631,20 @@ struct GeometryPlan {
 	}
 	plan.canvas = source.canvas;
 	plan.canvasMediaRect = source.canvasMediaRect;
-	plan.bake = (plan.crop != full)
-		|| plan.userRotation
-		|| plan.flipped
-		|| !source.exactSize.isEmpty()
-		|| (source.coverPosition >= 0)
-		|| plan.canvas.has_value();
-
-	auto oriented = plan.bake ? plan.crop.size() : display;
-	if (plan.bake && RotationSwapWidthHeight(plan.userRotation)) {
-		oriented.transpose();
-	}
-	if (!source.exactSize.isEmpty()) {
-		plan.target = EvenSize(source.exactSize);
-	} else if (source.targetShorterSide > 0) {
-		const auto downscaled = DownscaledSize(
-			oriented,
-			source.targetShorterSide);
-		plan.target = downscaled.isEmpty()
-			? EvenSize(oriented)
-			: downscaled;
-	} else {
-		plan.target = EvenSize(oriented);
-	}
+	const auto geometry = VideoTranscodeRust::tg_video_transcode_display_plan(
+		RustSize(display),
+		RustSize(plan.crop.size()),
+		RustSize(source.exactSize),
+		source.targetShorterSide,
+		source.rotation,
+		plan.crop != full,
+		plan.flipped,
+		source.coverPosition >= 0,
+		plan.canvas.has_value(),
+		base::SafeRound);
+	plan.target = QSize(geometry.target.width, geometry.target.height);
+	plan.userRotation = geometry.rotation;
+	plan.bake = geometry.bake;
 	return plan;
 }
 
@@ -1692,24 +1664,11 @@ struct GeometryPlan {
 }
 
 [[nodiscard]] QRect CodedCrop(QRect crop, int rotation, QSize coded) {
-	switch (rotation) {
-	case 90: return QRect(
-		crop.y(),
-		coded.height() - crop.x() - crop.width(),
-		crop.height(),
-		crop.width());
-	case 180: return QRect(
-		coded.width() - crop.x() - crop.width(),
-		coded.height() - crop.y() - crop.height(),
-		crop.width(),
-		crop.height());
-	case 270: return QRect(
-		coded.width() - crop.y() - crop.height(),
-		crop.x(),
-		crop.height(),
-		crop.width());
-	}
-	return crop;
+	const auto result = VideoTranscodeRust::tg_video_transcode_coded_crop(
+		{ crop.x(), crop.y(), crop.width(), crop.height() },
+		rotation,
+		RustSize(coded));
+	return QRect(result.x, result.y, result.width, result.height);
 }
 
 [[nodiscard]] QImage ComposeFrame(
@@ -1840,19 +1799,11 @@ int64 MaxTranscodeSourceSize() {
 }
 
 QSize DownscaledSize(QSize original, int targetShorterSide) {
-	const auto width = original.width();
-	const auto height = original.height();
-	if (width <= 0 || height <= 0 || targetShorterSide <= 0) {
-		return QSize();
-	}
-	const auto shorter = std::min(width, height);
-	if (shorter <= targetShorterSide) {
-		return QSize();
-	}
-	const auto scale = targetShorterSide / float64(shorter);
-	return QSize(
-		std::max(EvenDown(int(base::SafeRound(width * scale))), 2),
-		std::max(EvenDown(int(base::SafeRound(height * scale))), 2));
+	const auto result = VideoTranscodeRust::tg_video_transcode_downscaled_size(
+		RustSize(original),
+		targetShorterSide,
+		base::SafeRound);
+	return QSize(result.width, result.height);
 }
 
 SourceInfo ProbeSource(const QString &path) {
@@ -1997,34 +1948,23 @@ bool CanSkipTranscode(const VideoSource &source) {
 		return false;
 	}
 	const auto info = ProbeSource(source.path);
-	if (info.empty()
-		|| !info.videoH264
-		|| !info.videoYuv420
-		|| info.rotation
-		|| (info.display != EvenSize(info.display))
-		|| (info.duration <= 0)
-		|| (info.videoBitrate <= 0)) {
-		return false;
-	}
-	const auto halfFrame = crl::time(500. / SanitizedFps(info.fps));
 	const auto full = QRect(QPoint(), info.display);
-	const auto shorter = std::min(
-		info.display.width(),
-		info.display.height());
-	const auto audioChanged = info.hasAudio
-		? (source.removeAudio || !info.audioRemuxable)
-		: source.silentAudio;
-	if ((source.crop.isValid() && (source.crop != full))
-		|| ((source.till > 0) && (source.till + halfFrame < info.duration))
-		|| audioChanged
-		|| ((source.fpsLimit > 0.) && (info.fps > source.fpsLimit * 1.05))
-		|| (!source.exactSize.isEmpty() && (info.display != source.exactSize))
-		|| ((source.targetShorterSide > 0)
-			&& (shorter > source.targetShorterSide))
-		|| (info.videoBitrate > TargetBitrate(info.display, info.fps))) {
-		return false;
-	}
-	return IsFaststartMp4(source.path);
+	return VideoTranscodeRust::tg_video_transcode_can_skip({
+		.display = RustSize(info.display),
+		.exact = RustSize(source.exactSize),
+		.duration = info.duration,
+		.till = source.till,
+		.videoBitrate = info.videoBitrate,
+		.fps = info.fps,
+		.fpsLimit = source.fpsLimit,
+		.rotation = info.rotation,
+		.targetShorter = source.targetShorterSide,
+		.validCodec = !info.empty() && info.videoH264 && info.videoYuv420,
+		.nonfullCrop = source.crop.isValid() && (source.crop != full),
+		.audioChanged = info.hasAudio
+			? (source.removeAudio || !info.audioRemuxable)
+			: source.silentAudio,
+	}) && IsFaststartMp4(source.path);
 }
 
 int64 EstimateTranscodedSize(
@@ -2038,60 +1978,27 @@ int64 EstimateTranscodedSize(
 	if (target.isEmpty()) {
 		return 0;
 	}
-	const auto limiting = (source.fpsLimit > 0.)
-		&& (info.fps > source.fpsLimit * 1.05);
-	const auto fps = SanitizedFps(limiting ? source.fpsLimit : info.fps);
-	const auto total = info.duration;
-	const auto trimmed = (source.from > 0)
-		|| ((source.till > 0) && (!total || source.till < total));
-	const auto span = TranscodedDuration(source, total);
-	if (span <= 0) {
-		return 0;
-	}
-	const auto seconds = span / 1000.;
-	const auto copyVideo = !plan.bake
-		&& !trimmed
-		&& !limiting
-		&& (target == info.coded)
-		&& info.videoRemuxable;
-	if (copyVideo && info.videoBitrate <= 0) {
-		// Frames are remuxed as they are, so the file barely changes.
-		return info.fileSize;
-	}
-	const auto videoBitrate = [&] {
-		if (copyVideo) {
-			return float64(info.videoBitrate);
-		}
-		const auto wanted = int64(TargetBitrate(target, fps));
-		// Quality mode never spends much more than the source did.
-		const auto bitrate = (info.videoBitrate > 0)
-			? std::min(wanted, info.videoBitrate)
-			: wanted;
-		return bitrate * std::min(kRateControlFps / fps, 1.);
-	}();
-	const auto silent = !source.removeAudio
-		&& !info.hasAudio
-		&& source.silentAudio;
-	const auto audioBitrate = [&]() -> float64 {
-		if (source.removeAudio || !info.hasAudio) {
-			return silent ? kSilentAudioBitrate : 0.;
-		} else if (info.audioRemuxable && info.audioBitrate > 0) {
-			return float64(info.audioBitrate);
-		}
-		return kAudioBitratePerChannel
-			* std::clamp(info.audioChannels, 1, 2);
-	}();
-	const auto container = kContainerBytes
-		+ kContainerBytesPerVideoFrame * seconds * fps
-		+ ((audioBitrate > 0. && !silent)
-			? (kContainerBytesPerAudioFrame
-				* seconds
-				* kAudioFrequency
-				/ kAudioFrameSamples)
-			: 0.);
-	const auto bytes = (videoBitrate + audioBitrate) * seconds / 8.
-		+ container;
-	return std::max(int64(base::SafeRound(bytes)), int64(1));
+	return VideoTranscodeRust::tg_video_transcode_estimate({
+		.target = RustSize(target),
+		.coded = RustSize(info.coded),
+		.from = source.from,
+		.till = source.till,
+		.duration = info.duration,
+		.fileSize = info.fileSize,
+		.videoBitrate = info.videoBitrate,
+		.audioBitrate = info.audioBitrate,
+		.fps = info.fps,
+		.fpsLimit = source.fpsLimit,
+		.audioChannels = info.audioChannels,
+		.audioFrequency = kAudioFrequency,
+		.audioBitratePerChannel = kAudioBitratePerChannel,
+		.bake = plan.bake,
+		.videoRemuxable = info.videoRemuxable,
+		.audioRemuxable = info.audioRemuxable,
+		.hasAudio = info.hasAudio,
+		.removeAudio = source.removeAudio,
+		.silentAudio = source.silentAudio,
+	}, base::SafeRound);
 }
 
 namespace {
@@ -2824,11 +2731,10 @@ QSize TranscodedSize(const VideoSource &source, QSize displaySize) {
 crl::time TranscodedDuration(
 		const VideoSource &source,
 		crl::time duration) {
-	const auto from = std::clamp(source.from, crl::time(0), duration);
-	const auto till = (source.till > from)
-		? std::min(source.till, duration)
-		: duration;
-	return std::max(till - from, crl::time(0));
+	return VideoTranscodeRust::tg_video_transcode_duration(
+		source.from,
+		source.till,
+		duration);
 }
 
 QString TempFileTemplate(const QString &extension) {
