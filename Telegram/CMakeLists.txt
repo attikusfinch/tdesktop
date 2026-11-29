@@ -2587,6 +2587,7 @@ PRIVATE
     ui/effects/message_sending_history.h
     ui/effects/message_sending_text_flight.cpp
     ui/effects/message_sending_text_flight.h
+    ui/effects/message_sending_text_flight_rust.h
     ui/effects/peer_qr_colors_panel.cpp
     ui/effects/peer_qr_colors_panel.h
     ui/effects/peer_qr_emoji_field.cpp
