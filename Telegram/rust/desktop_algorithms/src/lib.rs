@@ -47,6 +47,8 @@ mod export_html_pages;
 mod export_json;
 mod export_media_paths;
 mod field_autocomplete;
+mod file_download;
+mod file_upload;
 mod format_values;
 mod forward_panel;
 mod gifs_list;
