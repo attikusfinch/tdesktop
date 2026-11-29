@@ -250,6 +250,7 @@ PRIVATE
     editor/scene/scene_item_link.h
     editor/scene/scene_item_location.cpp
     editor/scene/scene_item_location.h
+    editor/scene/scene_link_location_rust.h
     editor/scene/scene_item_shape.cpp
     editor/scene/scene_item_shape.h
     editor/scene/scene_item_text.cpp

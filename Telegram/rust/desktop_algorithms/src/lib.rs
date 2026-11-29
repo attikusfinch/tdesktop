@@ -39,6 +39,7 @@ mod editor_history;
 mod editor_paint_canvas;
 mod editor_scene_draft;
 mod editor_scene_item_geometry;
+mod editor_scene_link_location;
 mod editor_scene_reaction;
 mod editor_scene_text;
 mod editor_scene_text_editing;

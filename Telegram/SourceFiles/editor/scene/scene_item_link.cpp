@@ -7,6 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "editor/scene/scene_item_link.h"
 
+#include "editor/scene/scene_link_location_rust.h"
 #include "lang/lang_keys.h"
 #include "ui/widgets/popup_menu.h"
 
@@ -18,24 +19,22 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace Editor {
 namespace {
 
-constexpr auto kMaxWidthRatio = 0.9;
+using namespace SceneLinkLocationRust;
 
-[[nodiscard]] LinkStyle NextStyle(LinkStyle style) {
-	switch (style) {
-	case LinkStyle::Framed: return LinkStyle::SemiTransparent;
-	case LinkStyle::SemiTransparent: return LinkStyle::Opaque;
-	case LinkStyle::Opaque: return LinkStyle::Framed;
+static_assert(std::uint8_t(LinkStyle::Framed) == 0);
+static_assert(std::uint8_t(LinkStyle::SemiTransparent) == 1);
+static_assert(std::uint8_t(LinkStyle::Opaque) == 2);
+
+[[nodiscard]] LinkStyle CycleStyle(LinkStyle style, bool reverse) {
+	const auto result = tdesktop_editor_link_cycle_style(
+		std::uint8_t(style),
+		reverse);
+	if (result <= std::uint8_t(LinkStyle::Opaque)) {
+		return LinkStyle(result);
+	} else if (reverse) {
+		Unexpected("Link style in PreviousStyle.");
 	}
 	Unexpected("Link style in NextStyle.");
-}
-
-[[nodiscard]] LinkStyle PreviousStyle(LinkStyle style) {
-	switch (style) {
-	case LinkStyle::Framed: return LinkStyle::Opaque;
-	case LinkStyle::SemiTransparent: return LinkStyle::Framed;
-	case LinkStyle::Opaque: return LinkStyle::SemiTransparent;
-	}
-	Unexpected("Link style in PreviousStyle.");
 }
 
 } // namespace
@@ -49,10 +48,12 @@ ItemLink::ItemLink(LinkPreview link, ItemBase::Data data)
 }
 
 LinkPill ItemLink::MakePill(const LinkPreview &link, QSize imageSize) {
+	const auto width = imageSize.width();
+	const auto density = LinkPill::DensityFor(width);
 	return LinkPill(
 		link,
-		LinkPill::DensityFor(imageSize.width()),
-		int(imageSize.width() * kMaxWidthRatio));
+		density,
+		tdesktop_editor_pill_max_width(width, density, false));
 }
 
 int ItemLink::type() const {
@@ -69,10 +70,11 @@ void ItemLink::setLink(LinkPreview link) {
 	const auto scale = size() / _pill.size().width();
 	_pill = MakePill(_link, _imageSize);
 	_pill.setStyle(style);
-	applyStretch(
-		_pill.size().width() * scale,
-		_pill.size().height() * scale,
-		false);
+	const auto dimensions = tdesktop_editor_pill_scaled_size(
+		_pill.size().width(),
+		_pill.size().height(),
+		scale);
+	applyStretch(dimensions.width, dimensions.height, false);
 	update();
 }
 
@@ -86,7 +88,7 @@ void ItemLink::setStyle(LinkStyle style) {
 }
 
 void ItemLink::nextStyle() {
-	setStyle(NextStyle(_pill.style()));
+	setStyle(CycleStyle(_pill.style(), false));
 }
 
 void ItemLink::setEditCallback(EditCallback callback) {
@@ -117,10 +119,10 @@ void ItemLink::mousePressEvent(QGraphicsSceneMouseEvent *event) {
 }
 
 void ItemLink::mouseReleaseEvent(QGraphicsSceneMouseEvent *event) {
-	const auto clicked = _wasSelected
-		&& (event->button() == Qt::LeftButton)
-		&& !isHandling()
-		&& !dragThresholdPassed(event);
+	const auto clicked = tdesktop_editor_pill_can_cycle(
+		_wasSelected,
+		event->button() == Qt::LeftButton,
+		isHandling()) && !dragThresholdPassed(event);
 	ItemBase::mouseReleaseEvent(event);
 	if (clicked) {
 		_styleCycled = true;
@@ -130,7 +132,7 @@ void ItemLink::mouseReleaseEvent(QGraphicsSceneMouseEvent *event) {
 
 void ItemLink::mouseDoubleClickEvent(QGraphicsSceneMouseEvent *event) {
 	if (base::take(_styleCycled)) {
-		setStyle(PreviousStyle(_pill.style()));
+		setStyle(CycleStyle(_pill.style(), true));
 	}
 	_wasSelected = false;
 	if (_edit) {

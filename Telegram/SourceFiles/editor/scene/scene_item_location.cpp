@@ -7,6 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "editor/scene/scene_item_location.h"
 
+#include "editor/scene/scene_link_location_rust.h"
 #include "editor/scene/scene.h"
 #include "lang/lang_keys.h"
 #include "ui/widgets/popup_menu.h"
@@ -20,31 +21,18 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace Editor {
 namespace {
 
-constexpr auto kPillSideMarginDp = 58;
+using namespace SceneLinkLocationRust;
 
 [[nodiscard]] QString CoordinatePart(
 		float64 value,
 		QChar positive,
 		QChar negative) {
-	const auto hemisphere = (value < 0) ? negative : positive;
-	value = std::abs(value);
-	auto degrees = int(std::floor(value));
-	const auto minutesFull = (value - degrees) * 60.;
-	auto minutes = int(std::floor(minutesFull));
-	auto seconds = int(std::round((minutesFull - minutes) * 60.));
-	if (seconds == 60) {
-		seconds = 0;
-		++minutes;
-	}
-	if (minutes == 60) {
-		minutes = 0;
-		++degrees;
-	}
+	const auto coordinate = tdesktop_editor_location_coordinate(value);
 	return u"%1°%2'%3\"%4"_q
-		.arg(degrees)
-		.arg(minutes)
-		.arg(seconds)
-		.arg(hemisphere);
+		.arg(coordinate.degrees)
+		.arg(coordinate.minutes)
+		.arg(coordinate.seconds)
+		.arg(coordinate.negative ? negative : positive);
 }
 
 [[nodiscard]] QString LocationText(const LocationData &location) {
@@ -69,11 +57,12 @@ ItemLocation::ItemLocation(LocationData location, ItemBase::Data data)
 LinkPill ItemLocation::MakePill(
 		const LocationData &location,
 		QSize imageSize) {
-	const auto density = LinkPill::DensityFor(imageSize.width());
+	const auto width = imageSize.width();
+	const auto density = LinkPill::DensityFor(width);
 	return LinkPill(
 		LinkPreview{ .name = LocationText(location) },
 		density,
-		int(imageSize.width() - kPillSideMarginDp * density),
+		tdesktop_editor_pill_max_width(width, density, true),
 		&st::photoEditorLocationPillIcon,
 		PillTextFit::Scale);
 }
@@ -92,10 +81,11 @@ void ItemLocation::setLocation(LocationData location) {
 	const auto scale = size() / _pill.size().width();
 	_pill = MakePill(_location, _imageSize);
 	_pill.setStyle(style);
-	applyStretch(
-		_pill.size().width() * scale,
-		_pill.size().height() * scale,
-		false);
+	const auto dimensions = tdesktop_editor_pill_scaled_size(
+		_pill.size().width(),
+		_pill.size().height(),
+		scale);
+	applyStretch(dimensions.width, dimensions.height, false);
 	update();
 }
 
@@ -141,10 +131,10 @@ void ItemLocation::mousePressEvent(QGraphicsSceneMouseEvent *event) {
 }
 
 void ItemLocation::mouseReleaseEvent(QGraphicsSceneMouseEvent *event) {
-	const auto clicked = _wasSelected
-		&& (event->button() == Qt::LeftButton)
-		&& !isHandling()
-		&& !dragThresholdPassed(event);
+	const auto clicked = tdesktop_editor_pill_can_cycle(
+		_wasSelected,
+		event->button() == Qt::LeftButton,
+		isHandling()) && !dragThresholdPassed(event);
 	ItemBase::mouseReleaseEvent(event);
 	if (clicked) {
 		_styleCycled = true;
