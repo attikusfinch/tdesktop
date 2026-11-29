@@ -1,6 +1,7 @@
 pub use iv_table_grid;
 
 mod album_layout;
+mod attach_album_thumbnail;
 mod attach_prepare;
 mod audio_waveform;
 mod authorization_sessions;

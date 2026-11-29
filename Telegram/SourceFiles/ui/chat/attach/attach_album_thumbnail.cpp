@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "ui/chat/attach/attach_album_thumbnail.h"
 
+#include "ui/chat/attach/attach_album_thumbnail_rust.h"
+
 #include "core/mime_type.h" // Core::IsMimeSticker.
 #include "lang/lang_keys.h"
 #include "ui/chat/attach/attach_prepare.h"
@@ -27,6 +29,19 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <QtCore/QFileInfo>
 
 namespace Ui {
+namespace {
+
+using namespace AlbumThumbnailRust;
+
+[[nodiscard]] Rect ToRust(QRect rect) {
+	return { rect.x(), rect.y(), rect.width(), rect.height() };
+}
+
+[[nodiscard]] QRect FromRust(Rect rect) {
+	return { rect.x, rect.y, rect.width, rect.height };
+}
+
+} // namespace
 
 AlbumThumbnail::AlbumThumbnail(
 	const style::ComposeControls &st,
@@ -41,7 +56,7 @@ AlbumThumbnail::AlbumThumbnail(
 : _st(st)
 , _layout(layout)
 , _fullPreview(file.videoCover ? file.videoCover->preview : file.preview)
-, _shrinkSize(int(std::ceil(st::roundRadiusLarge / 1.4)))
+, _shrinkSize(tdesktop_attach_album_shrink_size(st::roundRadiusLarge))
 , _isPhoto(file.type == PreparedFile::Type::Photo)
 , _isVideo((file.type == PreparedFile::Type::Video)
 	|| file.hasAudioEditScene())
@@ -55,9 +70,10 @@ AlbumThumbnail::AlbumThumbnail(
 , _repaint(std::move(repaint))
 , _repaintRect(std::move(repaintRect))
 , _selectCheck(_st.files.selectCheck, _repaint)
-, _selectable(!_isCompressedSticker
-	&& !file.archive
-	&& !file.path.isEmpty()) {
+, _selectable(tdesktop_attach_album_selectable(
+	_isCompressedSticker,
+	bool(file.archive),
+	!file.path.isEmpty())) {
 	Expects(!_fullPreview.isNull());
 
 	moveToLayout(layout);
@@ -81,9 +97,9 @@ AlbumThumbnail::AlbumThumbnail(
 
 	const auto &layoutSt = st::attachPreviewThumbLayout;
 	const auto idealSize = layoutSt.thumbSize * style::DevicePixelRatio();
-	const auto fileThumbSize = (previewWidth > previewHeight)
-		? QSize(previewWidth * idealSize / previewHeight, idealSize)
-		: QSize(idealSize, previewHeight * idealSize / previewWidth);
+	const auto thumb = tdesktop_attach_album_file_thumb(
+		previewWidth, previewHeight, idealSize);
+	const auto fileThumbSize = QSize(thumb.width, thumb.height);
 	_fileThumb = PixmapFromImage(Images::Prepare(
 		_fullPreview,
 		fileThumbSize,
@@ -280,7 +296,8 @@ void AlbumThumbnail::setModifyAllowed(bool value) {
 }
 
 bool AlbumThumbnail::canModify() const {
-	return !_isCompressedSticker && (_isPhoto || _modifyAllowed);
+	return tdesktop_attach_album_can_modify(
+		_isCompressedSticker, _isPhoto, _modifyAllowed);
 }
 
 void AlbumThumbnail::paintInAlbum(
@@ -290,7 +307,9 @@ void AlbumThumbnail::paintInAlbum(
 		float64 shrinkProgress,
 		float64 moveProgress,
 		bool showHighQualityBadge) {
-	const auto shrink = anim::interpolate(0, _shrinkSize, shrinkProgress);
+	Expects(!std::isnan(shrinkProgress));
+	const auto shrink = tdesktop_attach_album_interpolate(
+		0, _shrinkSize, shrinkProgress);
 	_lastShrinkValue = shrink;
 	const auto geometry = countCurrentGeometry(
 		moveProgress
@@ -298,7 +317,7 @@ void AlbumThumbnail::paintInAlbum(
 	auto paintedTo = geometry;
 	const auto revealed = _spoiler ? shrinkProgress : 1.;
 	if (revealed > 0.) {
-		if (shrink > 0 || moveProgress < 1.) {
+		if (tdesktop_attach_album_needs_frame(shrink, moveProgress)) {
 			const auto size = geometry.size();
 			paintedTo = geometry.marginsRemoved(
 				{ shrink, shrink, shrink, shrink }
@@ -369,11 +388,8 @@ void AlbumThumbnail::paintInAlbum(
 
 void AlbumThumbnail::paintPlayVideo(QPainter &p, QRect geometry) {
 	const auto innerSize = st::msgFileLayout.thumbSize;
-	const auto inner = QRect(
-		geometry.x() + (geometry.width() - innerSize) / 2,
-		geometry.y() + (geometry.height() - innerSize) / 2,
-		innerSize,
-		innerSize);
+	const auto inner = FromRust(tdesktop_attach_album_center_square(
+		ToRust(geometry), innerSize));
 	{
 		PainterHighQualityEnabler hq(p);
 		p.setPen(Qt::NoPen);
@@ -384,13 +400,14 @@ void AlbumThumbnail::paintPlayVideo(QPainter &p, QRect geometry) {
 }
 
 void AlbumThumbnail::prepareCache(QSize size, int shrink) {
-	const auto width = std::max(
-		_layout.geometry.width(),
-		_animateFromGeometry ? _animateFromGeometry->width() : 0);
-	const auto height = std::max(
-		_layout.geometry.height(),
-		_animateFromGeometry ? _animateFromGeometry->height() : 0);
-	const auto cacheSize = QSize(width, height) * style::DevicePixelRatio();
+	const auto sizeFrom = _animateFromGeometry
+		? _animateFromGeometry->size()
+		: QSize(0, 0);
+	const auto cache = tdesktop_attach_album_cache_size(
+		{ _layout.geometry.width(), _layout.geometry.height() },
+		{ sizeFrom.width(), sizeFrom.height() });
+	const auto cacheSize = QSize(cache.width, cache.height)
+		* style::DevicePixelRatio();
 
 	if (_albumCache.width() < cacheSize.width()
 		|| _albumCache.height() < cacheSize.height()) {
@@ -422,80 +439,14 @@ void AlbumThumbnail::drawSimpleFrame(QPainter &p, QRect to, QSize size) const {
 	const auto previewHeight = previewSize.height() * style::DevicePixelRatio();
 	const auto width = size.width() * style::DevicePixelRatio();
 	const auto height = size.height() * style::DevicePixelRatio();
-	const auto scaleWidth = to.width() / float64(width);
-	const auto scaleHeight = to.height() / float64(height);
-	const auto Round = [](float64 value) {
-		return int(base::SafeRound(value));
-	};
-	const auto &[from, fillBlack] = [&] {
-		if (previewWidth < width && previewHeight < height) {
-			const auto toWidth = Round(previewWidth * scaleWidth);
-			const auto toHeight = Round(previewHeight * scaleHeight);
-			return std::make_pair(
-				QRect(0, 0, fullWidth, fullHeight),
-				QMargins(
-					(to.width() - toWidth) / 2,
-					(to.height() - toHeight) / 2,
-					to.width() - toWidth - (to.width() - toWidth) / 2,
-					to.height() - toHeight - (to.height() - toHeight) / 2));
-		} else if (previewWidth * height > previewHeight * width) {
-			if (previewHeight >= height) {
-				const auto takeWidth = previewWidth * height / previewHeight;
-				const auto useWidth = fullWidth * width / takeWidth;
-				return std::make_pair(
-					QRect(
-						(fullWidth - useWidth) / 2,
-						0,
-						useWidth,
-						fullHeight),
-					QMargins(0, 0, 0, 0));
-			} else {
-				const auto takeWidth = previewWidth;
-				const auto useWidth = fullWidth * width / takeWidth;
-				const auto toHeight = Round(previewHeight * scaleHeight);
-				const auto toSkip = (to.height() - toHeight) / 2;
-				return std::make_pair(
-					QRect(
-						(fullWidth - useWidth) / 2,
-						0,
-						useWidth,
-						fullHeight),
-					QMargins(
-						0,
-						toSkip,
-						0,
-						to.height() - toHeight - toSkip));
-			}
-		} else {
-			if (previewWidth >= width) {
-				const auto takeHeight = previewHeight * width / previewWidth;
-				const auto useHeight = fullHeight * height / takeHeight;
-				return std::make_pair(
-					QRect(
-						0,
-						(fullHeight - useHeight) / 2,
-						fullWidth,
-						useHeight),
-					QMargins(0, 0, 0, 0));
-			} else {
-				const auto takeHeight = previewHeight;
-				const auto useHeight = fullHeight * height / takeHeight;
-				const auto toWidth = Round(previewWidth * scaleWidth);
-				const auto toSkip = (to.width() - toWidth) / 2;
-				return std::make_pair(
-					QRect(
-						0,
-						(fullHeight - useHeight) / 2,
-						fullWidth,
-						useHeight),
-					QMargins(
-						toSkip,
-						0,
-						to.width() - toWidth - toSkip,
-						0));
-			}
-		}
-	}();
+	const auto frame = tdesktop_attach_album_frame(
+		{ fullWidth, fullHeight },
+		{ previewWidth, previewHeight },
+		{ width, height },
+		{ to.width(), to.height() });
+	const auto from = FromRust(frame.source);
+	const auto fillBlack = QMargins(
+		frame.left, frame.top, frame.right, frame.bottom);
 
 	p.drawImage(to.marginsRemoved(fillBlack), _fullPreview, from);
 	if (fillBlack.top() > 0) {
@@ -540,13 +491,15 @@ void AlbumThumbnail::paintPhoto(
 			RectPart::AllCorners);
 	}
 	const auto &pixmap = _spoiler ? _photoBlurred : _photo;
+	const auto imageLeft = tdesktop_attach_album_center_x(
+		left, st::sendMediaPreviewSize, size.width());
 	const auto rect = QRect(
-		left + (st::sendMediaPreviewSize - size.width()) / 2,
+		imageLeft,
 		top,
 		pixmap.width() / pixmap.devicePixelRatio(),
 		pixmap.height() / pixmap.devicePixelRatio());
 	p.drawPixmapLeft(
-		left + (st::sendMediaPreviewSize - size.width()) / 2,
+		imageLeft,
 		top,
 		outerWidth,
 		pixmap);
@@ -657,31 +610,37 @@ bool AlbumThumbnail::containsPoint(QPoint position) const {
 }
 
 bool AlbumThumbnail::buttonsContainPoint(QPoint position) const {
-	return (canModify()
-		? _lastRectOfModify
-		: _lastRectOfButtons).contains(position);
+	return tdesktop_attach_album_action_hit(
+		canModify(),
+		_lastRectOfModify.contains(position),
+		_lastRectOfButtons.contains(position));
 }
 
 AttachButtonType AlbumThumbnail::buttonTypeFromPoint(QPoint position) const {
-	if (!buttonsContainPoint(position)) {
-		return AttachButtonType::None;
+	const auto center = _lastRectOfButtons.center();
+	switch (tdesktop_attach_album_action(
+		canModify(),
+		_lastRectOfModify.contains(position),
+		_lastRectOfButtons.contains(position),
+		_buttons.vertical(),
+		position.x(), position.y(), center.x(), center.y())) {
+	case Action::Edit: return AttachButtonType::Edit;
+	case Action::Delete: return AttachButtonType::Delete;
+	case Action::Modify: return AttachButtonType::Modify;
+	case Action::None: return AttachButtonType::None;
 	}
-	return (!_lastRectOfButtons.contains(position) && canModify())
-		? AttachButtonType::Modify
-		: (_buttons.vertical()
-			? (position.y() < _lastRectOfButtons.center().y())
-			: (position.x() < _lastRectOfButtons.center().x()))
-		? AttachButtonType::Edit
-		: AttachButtonType::Delete;
+	Unexpected("Album thumbnail action.");
 }
 
 int AlbumThumbnail::distanceTo(QPoint position) const {
-	const auto delta = (_layout.geometry.center() - position);
-	return QPoint::dotProduct(delta, delta);
+	const auto center = _layout.geometry.center();
+	return tdesktop_attach_album_distance(
+		center.x(), center.y(), position.x(), position.y());
 }
 
 bool AlbumThumbnail::isPointAfter(QPoint position) const {
-	return position.x() > _layout.geometry.center().x();
+	return tdesktop_attach_album_is_after(
+		position.x(), _layout.geometry.center().x());
 }
 
 void AlbumThumbnail::moveInAlbum(QPoint to) {
@@ -689,13 +648,13 @@ void AlbumThumbnail::moveInAlbum(QPoint to) {
 }
 
 QPoint AlbumThumbnail::center() const {
-	auto realGeometry = _layout.geometry;
-	realGeometry.moveTopLeft(realGeometry.topLeft() + _albumPosition);
-	return realGeometry.center();
+	return FromRust(tdesktop_attach_album_real_geometry(
+		ToRust(_layout.geometry),
+		_albumPosition.x(), _albumPosition.y(), 0., 0)).center();
 }
 
 void AlbumThumbnail::suggestMove(float64 delta, Fn<void()> callback) {
-	if (_suggestedMove != delta) {
+	if (tdesktop_attach_album_move_changed(_suggestedMove, delta)) {
 		_suggestedMoveAnimation.start(
 			std::move(callback),
 			_suggestedMove,
@@ -706,26 +665,20 @@ void AlbumThumbnail::suggestMove(float64 delta, Fn<void()> callback) {
 }
 
 QRect AlbumThumbnail::countRealGeometry() const {
-	const auto addLeft = int(base::SafeRound(
-		_suggestedMoveAnimation.value(_suggestedMove) * _lastShrinkValue));
-	const auto current = _layout.geometry;
-	const auto realTopLeft = current.topLeft()
-		+ _albumPosition
-		+ QPoint(addLeft, 0);
-	return { realTopLeft, current.size() };
+	const auto move = _suggestedMoveAnimation.value(_suggestedMove);
+	Expects(!std::isnan(move * _lastShrinkValue));
+	return FromRust(tdesktop_attach_album_real_geometry(
+		ToRust(_layout.geometry),
+		_albumPosition.x(), _albumPosition.y(), move, _lastShrinkValue));
 }
 
 QRect AlbumThumbnail::countCurrentGeometry(float64 progress) const {
 	const auto now = countRealGeometry();
-	if (_animateFromGeometry && progress < 1.) {
-		return {
-			anim::interpolate(_animateFromGeometry->x(), now.x(), progress),
-			anim::interpolate(_animateFromGeometry->y(), now.y(), progress),
-			anim::interpolate(_animateFromGeometry->width(), now.width(), progress),
-			anim::interpolate(_animateFromGeometry->height(), now.height(), progress)
-		};
-	}
-	return now;
+	return FromRust(tdesktop_attach_album_current_geometry(
+		ToRust(now),
+		_animateFromGeometry ? ToRust(*_animateFromGeometry) : Rect{},
+		_animateFromGeometry.has_value(),
+		progress));
 }
 
 void AlbumThumbnail::finishAnimations() {
@@ -740,32 +693,23 @@ QRect AlbumThumbnail::paintButtons(
 	const auto &skipTop = st::sendBoxAlbumGroupSkipTop;
 	const auto outerWidth = geometry.width();
 	const auto outerHeight = geometry.height();
-	if (st::sendBoxAlbumGroupSize.width() <= outerWidth) {
-		_buttons.setVertical(false);
-	} else if (st::sendBoxAlbumGroupSize.height() <= outerHeight) {
-		_buttons.setVertical(true);
-	} else {
-		// If the size is tiny, skip the buttons.
+	const auto orientation = tdesktop_attach_album_orientation(
+		{ outerWidth, outerHeight },
+		{ st::sendBoxAlbumGroupSize.width(), st::sendBoxAlbumGroupSize.height() });
+	if (orientation == Orientation::Hidden) {
 		return QRect();
 	}
+	_buttons.setVertical(orientation == Orientation::Vertical);
 	const auto groupWidth = _buttons.width();
-	const auto groupHeight = _buttons.height();
-
-	// If the width is too small,
-	// it would be better to display the buttons in the center.
-	const auto groupX = geometry.x() + ((groupWidth + skipRight * 2 > outerWidth)
-		? (outerWidth - groupWidth) / 2
-		: outerWidth - skipRight - groupWidth);
-	const auto groupY = geometry.y() + ((groupHeight + skipTop * 2 > outerHeight)
-		? (outerHeight - groupHeight) / 2
-		: skipTop);
+	const auto group = tdesktop_attach_album_button_position(
+		ToRust(geometry), { groupWidth, _buttons.height() }, skipRight, skipTop);
 
 	const auto opacity = p.opacity();
 	p.setOpacity(1.0 - shrinkProgress);
-	_buttons.paint(p, groupX, groupY);
+	_buttons.paint(p, group.x, group.y);
 	p.setOpacity(opacity);
 
-	return QRect(groupX, groupY, groupWidth, _buttons.height());
+	return QRect(group.x, group.y, groupWidth, _buttons.height());
 }
 
 } // namespace Ui
