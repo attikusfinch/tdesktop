@@ -19,18 +19,12 @@ namespace Media {
 namespace Streaming {
 namespace {
 
-constexpr auto kBufferFor = 3 * crl::time(1000);
-constexpr auto kLoadInAdvanceForRemote = 32 * crl::time(1000);
-constexpr auto kLoadInAdvanceForLocal = 5 * crl::time(1000);
+using namespace PlayerRust;
+
 constexpr auto kMsFrequency = 1000; // 1000 ms per second.
 
-// If we played for 3 seconds and got stuck it looks like we're loading
-// slower than we're playing, so load full file in that case.
-//constexpr auto kLoadFullIfStuckAfterPlayback = 3 * crl::time(1000);
-
-[[nodiscard]] bool FullTrackReceived(const TrackState &state) {
-	return (state.duration != kTimeUnknown)
-		&& (state.receivedTill == state.duration);
+[[nodiscard]] PlayerRust::Track Snapshot(const TrackState &state) {
+	return { state.position, state.receivedTill, state.duration };
 }
 
 void SaveValidStateInformation(TrackState &to, TrackState &&from) {
@@ -40,12 +34,7 @@ void SaveValidStateInformation(TrackState &to, TrackState &&from) {
 
 	to.duration = from.duration;
 	to.position = from.position;
-	to.receivedTill = (to.receivedTill == kTimeUnknown)
-		? from.receivedTill
-		: std::clamp(
-			std::max(from.receivedTill, to.receivedTill),
-			to.position,
-			to.duration);
+	to.receivedTill = tg_streaming_player_merge(Snapshot(to), Snapshot(from));
 }
 
 void SaveValidAudioInformation(
@@ -157,17 +146,13 @@ void Player::trackReceivedTill(
 		crl::time position) {
 	if (position == kTimeUnknown) {
 		return;
-	} else if (state.duration != kTimeUnknown) {
-		if (state.receivedTill < position) {
-			state.receivedTill = position;
-			trackSendReceivedTill(track, state);
-		}
-	} else {
-		state.receivedTill = position;
 	}
-	if (!_pauseReading
-		&& bothReceivedEnough(loadInAdvanceFor())
-		&& !receivedTillEnd()) {
+	const auto update = tg_streaming_player_receive(Snapshot(state), position);
+	state.receivedTill = update.received;
+	if (update.publish) {
+		trackSendReceivedTill(track, state);
+	}
+	if (!_pauseReading && tg_streaming_player_hold_reading(bufferSnapshot())) {
 		_pauseReading = true;
 	}
 }
@@ -181,13 +166,13 @@ void Player::trackPlayedTill(
 	trackReceivedTill(track, state, position);
 	if (guard && position != kTimeUnknown) {
 		state.position = position;
-		const auto value = _options.loop
-			? (position % computeTotalDuration())
-			: position;
+		const auto value = tg_streaming_player_position(
+			position,
+			_options.loop ? computeTotalDuration() : 0,
+			_options.loop);
 		_updates.fire({ PlaybackUpdate<Track>{ value } });
 	}
-	if (_pauseReading
-		&& (!bothReceivedEnough(loadInAdvanceFor()) || receivedTillEnd())) {
+	if (_pauseReading && !tg_streaming_player_hold_reading(bufferSnapshot())) {
 		_pauseReading = false;
 		_file->wake();
 	}
@@ -203,12 +188,11 @@ void Player::trackSendReceivedTill(
 	if (!_remoteLoader || _fullInCacheSinceStart.value_or(false)) {
 		return;
 	}
-	const auto receivedTill = std::max(
+	const auto value = tg_streaming_player_preloaded(
 		state.receivedTill,
-		_previousReceivedTill);
-	const auto value = _options.loop
-		? (receivedTill % computeTotalDuration())
-		: receivedTill;
+		_previousReceivedTill,
+		_options.loop ? computeTotalDuration() : 0,
+		_options.loop);
 	_updates.fire({ PreloadedUpdate<Track>{ value } });
 }
 
@@ -434,19 +418,26 @@ void Player::fileProcessEndOfFile() {
 }
 
 bool Player::fileReadMore() {
-	if (_options.loop && _readTillEnd) {
-		const auto duration = computeTotalDuration();
-		if (duration == kDurationUnavailable) {
-			LOG(("Streaming Error: "
-				"Couldn't find out the real stream duration."));
-			fileError(Error::InvalidData);
-			return false;
-		}
+	const auto loopingAtEnd = _options.loop && _readTillEnd;
+	const auto duration = loopingAtEnd ? computeTotalDuration() : 0;
+	switch (tg_streaming_player_read(
+			_options.loop,
+			_readTillEnd,
+			!_readTillEnd && _pauseReading,
+			duration)) {
+	case ReadAction::Invalid:
+		LOG(("Streaming Error: "
+			"Couldn't find out the real stream duration."));
+		fileError(Error::InvalidData);
+		return false;
+	case ReadAction::Loop:
 		_loopingShift += duration;
 		_readTillEnd = false;
 		return true;
+	case ReadAction::Continue: return true;
+	case ReadAction::Stop: return false;
 	}
-	return !_readTillEnd && !_pauseReading;
+	Unexpected("Streaming player read action");
 }
 
 void Player::streamReady(Information &&information) {
@@ -493,33 +484,35 @@ void Player::setDurationByPackets() {
 }
 
 void Player::provideStartInformation() {
-	Expects(_stage == Stage::Initializing);
+	Expects(_lifecycle.stage == Stage::Initializing);
 
-	if ((_audio && _information.audio.state.duration == kTimeUnknown)
-		|| (_video && _information.video.state.duration == kTimeUnknown)) {
-		return; // Not ready yet.
-	} else if ((!_audio && !_video)
-		|| (!_audio && _options.mode == Mode::Audio)
-		|| (!_video && _options.mode == Mode::Video)) {
+	switch (tg_streaming_player_ready(
+			bufferSnapshot(),
+			_options.mode == Mode::Audio,
+			_options.mode == Mode::Video)) {
+	case ReadyAction::Wait: return;
+	case ReadyAction::Fail:
 		fail(Error::OpenFailed);
-	} else {
-		_stage = Stage::Ready;
+		return;
+	case ReadyAction::Publish:
+		break;
+	}
+	_lifecycle.stage = Stage::Ready;
 
-		if (_audio && _audioFinished) {
-			// Audio was stopped before it was ready.
-			_audio->stop();
-		}
+	if (_audio && _lifecycle.audioFinished) {
+		// Audio was stopped before it was ready.
+		_audio->stop();
+	}
 
-		// Don't keep the reference to the video cover.
-		auto copy = _information;
-		_information.video.cover = QImage();
+	// Don't keep the reference to the video cover.
+	auto copy = _information;
+	_information.video.cover = QImage();
 
-		_updates.fire(Update{ std::move(copy) });
+	_updates.fire(Update{ std::move(copy) });
 
-		if (_stage == Stage::Ready && !_paused) {
-			_paused = true;
-			updatePausedState();
-		}
+	if (_lifecycle.stage == Stage::Ready && !_lifecycle.paused) {
+		_lifecycle.paused = true;
+		updatePausedState();
 	}
 }
 
@@ -543,36 +536,25 @@ void Player::play(const PlaybackOptions &options) {
 	stop(!finished());
 	_lastFailure = std::nullopt;
 
-	savePreviousReceivedTill(options, previous);
+	const auto seek = tg_streaming_player_seek(
+		options.position,
+		_options.position,
+		previous,
+		options.mode == _options.mode,
+		options.seekable);
+	_previousReceivedTill = seek.previous;
 	_options = options;
 	if (!Media::Audio::SupportsSpeedControl()) {
 		_options.speed = 1.;
 	}
-	if (!_options.seekable) {
-		_options.position = 0;
-	}
-	_stage = Stage::Initializing;
+	_options.position = seek.position;
+	_lifecycle.stage = Stage::Initializing;
 	_file->start(delegate(), {
 		.position = _options.position,
 		.durationOverride = options.durationOverride,
 		.seekable = _options.seekable,
 		.hwAllow = _options.hwAllowed,
 	});
-}
-
-void Player::savePreviousReceivedTill(
-		const PlaybackOptions &options,
-		crl::time previousReceivedTill) {
-	// Save previous 'receivedTill' values if we seek inside the range.
-	_previousReceivedTill = ((options.position >= _options.position)
-		&& (options.mode == _options.mode)
-		&& (options.position < previousReceivedTill))
-		? previousReceivedTill
-		: kTimeUnknown;
-}
-
-crl::time Player::loadInAdvanceFor() const {
-	return _remoteLoader ? kLoadInAdvanceForRemote : kLoadInAdvanceForLocal;
 }
 
 crl::time Player::computeTotalDuration() const {
@@ -615,14 +597,14 @@ crl::time Player::computeVideoDuration() const {
 void Player::pause() {
 	Expects(active());
 
-	_pausedByUser = true;
+	_lifecycle.userPaused = true;
 	updatePausedState();
 }
 
 void Player::resume() {
 	Expects(active());
 
-	_pausedByUser = false;
+	_lifecycle.userPaused = false;
 	updatePausedState();
 }
 
@@ -634,7 +616,7 @@ void Player::stopAudio() {
 	if (!_video) {
 		stop();
 	} else if (_audio) {
-		_audioFinished = true;
+		_lifecycle.audioFinished = true;
 		if (_information.audio.state.duration != kTimeUnknown) {
 			// Audio is ready.
 			_audio->stop();
@@ -643,12 +625,11 @@ void Player::stopAudio() {
 }
 
 void Player::updatePausedState() {
-	const auto paused = _pausedByUser || _pausedByWaitingForData;
-	if (_paused == paused) {
+	const auto action = tg_streaming_player_pause(_lifecycle);
+	if (action == PauseAction::None) {
 		return;
 	}
-	_paused = paused;
-	if (!_paused && _stage == Stage::Ready) {
+	if (action == PauseAction::Start) {
 		const auto guard = base::make_weak(&_sessionGuard);
 		start();
 		if (!guard) {
@@ -656,15 +637,12 @@ void Player::updatePausedState() {
 		}
 	}
 
-	if (_stage != Stage::Started) {
+	if (_lifecycle.stage != Stage::Started) {
 		return;
 	}
-	if (_paused) {
+	if (_lifecycle.paused) {
 		_pausedTime = crl::now();
-		//if (_pausedByWaitingForData
-		//	&& _pausedTime - _startedTime > kLoadFullIfStuckAfterPlayback) {
-		//	_loadFull = true;
-		//}
+
 		if (_audio) {
 			_audio->pause(_pausedTime);
 		}
@@ -682,41 +660,29 @@ void Player::updatePausedState() {
 	}
 }
 
-bool Player::trackReceivedEnough(
-		const TrackState &state,
-		crl::time amount) const {
-	return (!_options.loop && FullTrackReceived(state))
-		|| (state.position != kTimeUnknown
-			&& (state.position + std::min(amount, state.duration)
-				<= state.receivedTill));
-}
-
-bool Player::bothReceivedEnough(crl::time amount) const {
-	const auto &info = _information;
-	return (!_audio || trackReceivedEnough(info.audio.state, amount))
-		&& (!_video || trackReceivedEnough(info.video.state, amount));
-}
-
-bool Player::receivedTillEnd() const {
-	if (_options.loop) {
-		return false;
-	}
-	return (!_video || FullTrackReceived(_information.video.state))
-		&& (!_audio || FullTrackReceived(_information.audio.state));
+PlayerRust::Buffer Player::bufferSnapshot() const {
+	return {
+		Snapshot(_information.audio.state),
+		Snapshot(_information.video.state),
+		_audio != nullptr,
+		_video != nullptr,
+		_options.loop,
+		_remoteLoader,
+	};
 }
 
 void Player::checkResumeFromWaitingForData() {
-	if (_pausedByWaitingForData && bothReceivedEnough(kBufferFor)) {
-		_pausedByWaitingForData = false;
+	if (_lifecycle.buffering && tg_streaming_player_buffer(bufferSnapshot())) {
+		_lifecycle.buffering = false;
 		updatePausedState();
 		_updates.fire({ WaitingForData{ false } });
 	}
 }
 
 void Player::start() {
-	Expects(_stage == Stage::Ready);
+	Expects(_lifecycle.stage == Stage::Ready);
 
-	_stage = Stage::Started;
+	_lifecycle.stage = Stage::Started;
 	const auto guard = base::make_weak(&_sessionGuard);
 
 	_file->speedEstimate() | rpl::on_next([=](SpeedEstimate value) {
@@ -727,22 +693,24 @@ void Player::start() {
 		_audio ? _audio->waitingForData() : nullptr,
 		_video ? _video->waitingForData() : nullptr
 	) | rpl::filter([=] {
-		return !bothReceivedEnough(kBufferFor);
+		return !tg_streaming_player_buffer(bufferSnapshot());
 	}) | rpl::on_next([=] {
-		_pausedByWaitingForData = true;
+		_lifecycle.buffering = true;
 		updatePausedState();
 		_updates.fire({ WaitingForData{ true } });
 	}, _sessionLifetime);
 
-	if (guard && _audio && !_audioFinished) {
+	if (guard && _audio && !_lifecycle.audioFinished) {
 		_audio->playPosition(
 		) | rpl::on_next_done([=](crl::time position) {
 			audioPlayedTill(position);
 		}, [=] {
-			Expects(_stage == Stage::Started);
+			Expects(_lifecycle.stage == Stage::Started);
 
-			_audioFinished = true;
-			if (!_video || _videoFinished) {
+			if (tg_streaming_player_complete(
+					_lifecycle,
+					true,
+					_video != nullptr)) {
 				_updates.fire({ Finished() });
 			}
 		}, _sessionLifetime);
@@ -753,24 +721,26 @@ void Player::start() {
 		) | rpl::on_next_done([=] {
 			checkVideoStep();
 		}, [=] {
-			Assert(_stage == Stage::Started);
+			Assert(_lifecycle.stage == Stage::Started);
 
-			_videoFinished = true;
-			if (!_audio || _audioFinished) {
+			if (tg_streaming_player_complete(
+					_lifecycle,
+					false,
+					_audio != nullptr)) {
 				_updates.fire({ Finished() });
 			}
 		}, _sessionLifetime);
 
 		crl::on_main_update_requests(
 		) | rpl::filter([=] {
-			return !_videoFinished;
+			return !_lifecycle.videoFinished;
 		}) | rpl::on_next([=] {
 			checkVideoStep();
 		}, _sessionLifetime);
 	}
 	if (guard && _audio) {
-		if (_audioFinished) {
-			if (!_video || _videoFinished) {
+		if (_lifecycle.audioFinished) {
+			if (!_video || _lifecycle.videoFinished) {
 				_updates.fire({ Finished() });
 			}
 		} else {
@@ -795,15 +765,14 @@ void Player::checkVideoStep() {
 void Player::stop(bool stillActive) {
 	_file->stop(stillActive);
 	_sessionLifetime = rpl::lifetime();
-	_stage = Stage::Uninitialized;
+	_lifecycle.stage = Stage::Uninitialized;
 	_audio = nullptr;
 	_video = nullptr;
 	invalidate_weak_ptrs(&_sessionGuard);
-	_pausedByUser = _pausedByWaitingForData = _paused = false;
+	_lifecycle.userPaused = _lifecycle.buffering = _lifecycle.paused = false;
 	_renderFrameTimer.cancel();
 	_nextFrameTime = kTimeUnknown;
-	_audioFinished = false;
-	_videoFinished = false;
+	_lifecycle.audioFinished = _lifecycle.videoFinished = false;
 	_pauseReading = false;
 	_readTillEnd = false;
 	_loopingShift = 0;
@@ -819,25 +788,30 @@ std::optional<Error> Player::failed() const {
 	return _lastFailure;
 }
 
+PlayerRust::Status Player::status() const {
+	// While initializing, fileReady can still install tracks on the File thread.
+	const auto started = (_lifecycle.stage == Stage::Started);
+	return tg_streaming_player_status(
+		_lifecycle,
+		started && _audio != nullptr,
+		started && _video != nullptr,
+		_lastFailure.has_value());
+}
+
 bool Player::playing() const {
-	return (_stage == Stage::Started)
-		&& !paused()
-		&& !finished()
-		&& !failed();
+	return status() == Status::Playing;
 }
 
 bool Player::buffering() const {
-	return _pausedByWaitingForData;
+	return _lifecycle.buffering;
 }
 
 bool Player::paused() const {
-	return _pausedByUser && active();
+	return status() == Status::Paused;
 }
 
 bool Player::finished() const {
-	return (_stage == Stage::Started)
-		&& (!_audio || _audioFinished)
-		&& (!_video || _videoFinished);
+	return status() == Status::Finished;
 }
 
 float64 Player::speed() const {
@@ -884,12 +858,15 @@ void Player::setWaitForMarkAsShown(bool wait) {
 }
 
 bool Player::active() const {
-	return (_stage != Stage::Uninitialized) && !finished() && !failed();
+	const auto current = status();
+	return current != Status::Stopped
+		&& current != Status::Finished
+		&& current != Status::Failed;
 }
 
 bool Player::ready() const {
-	return (_stage != Stage::Uninitialized)
-		&& (_stage != Stage::Initializing);
+	return (_lifecycle.stage != Stage::Uninitialized)
+		&& (_lifecycle.stage != Stage::Initializing);
 }
 
 rpl::producer<Update, Error> Player::updates() const {
@@ -954,7 +931,7 @@ Media::Player::TrackState Player::prepareLegacyState() const {
 		? State::StoppedAtError
 		: finished()
 		? State::StoppedAtEnd
-		: (_stage == Stage::Uninitialized)
+		: (_lifecycle.stage == Stage::Uninitialized)
 		? State::Stopped
 		: paused()
 		? State::Paused
@@ -990,18 +967,12 @@ Media::Player::TrackState Player::prepareLegacyState() const {
 }
 
 crl::time Player::getCurrentReceivedTill(crl::time duration) const {
-	const auto forTrack = [&](const TrackState &state) {
-		return (state.duration > 0 && state.receivedTill == state.duration)
-			? std::max(state.receivedTill, duration)
-			: state.receivedTill;
-	};
-	const auto previous = std::max(_previousReceivedTill, crl::time(0));
-	const auto result = std::min(
-		std::max(forTrack(_information.audio.state), previous),
-		std::max(forTrack(_information.video.state), previous));
-	return (result >= 0 && duration > 1 && _options.loop)
-		? (result % duration)
-		: result;
+	return tg_streaming_player_received(
+		Snapshot(_information.audio.state),
+		Snapshot(_information.video.state),
+		duration,
+		_previousReceivedTill,
+		_options.loop);
 }
 
 void Player::lock() {

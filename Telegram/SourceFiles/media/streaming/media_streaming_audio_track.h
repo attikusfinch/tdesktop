@@ -57,7 +57,6 @@ private:
 	// Called from the same unspecified thread.
 	[[nodiscard]] bool initialized() const;
 	[[nodiscard]] bool tryReadFirstFrame(FFmpeg::Packet &&packet);
-	[[nodiscard]] bool fillStateFromFrame();
 	[[nodiscard]] bool processFirstFrame();
 	void mixerInit();
 	void mixerEnqueue(gsl::span<FFmpeg::Packet> packets);

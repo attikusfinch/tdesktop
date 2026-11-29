@@ -11,6 +11,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "base/weak_ptr.h"
 #include "media/streaming/media_streaming_common.h"
 #include "media/streaming/media_streaming_file_delegate.h"
+#include "media/streaming/media_streaming_player_rust.h"
 
 namespace Media {
 namespace Player {
@@ -90,13 +91,6 @@ public:
 	~Player();
 
 private:
-	enum class Stage {
-		Uninitialized,
-		Initializing,
-		Ready,
-		Started,
-	};
-
 	// Thread-safe.
 	not_null<FileDelegate*> delegate();
 
@@ -128,17 +122,10 @@ private:
 	void videoPlayedTill(crl::time position);
 
 	void updatePausedState();
-	[[nodiscard]] bool trackReceivedEnough(
-		const TrackState &state,
-		crl::time amount) const;
-	[[nodiscard]] bool bothReceivedEnough(crl::time amount) const;
-	[[nodiscard]] bool receivedTillEnd() const;
+	[[nodiscard]] PlayerRust::Buffer bufferSnapshot() const;
+	[[nodiscard]] PlayerRust::Status status() const;
 	void checkResumeFromWaitingForData();
 	[[nodiscard]] crl::time getCurrentReceivedTill(crl::time duration) const;
-	void savePreviousReceivedTill(
-		const PlaybackOptions &options,
-		crl::time previousReceivedTill);
-	[[nodiscard]] crl::time loadInAdvanceFor() const;
 
 	template <typename Track>
 	int durationByPacket(const Track &track, const FFmpeg::Packet &packet);
@@ -188,13 +175,8 @@ private:
 
 	// Belongs to the main thread.
 	Information _information;
-	Stage _stage = Stage::Uninitialized;
+	PlayerRust::Lifecycle _lifecycle;
 	std::optional<Error> _lastFailure;
-	bool _pausedByUser = false;
-	bool _pausedByWaitingForData = false;
-	bool _paused = false;
-	bool _audioFinished = false;
-	bool _videoFinished = false;
 	bool _remoteLoader = false;
 
 	crl::time _startedTime = kTimeUnknown;

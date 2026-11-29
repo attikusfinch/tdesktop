@@ -147,6 +147,7 @@ mod streamed_file_download;
 mod streaming_audio_track;
 mod streaming_cache;
 mod streaming_parts_queue;
+mod streaming_player;
 mod streaming_video_track;
 mod tabbed_panel;
 mod tabbed_selector;
