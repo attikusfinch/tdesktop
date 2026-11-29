@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "editor/video/video_clip.h"
 
+#include "editor/video/video_clip_rust.h"
+
 #include "editor/video/video_segment_player.h"
 #include "editor/video/video_timeline.h"
 #include "ui/image/image_prepare.h"
@@ -56,13 +58,10 @@ VideoTrim VideoClip::trim() const {
 }
 
 void VideoClip::setTrim(VideoTrim trim) {
-	const auto full = duration();
-	if (full > 0) {
-		trim.from = std::clamp(trim.from, crl::time(0), full);
-		trim.till = (trim.till > 0)
-			? std::clamp(trim.till, trim.from, full)
-			: 0;
-	}
+	const auto bounded = VideoClipRust::tdesktop_editor_video_clip_trim(
+		{ trim.from, trim.till },
+		duration());
+	trim = { bounded.from, bounded.till };
 	if (_trim == trim) {
 		return;
 	}
@@ -71,12 +70,9 @@ void VideoClip::setTrim(VideoTrim trim) {
 }
 
 crl::time VideoClip::loopDuration() const {
-	const auto full = duration();
-	if (full <= 0) {
-		return 0;
-	}
-	const auto till = (_trim.till > _trim.from) ? _trim.till : full;
-	return till - _trim.from;
+	return VideoClipRust::tdesktop_editor_video_clip_loop_duration(
+		{ _trim.from, _trim.till },
+		duration());
 }
 
 bool VideoClip::hasAudio() const {
@@ -88,16 +84,20 @@ float64 VideoClip::volume() const {
 }
 
 void VideoClip::setVolume(float64 volume) {
-	_volume = std::clamp(volume, 0., 1.);
+	_volume = VideoClipRust::tdesktop_editor_video_clip_volume(volume);
 	_player->setVolume(_volume);
 }
 
 bool VideoClip::sounding() const {
-	return hasAudio() && (_volume > 0.);
+	return VideoClipRust::tdesktop_editor_video_clip_sounding(
+		hasAudio(),
+		_volume);
 }
 
 void VideoClip::setSoundEnabled(bool enabled) {
-	_player->setSound(enabled && hasAudio());
+	_player->setSound(VideoClipRust::tdesktop_editor_video_clip_sound_enabled(
+		enabled,
+		hasAudio()));
 }
 
 VideoClip::State VideoClip::state() const {

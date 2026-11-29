@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "editor/scene/scene_text_editing.h"
 
+#include "editor/scene/scene_text_editing_rust.h"
+
 #include "editor/scene/scene.h"
 #include "editor/scene/scene_emoji_document.h"
 #include "editor/scene/scene_item_text.h"
@@ -26,17 +28,13 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace Editor {
 namespace {
 
-constexpr auto kMinWidthFactor = 0.16;
-constexpr auto kIdealWidthExtra = 2;
-constexpr auto kScaleThreshold = 0.01;
+using namespace TextEditingRust;
+
 constexpr auto kPlaceholderOpacity = 0.38;
 
 [[nodiscard]] QString PlaceholderText() {
 	return tr::lng_photo_editor_text_placeholder(tr::now);
 }
-constexpr auto kAutoShrinkHeightFactor = 1. / 3.;
-constexpr auto kAutoShrinkStep = 0.9;
-constexpr auto kMinFontSizeFactor = 1. / 50.;
 
 class TextEditProxy final : public QGraphicsTextItem {
 public:
@@ -219,9 +217,10 @@ void TextEditProxy::focusOutEvent(QFocusEvent *event) {
 			const auto inPanel = focused
 				&& emojiPanel
 				&& emojiPanel->isAncestorOf(focused);
-			if (!hasFocus()
-				&& onFinish
-				&& !inPanel) {
+			if (tdesktop_editor_text_edit_focus_finish(
+					hasFocus(),
+					bool(onFinish),
+					inPanel)) {
 				const auto finish = onFinish;
 				finish();
 			}
@@ -255,10 +254,12 @@ void TextEditController::applyPrefs(const TextPrefs &prefs) {
 	_defaultStyle = prefs.style;
 	_defaultTypeface = prefs.typeface;
 	_defaultAlignment = prefs.alignment;
-	if (prefs.sizeRatio > 0.) {
+	if (tdesktop_editor_text_edit_use_size_ratio(prefs.sizeRatio)) {
 		const auto rect = _scene->sceneRect();
-		const auto shortSide = std::min(rect.width(), rect.height());
-		_defaultFontSize = std::max(prefs.sizeRatio * shortSide, 1.);
+		_defaultFontSize = tdesktop_editor_text_edit_prefs_font(
+			prefs.sizeRatio,
+			rect.width(),
+			rect.height());
 	}
 }
 
@@ -272,14 +273,14 @@ void TextEditController::noteItemPrefs(not_null<ItemText*> item) {
 
 void TextEditController::firePrefs() {
 	const auto rect = _scene->sceneRect();
-	const auto shortSide = std::min(rect.width(), rect.height());
 	_prefsUsed.fire({
 		.style = _defaultStyle,
 		.typeface = _defaultTypeface,
 		.alignment = _defaultAlignment,
-		.sizeRatio = (shortSide > 0.)
-			? (_defaultFontSize / shortSide)
-			: 0.,
+		.sizeRatio = tdesktop_editor_text_edit_prefs_ratio(
+			_defaultFontSize,
+			rect.width(),
+			rect.height()),
 	});
 }
 
@@ -360,15 +361,17 @@ int TextEditController::sessionMinTextWidth() const {
 		rect.size().toSize(),
 		_editStyle,
 		_editTypeface);
-	const auto shortSide = std::min(rect.width(), rect.height());
-	return std::clamp(
-		int(shortSide * kMinWidthFactor) - 2 * spec.padding,
-		1,
+	return tdesktop_editor_text_edit_min_width(
+		rect.width(),
+		rect.height(),
+		spec.padding,
 		spec.maxTextWidth);
 }
 
 int TextEditController::sessionWrapWidth() const {
-	return std::max(sessionMaxTextWidth(), _edit.maxWidthFloor);
+	return tdesktop_editor_text_edit_wrap_width(
+		sessionMaxTextWidth(),
+		_edit.maxWidthFloor);
 }
 
 void TextEditController::applyAutoShrink() {
@@ -377,22 +380,27 @@ void TextEditController::applyAutoShrink() {
 		return;
 	}
 	const auto rect = _scene->sceneRect();
-	const auto shortSide = std::min(rect.width(), rect.height());
-	const auto maxHeight = shortSide * kAutoShrinkHeightFactor;
-	const auto minFontSize = std::max(
-		shortSide * kMinFontSizeFactor,
-		1.);
+	const auto minFontSize = tdesktop_editor_text_edit_min_shrink_font(
+		rect.width(),
+		rect.height());
 	const auto doc = proxy->document();
-	while (_edit.fontSize > minFontSize) {
+	while (tdesktop_editor_text_edit_can_shrink(
+			_edit.fontSize,
+			minFontSize)) {
 		const auto maxWidth = sessionWrapWidth();
-		if (int(doc->textWidth()) != maxWidth) {
+		if (tdesktop_editor_text_edit_width_changed(
+				doc->textWidth(),
+				maxWidth)) {
 			doc->setTextWidth(maxWidth);
 		}
-		if (doc->size().height() <= maxHeight) {
+		if (tdesktop_editor_text_edit_fits_height(
+				doc->size().height(),
+				rect.width(),
+				rect.height())) {
 			break;
 		}
-		_edit.fontSize = std::max(
-			_edit.fontSize * kAutoShrinkStep,
+		_edit.fontSize = tdesktop_editor_text_edit_shrink_font(
+			_edit.fontSize,
 			minFontSize);
 		const auto spec = ComputeTextLayoutSpec(
 			_edit.fontSize,
@@ -412,21 +420,23 @@ int TextEditController::adjustProxyWidth(
 	applyAutoShrink();
 	const auto maxTextWidth = sessionWrapWidth();
 	const auto minTextWidth = sessionMinTextWidth();
-	if (int(emojiDoc->textWidth()) != maxTextWidth) {
+	if (tdesktop_editor_text_edit_width_changed(
+			emojiDoc->textWidth(),
+			maxTextWidth)) {
 		emojiDoc->setTextWidth(maxTextWidth);
 	}
-	auto ideal = int(std::ceil(emojiDoc->idealWidth()));
-	if (emojiDoc->isEmpty()) {
-		ideal = std::max(
-			ideal,
-			QFontMetrics(proxy->font()).horizontalAdvance(
-				PlaceholderText()));
-	}
-	const auto width = std::clamp(
-		ideal + kIdealWidthExtra,
+	const auto ideal = emojiDoc->idealWidth();
+	const auto empty = emojiDoc->isEmpty();
+	const auto placeholder = empty
+		? QFontMetrics(proxy->font()).horizontalAdvance(PlaceholderText())
+		: 0;
+	const auto width = tdesktop_editor_text_edit_proxy_width(
+		ideal,
+		empty,
+		placeholder,
 		minTextWidth,
 		maxTextWidth);
-	if (int(proxy->textWidth()) != width) {
+	if (tdesktop_editor_text_edit_width_changed(proxy->textWidth(), width)) {
 		proxy->setTextWidth(width);
 	}
 	if (flipped) {
@@ -507,7 +517,9 @@ void TextEditController::createAtCenter(int rotation, bool flipped) {
 		proxy->setPos(sceneCenter - anchor);
 	};
 	adjustWidth();
-	proxy->setRotation(flipped ? -rotation : rotation);
+	proxy->setRotation(int(tdesktop_editor_text_edit_rotation(
+		rotation,
+		flipped)));
 
 	QObject::connect(
 		emojiDoc,
@@ -529,12 +541,12 @@ void TextEditController::createAtCenter(int rotation, bool flipped) {
 
 	const auto raw = static_cast<TextEditProxy*>(proxy);
 	raw->onFinish = crl::guard(_scene, [=] {
-		if (generation == _generation) {
+		if (tdesktop_editor_text_edit_current(generation, _generation)) {
 			finishEditing(true);
 		}
 	});
 	raw->onCancel = crl::guard(_scene, [=] {
-		if (generation == _generation) {
+		if (tdesktop_editor_text_edit_current(generation, _generation)) {
 			finishEditing(false);
 		}
 	});
@@ -585,8 +597,8 @@ void TextEditController::startEditing(ItemText *item) {
 
 	const auto emojiDoc = proxy->document();
 	emojiDoc->setTextWidth(-1);
-	_edit.maxWidthFloor = int(std::ceil(emojiDoc->idealWidth()))
-		+ kIdealWidthExtra;
+	_edit.maxWidthFloor = tdesktop_editor_text_edit_width_floor(
+		emojiDoc->idealWidth());
 	const auto anchor = item->scenePos();
 	const auto flipped = item->flipped();
 	const auto adjustWidth = [=] {
@@ -609,8 +621,10 @@ void TextEditController::startEditing(ItemText *item) {
 		});
 
 	const auto scale = item->scale() * item->editScale();
-	proxy->setRotation(flipped ? -item->rotation() : item->rotation());
-	if (std::abs(scale - 1.) > kScaleThreshold) {
+	proxy->setRotation(tdesktop_editor_text_edit_rotation(
+		item->rotation(),
+		flipped));
+	if (tdesktop_editor_text_edit_apply_scale(scale)) {
 		proxy->setScale(scale);
 	}
 
@@ -626,16 +640,17 @@ void TextEditController::startEditing(ItemText *item) {
 
 	const auto raw = static_cast<TextEditProxy*>(proxy);
 	raw->onFinish = crl::guard(_scene, [=] {
-		if ((generation != _generation) || !_edit.proxy) {
+		if (!tdesktop_editor_text_edit_current(generation, _generation)
+			|| !_edit.proxy) {
 			return;
 		}
 		// Focus loss with cleared text cancels instead of removing.
 		const auto empty = RecoverTextFromDocument(
 			_edit.proxy->document()).trimmed().isEmpty();
-		finishEditing(!empty);
+		finishEditing(tdesktop_editor_text_edit_commit_on_focus_loss(empty));
 	});
 	raw->onCancel = crl::guard(_scene, [=] {
-		if (generation == _generation) {
+		if (tdesktop_editor_text_edit_current(generation, _generation)) {
 			finishEditing(false);
 		}
 	});
@@ -656,12 +671,12 @@ void TextEditController::finishEditing(bool save, bool notify) {
 	const auto proxyRect = _edit.proxy->boundingRect();
 	const auto proxyCenter = _edit.proxy->mapToScene(proxyRect.center());
 	const auto flipped = std::exchange(_edit.flipped, false);
-	const auto proxyRotation = int(flipped
-		? -_edit.proxy->rotation()
-		: _edit.proxy->rotation());
-	const auto sessionFontSize = (_edit.fontSize > 0.)
-		? _edit.fontSize
-		: _defaultFontSize;
+	const auto proxyRotation = int(tdesktop_editor_text_edit_rotation(
+		_edit.proxy->rotation(),
+		flipped));
+	const auto sessionFontSize = tdesktop_editor_text_edit_session_font(
+		_edit.fontSize,
+		_defaultFontSize);
 	const auto lockedItem = _edit.item.lock();
 	auto *existingItem = lockedItem
 		? static_cast<ItemText*>(lockedItem.get())
@@ -678,57 +693,62 @@ void TextEditController::finishEditing(bool save, bool notify) {
 
 	const auto defaultStyle = _defaultStyle;
 
-	if (!text.isEmpty()) {
-		if (existingItem) {
-			if (stagedColor) {
-				existingItem->setColor(*stagedColor);
-			}
-			existingItem->setFontSize(sessionFontSize);
-			existingItem->setText(text);
-			existingItem->setVisible(true);
-		} else {
-			const auto imageSize = _scene->sceneRect().size().toSize();
-			const auto contentSize = ItemText::computeContentSize(
-				text,
-				sessionFontSize,
-				imageSize,
-				defaultStyle,
-				_defaultTypeface);
-			const auto currentZoom = _scene->currentZoom();
-			const auto zoom = (currentZoom > 0.) ? currentZoom : 1.;
-			const auto handleInflate = int(
-				std::ceil(st::photoEditorItemHandleSize / zoom));
-			const auto size = std::max(
-				contentSize.width() + handleInflate,
-				1);
-			auto data = ItemBase::Data{
-				.initialZoom = zoom,
-				.zPtr = _scene->lastZ(),
-				.size = size,
-				.x = int(proxyCenter.x()),
-				.y = int(proxyCenter.y()),
-				.flipped = flipped,
-				.rotation = proxyRotation,
-				.imageSize = imageSize,
-			};
-			auto item = std::make_shared<ItemText>(
-				text,
-				stagedColor.value_or(_defaultColor),
-				sessionFontSize,
-				defaultStyle,
-				_defaultTypeface,
-				_defaultAlignment,
-				imageSize,
-				std::move(data));
-			_scene->addItem(item);
-			firePrefs();
+	switch (tdesktop_editor_text_edit_finish_action(
+			save,
+			text.isEmpty(),
+			existingItem != nullptr)) {
+	case FinishAction::Update:
+		if (stagedColor) {
+			existingItem->setColor(*stagedColor);
 		}
-	} else if (existingItem) {
-		if (save) {
-			_scene->removeItem(existingItem);
-		} else {
-			existingItem->setVisible(true);
-		}
+		existingItem->setFontSize(sessionFontSize);
+		existingItem->setText(text);
+		existingItem->setVisible(true);
+		break;
+	case FinishAction::Create: {
+		const auto imageSize = _scene->sceneRect().size().toSize();
+		const auto contentSize = ItemText::computeContentSize(
+			text,
+			sessionFontSize,
+			imageSize,
+			defaultStyle,
+			_defaultTypeface);
+		const auto zoom = tdesktop_editor_text_edit_zoom(
+			_scene->currentZoom());
+		const auto size = tdesktop_editor_text_edit_item_width(
+			contentSize.width(),
+			st::photoEditorItemHandleSize,
+			zoom);
+		auto data = ItemBase::Data{
+			.initialZoom = zoom,
+			.zPtr = _scene->lastZ(),
+			.size = size,
+			.x = int(proxyCenter.x()),
+			.y = int(proxyCenter.y()),
+			.flipped = flipped,
+			.rotation = proxyRotation,
+			.imageSize = imageSize,
+		};
+		auto item = std::make_shared<ItemText>(
+			text,
+			stagedColor.value_or(_defaultColor),
+			sessionFontSize,
+			defaultStyle,
+			_defaultTypeface,
+			_defaultAlignment,
+			imageSize,
+			std::move(data));
+		_scene->addItem(item);
+		firePrefs();
+	} break;
+	case FinishAction::Remove:
+		_scene->removeItem(existingItem);
+		break;
+	case FinishAction::Restore:
+		existingItem->setVisible(true);
+		break;
+	case FinishAction::None:
+		break;
 	}
 }
 

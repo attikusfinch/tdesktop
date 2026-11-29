@@ -263,9 +263,11 @@ PRIVATE
     editor/scene/scene_emoji_document.h
     editor/scene/scene_text_editing.cpp
     editor/scene/scene_text_editing.h
+    editor/scene/scene_text_editing_rust.h
 
     editor/video/video_clip.cpp
     editor/video/video_clip.h
+    editor/video/video_clip_rust.h
     editor/video/video_editor_common.cpp
     editor/video/video_editor_common.h
     editor/video/video_editor_settings_rust.h
