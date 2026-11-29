@@ -100,6 +100,7 @@ mod peer_colors;
 mod peer_search;
 mod pip_playback_controls;
 mod playback_controls;
+mod playback_sponsored;
 mod player_button;
 mod player_controls;
 mod player_float;
