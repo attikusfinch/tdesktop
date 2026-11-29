@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "media/audio/media_audio_edit.h"
 
+#include "media/audio/media_audio_edit_rust.h"
+
 #include "ffmpeg/ffmpeg_bytes_io_wrap.h"
 #include "ffmpeg/ffmpeg_utility.h"
 
@@ -18,7 +20,8 @@ namespace Media {
 		crl::time till) {
 	using namespace FFmpeg;
 
-	if (content.isEmpty() || (from < 0) || (till <= from)) {
+	if (content.isEmpty()
+		|| !AudioTrimRust::tdesktop_audio_trim_valid_range(from, till)) {
 		return {};
 	}
 
@@ -89,11 +92,14 @@ namespace Media {
 
 	const auto fromPts = TimeToPts(from, inStream->time_base);
 	const auto tillPts = TimeToPts(till, inStream->time_base);
-	auto firstPts = int64(AV_NOPTS_VALUE);
-	auto firstDts = int64(AV_NOPTS_VALUE);
-	auto lastPts = std::numeric_limits<int64>::min();
-	auto lastDts = std::numeric_limits<int64>::min();
-	auto durationPts = int64(0);
+	static_assert(AV_NOPTS_VALUE == std::numeric_limits<std::int64_t>::min());
+	auto trim = AudioTrimRust::State{
+		.firstPts = AV_NOPTS_VALUE,
+		.firstDts = AV_NOPTS_VALUE,
+		.lastPts = AV_NOPTS_VALUE,
+		.lastDts = AV_NOPTS_VALUE,
+		.durationPts = 0,
+	};
 	auto copied = 0;
 
 	auto packetWrap = Packet();
@@ -113,56 +119,20 @@ namespace Media {
 			continue;
 		}
 
-		const auto packetStart = (packet.pts != AV_NOPTS_VALUE)
-			? packet.pts
-			: packet.dts;
-		const auto packetDuration = std::max(int64(packet.duration), int64());
-		const auto packetEnd = (packetStart != AV_NOPTS_VALUE)
-			? (packetStart + packetDuration)
-			: AV_NOPTS_VALUE;
-		if ((packetStart != AV_NOPTS_VALUE) && (packetStart >= tillPts)) {
+		const auto trimmed = AudioTrimRust::tdesktop_audio_trim_packet(
+			&trim,
+			fromPts,
+			tillPts,
+			packet.pts,
+			packet.dts,
+			packet.duration);
+		if (trimmed.action == AudioTrimRust::Action::Stop) {
 			break;
-		}
-		if ((packetEnd != AV_NOPTS_VALUE) && (packetEnd <= fromPts)) {
+		} else if (trimmed.action == AudioTrimRust::Action::Skip) {
 			continue;
 		}
-
-		if (packet.pts != AV_NOPTS_VALUE) {
-			if (firstPts == AV_NOPTS_VALUE) {
-				firstPts = packet.pts;
-			}
-			packet.pts -= firstPts;
-			if (packet.pts < 0) {
-				packet.pts = 0;
-			}
-			if (packet.pts <= lastPts) {
-				packet.pts = lastPts + 1;
-			}
-			lastPts = packet.pts;
-		}
-		if (packet.dts != AV_NOPTS_VALUE) {
-			if (firstDts == AV_NOPTS_VALUE) {
-				firstDts = packet.dts;
-			}
-			packet.dts -= firstDts;
-			if (packet.dts < 0) {
-				packet.dts = 0;
-			}
-			if (packet.dts <= lastDts) {
-				packet.dts = lastDts + 1;
-			}
-			lastDts = packet.dts;
-		}
-
-		const auto packetPosition = (packet.pts != AV_NOPTS_VALUE)
-			? packet.pts
-			: packet.dts;
-		if (packetPosition != AV_NOPTS_VALUE) {
-			durationPts = std::max(
-				durationPts,
-				packetPosition + std::max(int64(packet.duration), int64()));
-		}
-
+		packet.pts = trimmed.pts;
+		packet.dts = trimmed.dts;
 		packet.stream_index = outStream->index;
 		error = AvErrorWrap(av_interleaved_write_frame(output.get(), &packet));
 		if (error) {
@@ -185,8 +155,8 @@ namespace Media {
 	auto result = AudioEditResult();
 	result.content = std::move(outputWrap.content);
 	result.waveform = audioCountWaveform(Core::FileLocation(), result.content);
-	result.duration = durationPts
-		? PtsToTimeCeil(durationPts, outStream->time_base)
+	result.duration = trim.durationPts
+		? PtsToTimeCeil(trim.durationPts, outStream->time_base)
 		: (till - from);
 	return result;
 }

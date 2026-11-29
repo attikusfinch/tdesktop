@@ -1725,6 +1725,7 @@ PRIVATE
     media/audio/media_audio.h
     media/audio/media_audio_edit.cpp
     media/audio/media_audio_edit.h
+    media/audio/media_audio_edit_rust.h
     media/audio/media_audio_capture.cpp
     media/audio/media_audio_capture.h
     media/audio/media_audio_capture_common.h
@@ -1844,6 +1845,7 @@ PRIVATE
     media/view/media_view_recognition_selection.h
     media/view/media_view_pip.cpp
     media/view/media_view_pip.h
+    media/view/media_view_pip_controls_rust.h
     media/view/media_view_pip_opengl.cpp
     media/view/media_view_pip_opengl.h
     media/view/media_view_pip_raster.cpp
@@ -1853,6 +1855,7 @@ PRIVATE
     media/view/media_view_pip_renderer.h
     media/view/media_view_playback_controls.cpp
     media/view/media_view_playback_controls.h
+    media/view/media_view_playback_controls_rust.h
     media/view/media_view_playback_progress.cpp
     media/view/media_view_playback_progress.h
     media/view/media_view_playback_progress_rust.h
