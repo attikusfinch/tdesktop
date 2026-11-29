@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "storage/file_download.h"
+#include "storage/file_download_rust.h"
 
 #include "apiwrap.h"
 #include "base/bytes.h"
@@ -23,7 +24,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "storage/file_download_web.h"
 #include "storage/storage_account.h"
 
+using namespace FileDownloadRust;
+
 namespace {
+
+constexpr char kPartialPrefix[] = "partial:";
+constexpr auto kPartialPrefixSize = int(sizeof(kPartialPrefix) - 1);
 
 [[nodiscard]] QByteArray OwningBytes(const QByteArray &data) {
 	// QByteArray::fromRawData() makes an array whose bytes live outside its
@@ -113,21 +119,31 @@ FileLoader::FileLoader(
 	bool autoLoading,
 	uint8 cacheTag)
 : _session(session)
-, _autoLoading(autoLoading)
 , _cacheTag(cacheTag)
 , _filename(toFile)
 , _file(_filename)
 , _toCache(toCache)
-, _fromCloud(fromCloud)
 , _loadSize(loadSize)
 , _fullSize(fullSize)
-, _locationType(locationType) {
+, _locationType(locationType)
+, _downloadState(tdesktop_file_download_new(
+	autoLoading,
+	fromCloud == LoadFromLocalOnly)) {
 	Expects(_loadSize <= _fullSize);
 	Expects(!_filename.isEmpty() || (_fullSize <= Storage::kMaxFileInMemory));
 }
 
 FileLoader::~FileLoader() {
 	Expects(_finished);
+	tdesktop_file_download_drop(_downloadState);
+}
+
+bool FileLoader::loadingLocal() const {
+	return tdesktop_file_download_loading_local(_downloadState);
+}
+
+bool FileLoader::autoLoading() const {
+	return tdesktop_file_download_auto_loading(_downloadState);
 }
 
 Main::Session &FileLoader::session() const {
@@ -136,8 +152,10 @@ Main::Session &FileLoader::session() const {
 
 void FileLoader::finishWithBytes(const QByteArray &data) {
 	_data = OwningBytes(data);
-	_localStatus = LocalStatus::Loaded;
-	if (!_filename.isEmpty() && _toCache == LoadToCacheAsWell) {
+	tdesktop_file_download_loaded(_downloadState);
+	if (tdesktop_file_download_write_cached_file(
+			!_filename.isEmpty(),
+			_toCache == LoadToCacheAsWell)) {
 		if (!_fileIsOpen) _fileIsOpen = _file.open(QIODevice::WriteOnly);
 		if (!_fileIsOpen) {
 			cancel(FailureReason::FileWriteFailure);
@@ -189,7 +207,7 @@ float64 FileLoader::currentProgress() const {
 		? 1.
 		: !_loadSize
 		? 0.
-		: std::clamp(float64(currentOffset()) / _loadSize, 0., 1.);
+		: tdesktop_file_download_progress(currentOffset(), _loadSize);
 }
 
 bool FileLoader::setFileName(const QString &fileName) {
@@ -202,15 +220,14 @@ bool FileLoader::setFileName(const QString &fileName) {
 }
 
 void FileLoader::permitLoadFromCloud() {
-	_fromCloud = LoadFromCloudOrLocal;
+	tdesktop_file_download_permit_cloud(_downloadState);
 }
 
 void FileLoader::increaseLoadSize(int64 size, bool autoLoading) {
-	Expects(size > _loadSize);
-	Expects(size <= _fullSize);
+	Expects(tdesktop_file_download_can_increase(_loadSize, _fullSize, size));
 
 	_loadSize = size;
-	_autoLoading = autoLoading;
+	tdesktop_file_download_set_auto_loading(_downloadState, autoLoading);
 }
 
 void FileLoader::notifyAboutProgress() {
@@ -222,15 +239,16 @@ void FileLoader::localLoaded(
 		const QByteArray &imageFormat,
 		const QImage &imageData) {
 	_localLoading = nullptr;
-	if (result.data.isEmpty()) {
-		_localStatus = LocalStatus::NotFound;
+	const auto action = tdesktop_file_download_cache_result(
+		_downloadState,
+		result.data.size(),
+		result.data.startsWith(kPartialPrefix),
+		_loadSize);
+	if (action == CacheResult::Miss) {
 		start();
 		return;
 	}
-	const auto partial = result.data.startsWith("partial:");
-	constexpr auto kPrefix = 8;
-	if (partial	&& result.data.size() < _loadSize + kPrefix) {
-		_localStatus = LocalStatus::NotFound;
+	if (action == CacheResult::Resume) {
 		if (checkForOpen()) {
 			startLoadingWithPartial(result.data);
 		}
@@ -240,17 +258,17 @@ void FileLoader::localLoaded(
 		_imageFormat = imageFormat;
 		_imageData = imageData;
 	}
-	finishWithBytes(partial
+	finishWithBytes((action == CacheResult::CompletePartial)
 		? QByteArray::fromRawData(
-			result.data.data() + kPrefix,
-			result.data.size() - kPrefix)
+			result.data.data() + kPartialPrefixSize,
+			result.data.size() - kPartialPrefixSize)
 		: result.data);
 }
 
 void FileLoader::start() {
 	if (_finished || tryLoadLocal()) {
 		return;
-	} else if (_fromCloud == LoadFromLocalOnly) {
+	} else if (tdesktop_file_download_local_only(_downloadState)) {
 		cancel();
 		return;
 	}
@@ -261,9 +279,10 @@ void FileLoader::start() {
 }
 
 bool FileLoader::checkForOpen() {
-	if (_filename.isEmpty()
-		|| (_toCache != LoadToFileOnly)
-		|| _fileIsOpen) {
+	if (!tdesktop_file_download_open_for_stream(
+			!_filename.isEmpty(),
+			_toCache == LoadToFileOnly,
+			_fileIsOpen)) {
 		return true;
 	}
 	_fileIsOpen = _file.open(QIODevice::WriteOnly);
@@ -294,7 +313,7 @@ void FileLoader::loadLocal(const Storage::Cache::Key &key) {
 	};
 	_session->data().cache().get(key, [=, callback = std::move(done)](
 			QByteArray &&value) mutable {
-		if (readImage && !value.startsWith("partial:")) {
+		if (readImage && !value.startsWith(kPartialPrefix)) {
 			crl::async([
 				value = std::move(value),
 				done = std::move(callback)
@@ -316,28 +335,24 @@ void FileLoader::loadLocal(const Storage::Cache::Key &key) {
 }
 
 bool FileLoader::tryLoadLocal() {
-	if (_localStatus == LocalStatus::NotFound
-		|| _localStatus == LocalStatus::Loaded) {
-		return false;
-	} else if (_localStatus == LocalStatus::Loading) {
-		return true;
-	}
-
-	if (_toCache == LoadToCacheAsWell) {
+	switch (tdesktop_file_download_local_action(
+			_downloadState,
+			_toCache == LoadToCacheAsWell)) {
+	case LocalAction::Skip: return false;
+	case LocalAction::Wait: return true;
+	case LocalAction::Bypass: break;
+	case LocalAction::Lookup: {
 		const auto key = cacheKey();
 		if (key.low || key.high) {
 			loadLocal(key);
 			notifyAboutProgress();
 		}
+	} break;
 	}
-	if (_localStatus != LocalStatus::NotTried) {
-		return _finished;
-	} else if (_localLoading) {
-		_localStatus = LocalStatus::Loading;
-		return true;
-	}
-	_localStatus = LocalStatus::NotFound;
-	return false;
+	return tdesktop_file_download_wait_local(
+		_downloadState,
+		bool(_localLoading),
+		_finished);
 }
 
 void FileLoader::cancel() {
@@ -345,7 +360,7 @@ void FileLoader::cancel() {
 }
 
 void FileLoader::cancel(FailureReason fail) {
-	const auto started = (currentOffset() > 0);
+	const auto started = tdesktop_file_download_started(currentOffset());
 
 	cancelHook();
 
@@ -371,7 +386,9 @@ void FileLoader::cancel(FailureReason fail) {
 }
 
 int64 FileLoader::currentOffset() const {
-	return (_fileIsOpen ? _file.size() : _data.size()) - _skippedBytes;
+	return tdesktop_file_download_offset(
+		_downloadState,
+		_fileIsOpen ? _file.size() : _data.size());
 }
 
 bool FileLoader::writeResultPart(int64 offset, bytes::const_span buffer) {
@@ -381,12 +398,8 @@ bool FileLoader::writeResultPart(int64 offset, bytes::const_span buffer) {
 		return true;
 	}
 	if (_fileIsOpen) {
-		auto fsize = _file.size();
-		if (offset < fsize) {
-			_skippedBytes -= buffer.size();
-		} else if (offset > fsize) {
-			_skippedBytes += offset - fsize;
-		}
+		tdesktop_file_download_part(
+			_downloadState, _file.size(), offset, buffer.size());
 		_file.seek(offset);
 		if (_file.write(reinterpret_cast<const char*>(buffer.data()), buffer.size()) != qint64(buffer.size())) {
 			cancel(FailureReason::FileWriteFailure);
@@ -395,14 +408,14 @@ bool FileLoader::writeResultPart(int64 offset, bytes::const_span buffer) {
 		return true;
 	}
 	_data.reserve(offset + buffer.size());
-	if (offset > _data.size()) {
-		_skippedBytes += offset - _data.size();
+	const auto action = tdesktop_file_download_part(
+		_downloadState, _data.size(), offset, buffer.size());
+	if (action == PartAction::FillGap) {
 		_data.resize(offset);
 	}
-	if (offset == _data.size()) {
+	if (action != PartAction::Overwrite) {
 		_data.append(reinterpret_cast<const char*>(buffer.data()), buffer.size());
 	} else {
-		_skippedBytes -= buffer.size();
 		if (int64(offset + buffer.size()) > _data.size()) {
 			_data.resize(offset + buffer.size());
 		}
@@ -440,11 +453,13 @@ QByteArray FileLoader::readLoadedPartBack(int64 offset, int size) {
 bool FileLoader::finalizeResult() {
 	Expects(!_finished);
 
-	if (_skippedBytes != 0) {
+	if (!tdesktop_file_download_complete(_downloadState)) {
 		cancel(FailureReason::OtherFailure);
 		return false;
 	}
-	if (!_filename.isEmpty() && (_toCache == LoadToCacheAsWell)) {
+	if (tdesktop_file_download_write_cached_file(
+			!_filename.isEmpty(),
+			_toCache == LoadToCacheAsWell)) {
 		if (!_fileIsOpen) {
 			_fileIsOpen = _file.open(QIODevice::WriteOnly);
 		}
@@ -462,7 +477,7 @@ bool FileLoader::finalizeResult() {
 		Platform::File::PostprocessDownloaded(
 			QFileInfo(_file).absoluteFilePath());
 	}
-	if (_localStatus == LocalStatus::NotFound) {
+	if (tdesktop_file_download_cache_missed(_downloadState)) {
 		if (const auto key = fileLocationKey()) {
 			if (!_filename.isEmpty()) {
 				_session->local().writeFileLocation(
@@ -471,15 +486,18 @@ bool FileLoader::finalizeResult() {
 			}
 		}
 		const auto key = cacheKey();
-		if ((_toCache == LoadToCacheAsWell)
-			&& (_data.size() <= Storage::kMaxFileInMemory)
-			&& (key.low || key.high)) {
+		if (tdesktop_file_download_store_cache(
+				_toCache == LoadToCacheAsWell,
+				_data.size(),
+				Storage::kMaxFileInMemory,
+				key.low || key.high)) {
+			const auto partial = tdesktop_file_download_partial(
+				_data.size(),
+				_fullSize);
 			_session->data().cache().put(
 				cacheKey(),
 				Storage::Cache::Database::TaggedValue(
-					base::duplicate((!_fullSize || _data.size() == _fullSize)
-						? _data
-						: ("partial:" + _data)),
+					base::duplicate(partial ? (kPartialPrefix + _data) : _data),
 					_cacheTag));
 		}
 	}

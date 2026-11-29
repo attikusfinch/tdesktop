@@ -25,6 +25,10 @@ class Session;
 
 namespace Storage {
 
+namespace UploadRust {
+struct Sessions;
+} // namespace UploadRust
+
 // MTP big files methods used for files greater than 30mb.
 constexpr auto kUseBigFilesFrom = 30 * 1024 * 1024;
 
@@ -141,9 +145,8 @@ private:
 		FullMsgId itemId,
 		QByteArray bytes,
 		const QString &path);
-	[[nodiscard]] bool canAddDcIndex() const;
 	[[nodiscard]] std::optional<uchar> chooseDcIndexForNextRequest(
-		const base::flat_set<uchar> &used);
+		uint32 used);
 	[[nodiscard]] Entry *chooseEntryForNextRequest();
 	[[nodiscard]] SendResult sendPart(not_null<Entry*> entry, uchar dcIndex);
 	[[nodiscard]] auto sendPendingPart(not_null<Entry*> entry, uchar dcIndex)
@@ -193,12 +196,10 @@ private:
 	PrepareQueue _archiveQueue;
 
 	base::flat_map<mtpRequestId, Request> _requests;
-	std::vector<int> _sentPerDcIndex;
-
-	// Fast requests since the latest dc index addition.
-	base::flat_set<uchar> _dcIndicesWithFastRequests;
-	crl::time _latestDcIndexAdded = 0;
-	crl::time _latestDcIndexRemoved = 0;
+	struct SessionsDeleter {
+		void operator()(UploadRust::Sessions *state) const noexcept;
+	};
+	std::unique_ptr<UploadRust::Sessions, SessionsDeleter> _sessions;
 	std::vector<Request> _pendingFromRemovedDcIndices;
 
 	base::flat_map<FullMsgId, FullMsgId> _videoIdToCoverId;

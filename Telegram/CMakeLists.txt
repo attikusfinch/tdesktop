@@ -2214,12 +2214,14 @@ PRIVATE
     storage/download_manager_mtproto.h
     storage/file_download.cpp
     storage/file_download.h
+    storage/file_download_rust.h
     storage/file_download_mtproto.cpp
     storage/file_download_mtproto.h
     storage/file_download_web.cpp
     storage/file_download_web.h
     storage/file_upload.cpp
     storage/file_upload.h
+    storage/file_upload_rust.h
     storage/localimageloader.cpp
     storage/localimageloader.h
     storage/localstorage.cpp

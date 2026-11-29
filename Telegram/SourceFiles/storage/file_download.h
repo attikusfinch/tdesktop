@@ -50,6 +50,10 @@ struct StorageImageSaved {
 
 };
 
+namespace FileDownloadRust {
+struct State;
+} // namespace FileDownloadRust
+
 class FileLoader : public base::has_weak_ptr {
 public:
 	enum class FailureReason {
@@ -112,12 +116,8 @@ public:
 	void start();
 	void cancel();
 
-	[[nodiscard]] bool loadingLocal() const {
-		return (_localStatus == LocalStatus::Loading);
-	}
-	[[nodiscard]] bool autoLoading() const {
-		return _autoLoading;
-	}
+	[[nodiscard]] bool loadingLocal() const;
+	[[nodiscard]] bool autoLoading() const;
 
 	void localLoaded(
 		const StorageImageSaved &result,
@@ -133,13 +133,6 @@ public:
 	}
 
 protected:
-	enum class LocalStatus {
-		NotTried,
-		NotFound,
-		Loading,
-		Loaded,
-	};
-
 	void readImage() const;
 
 	bool checkForOpen();
@@ -163,24 +156,20 @@ protected:
 
 	const not_null<Main::Session*> _session;
 
-	bool _autoLoading = false;
 	uint8 _cacheTag = 0;
 	bool _finished = false;
 	bool _cancelled = false;
-	mutable LocalStatus _localStatus = LocalStatus::NotTried;
 
 	QString _filename;
 	QFile _file;
 	bool _fileIsOpen = false;
 
 	LoadToCacheSetting _toCache;
-	LoadFromCloudSetting _fromCloud;
 
 	QByteArray _data;
 
 	int64 _loadSize = 0;
 	int64 _fullSize = 0;
-	int64 _skippedBytes = 0;
 	LocationType _locationType = LocationType();
 
 	base::binary_guard _localLoading;
@@ -189,6 +178,7 @@ protected:
 
 	rpl::lifetime _lifetime;
 	rpl::event_stream<rpl::empty_value, Error> _updates;
+	FileDownloadRust::State *const _downloadState;
 
 };
 

@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "storage/file_upload.h"
 
+#include "storage/file_upload_rust.h"
+
 #include "api/api_editing.h"
 #include "api/api_send_progress.h"
 #include "apiwrap.h"
@@ -37,42 +39,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace Storage {
 namespace {
 
-// max 1mb uploaded at the same time in each session
-constexpr auto kMaxUploadPerSession = 1024 * 1024;
-
-constexpr auto kDocumentMaxPartsCountDefault = 4000;
-
-// 32kb for tiny document ( < 1mb )
-constexpr auto kDocumentUploadPartSize0 = 32 * 1024;
-
-// 64kb for little document ( <= 32mb )
-constexpr auto kDocumentUploadPartSize1 = 64 * 1024;
-
-// 128kb for small document ( <= 375mb )
-constexpr auto kDocumentUploadPartSize2 = 128 * 1024;
-
-// 256kb for medium document ( <= 750mb )
-constexpr auto kDocumentUploadPartSize3 = 256 * 1024;
-
-// 512kb for large document ( <= 1500mb )
-constexpr auto kDocumentUploadPartSize4 = 512 * 1024;
-
 // One part each half second, if not uploaded faster.
 constexpr auto kUploadRequestInterval = crl::time(250);
 
 // How much time without upload causes additional session kill.
 constexpr auto kKillSessionTimeout = 15 * crl::time(1000);
-
-// How much wait after session kill before killing another one.
-constexpr auto kWaitForNormalizeTimeout = 8 * crl::time(1000);
-
-constexpr auto kMaxSessionsCount = 8;
-constexpr auto kFastRequestThreshold = 1 * crl::time(1000);
-constexpr auto kSlowRequestThreshold = 8 * crl::time(1000);
-
-// Request is 'fast' if it was done in less than 1s and
-// (it-s size + queued before size) >= 512kb.
-constexpr auto kAcceptAsFastIfTotalAtLeast = 512 * 1024;
 
 [[nodiscard]] const char *ThumbnailFormat(const QString &mime) {
 	return Core::IsMimeSticker(mime) ? "WEBP" : "JPG";
@@ -84,7 +55,7 @@ struct Uploader::Entry {
 	Entry(FullMsgId itemId, const std::shared_ptr<FilePrepareResult> &file);
 
 	void setDocSize(int64 size);
-	bool setPartSize(int partSize);
+	UploadRust::EntryState schedulingState() const;
 
 	// const, but non-const for the move-assignment in the
 	FullMsgId itemId;
@@ -147,27 +118,31 @@ Uploader::Entry::Entry(
 
 void Uploader::Entry::setDocSize(int64 size) {
 	docSize = size;
-	constexpr auto limit0 = 1024 * 1024;
-	constexpr auto limit1 = 32 * limit0;
-	if (docSize >= limit0 || !setPartSize(kDocumentUploadPartSize0)) {
-		if (docSize > limit1 || !setPartSize(kDocumentUploadPartSize1)) {
-			if (!setPartSize(kDocumentUploadPartSize2)) {
-				if (!setPartSize(kDocumentUploadPartSize3)) {
-					setPartSize(kDocumentUploadPartSize4);
-				}
-			}
-		}
-	}
+	const auto layout = UploadRust::tdesktop_upload_part_layout(size);
+	docPartSize = layout.size;
+	docPartsCount = layout.count;
 }
 
-bool Uploader::Entry::setPartSize(int partSize) {
-	docPartSize = partSize;
-	docPartsCount = (docSize + docPartSize - 1) / docPartSize;
-	return (docPartsCount <= kDocumentMaxPartsCountDefault);
+UploadRust::EntryState Uploader::Entry::schedulingState() const {
+	return {
+		.slicedCount = parts->size(),
+		.slicedSent = partsSent,
+		.documentSent = docPartsSent,
+		.documentCount = docPartsCount,
+		.slicedWaiting = partsWaiting,
+		.documentWaiting = docPartsWaiting,
+		.preparing = preparing,
+	};
+}
+
+void Uploader::SessionsDeleter::operator()(
+		UploadRust::Sessions *state) const noexcept {
+	UploadRust::tdesktop_upload_sessions_free(state);
 }
 
 Uploader::Uploader(not_null<ApiWrap*> api)
 : _api(api)
+, _sessions(UploadRust::tdesktop_upload_sessions_new())
 , _nextTimer([=] { maybeSend(); })
 , _stopSessionsTimer([=] { stopSessions(); }) {
 	const auto session = &_api->session();
@@ -663,14 +638,14 @@ void Uploader::notifyFailed(const Entry &entry) {
 }
 
 void Uploader::stopSessions() {
-	if (ranges::any_of(_sentPerDcIndex, rpl::mappers::_1 != 0)) {
+	const auto count = UploadRust::tdesktop_upload_idle_count(_sessions.get());
+	if (count < 0) {
 		_stopSessionsTimer.callOnce(kKillSessionTimeout);
 	} else {
-		for (auto i = 0; i != int(_sentPerDcIndex.size()); ++i) {
+		for (auto i = 0; i != count; ++i) {
 			_api->instance().killSessionsByShift(MTP::kBaseUploadDcShift + i);
 		}
-		_sentPerDcIndex.clear();
-		_dcIndicesWithFastRequests.clear();
+		UploadRust::tdesktop_upload_sessions_clear(_sessions.get());
 	}
 }
 
@@ -705,37 +680,18 @@ QByteArray Uploader::readDocPart(not_null<Entry*> entry) {
 	return checked(entry->docFile->read(entry->docPartSize));
 }
 
-bool Uploader::canAddDcIndex() const {
-	const auto count = int(_sentPerDcIndex.size());
-	return (count < kMaxSessionsCount)
-		&& (count == int(_dcIndicesWithFastRequests.size()));
-}
-
-std::optional<uchar> Uploader::chooseDcIndexForNextRequest(
-		const base::flat_set<uchar> &used) {
-	for (auto i = 0, count = int(_sentPerDcIndex.size()); i != count; ++i) {
-		if (!_sentPerDcIndex[i] && !used.contains(i)) {
-			return i;
-		}
+std::optional<uchar> Uploader::chooseDcIndexForNextRequest(uint32 used) {
+	const auto choice = UploadRust::tdesktop_upload_choose_session(
+		_sessions.get(),
+		used);
+	if (choice.index < 0) {
+		return std::nullopt;
 	}
-	if (canAddDcIndex()) {
-		const auto result = int(_sentPerDcIndex.size());
-		_sentPerDcIndex.push_back(0);
-		_dcIndicesWithFastRequests.clear();
-		_latestDcIndexAdded = crl::now();
-
-		DEBUG_LOG(("Uploader: Added dc index %1.").arg(result));
-		return result;
+	if (choice.added) {
+		UploadRust::tdesktop_upload_session_added(_sessions.get(), crl::now());
+		DEBUG_LOG(("Uploader: Added dc index %1.").arg(choice.index));
 	}
-	auto result = std::optional<int>();
-	for (auto i = 0, count = int(_sentPerDcIndex.size()); i != count; ++i) {
-		if (!used.contains(i)
-			&& (!result.has_value()
-				|| _sentPerDcIndex[i] < _sentPerDcIndex[*result])) {
-			result = i;
-		}
-	}
-	return result;
+	return uchar(choice.index);
 }
 
 Uploader::Entry *Uploader::chooseEntryForNextRequest() {
@@ -746,16 +702,13 @@ Uploader::Entry *Uploader::chooseEntryForNextRequest() {
 		return &*i;
 	}
 
-	for (auto i = begin(_queue); i != end(_queue); ++i) {
-		if (i->preparing) {
-			continue;
-		}
-		if (i->partsSent < i->parts->size()
-			|| i->docPartsSent < i->docPartsCount) {
-			return &*i;
-		}
-	}
-	return nullptr;
+	const auto index = UploadRust::tdesktop_upload_next_entry(
+		_queue.data(),
+		_queue.size(),
+		[](const void *entries, std::size_t index) noexcept {
+			return static_cast<const Entry*>(entries)[index].schedulingState();
+		});
+	return (index == _queue.size()) ? nullptr : &_queue[index];
 }
 
 auto Uploader::sendPart(not_null<Entry*> entry, uchar dcIndex)
@@ -769,9 +722,10 @@ auto Uploader::sendPart(not_null<Entry*> entry, uchar dcIndex)
 
 template <typename Prepared>
 void Uploader::sendPreparedRequest(Prepared &&prepared, Request &&request) {
-	auto &sentInSession = _sentPerDcIndex[request.dcIndex];
-	const auto queued = sentInSession;
-	sentInSession += int(request.bytes.size());
+	const auto queued = UploadRust::tdesktop_upload_adjust_bytes(
+		_sessions.get(),
+		request.dcIndex,
+		int(request.bytes.size()));
 
 	const auto requestId = _api->request(
 		std::move(prepared)
@@ -818,9 +772,8 @@ auto Uploader::sendPendingPart(not_null<Entry*> entry, uchar dcIndex)
 auto Uploader::sendDocPart(not_null<Entry*> entry, uchar dcIndex)
 -> SendResult {
 	const auto itemId = entry->itemId;
-	const auto alreadySent = _sentPerDcIndex[dcIndex];
-	const auto willProbablyBeSent = entry->docPartSize;
-	if (alreadySent + willProbablyBeSent > kMaxUploadPerSession) {
+	if (!UploadRust::tdesktop_upload_part_fits(
+			_sessions.get(), dcIndex, entry->docPartSize, true)) {
 		return SendResult::DcIndexFull;
 	}
 
@@ -864,9 +817,9 @@ auto Uploader::sendDocPart(not_null<Entry*> entry, uchar dcIndex)
 auto Uploader::sendSlicedPart(not_null<Entry*> entry, uchar dcIndex)
 -> SendResult {
 	const auto itemId = entry->itemId;
-	const auto alreadySent = _sentPerDcIndex[dcIndex];
 	const auto willBeSent = entry->parts->at(entry->partsSent).size();
-	if (alreadySent + willBeSent >= kMaxUploadPerSession) {
+	if (!UploadRust::tdesktop_upload_part_fits(
+			_sessions.get(), dcIndex, willBeSent, false)) {
 		return SendResult::DcIndexFull;
 	}
 
@@ -900,7 +853,7 @@ void Uploader::maybeSend() {
 		_stopSessionsTimer.cancel();
 	}
 
-	auto usedDcIndices = base::flat_set<uchar>();
+	auto usedDcIndices = uint32(0);
 	while (true) {
 		const auto maybeDcIndex = chooseDcIndexForNextRequest(usedDcIndices);
 		if (!maybeDcIndex.has_value()) {
@@ -920,11 +873,10 @@ void Uploader::maybeSend() {
 			}
 			// If this entry failed, we try the next one.
 		}
-		if (_sentPerDcIndex[dcIndex] >= kAcceptAsFastIfTotalAtLeast) {
-			usedDcIndices.emplace(dcIndex);
-		}
+		usedDcIndices = UploadRust::tdesktop_upload_mark_used(
+			_sessions.get(), dcIndex, usedDcIndices);
 	}
-	if (usedDcIndices.empty()) {
+	if (!usedDcIndices) {
 		_nextTimer.cancel();
 	} else {
 		_nextTimer.callOnce(kUploadRequestInterval);
@@ -956,7 +908,8 @@ void Uploader::cancelRequests(FullMsgId itemId) {
 	for (auto i = begin(_requests); i != end(_requests);) {
 		if (i->second.itemId == itemId) {
 			const auto bytes = int(i->second.bytes.size());
-			_sentPerDcIndex[i->second.dcIndex] -= bytes;
+			UploadRust::tdesktop_upload_adjust_bytes(
+				_sessions.get(), i->second.dcIndex, -bytes);
 			_api->request(i->first).cancel();
 			i = _requests.erase(i);
 		} else {
@@ -974,7 +927,7 @@ void Uploader::cancelAllRequests() {
 	for (const auto &[requestId, request] : base::take(_requests)) {
 		_api->request(requestId).cancel();
 	}
-	ranges::fill(_sentPerDcIndex, 0);
+	UploadRust::tdesktop_upload_reset_bytes(_sessions.get());
 }
 
 void Uploader::clear() {
@@ -995,7 +948,8 @@ Uploader::Request Uploader::finishRequest(mtpRequestId requestId) {
 	const auto taken = _requests.take(requestId);
 	Assert(taken.has_value());
 
-	_sentPerDcIndex[taken->dcIndex] -= int(taken->bytes.size());
+	UploadRust::tdesktop_upload_adjust_bytes(
+		_sessions.get(), taken->dcIndex, -int(taken->bytes.size()));
 	return *taken;
 }
 
@@ -1015,33 +969,30 @@ void Uploader::partLoaded(const MTPBool &result, mtpRequestId requestId) {
 	auto &entry = *i;
 
 	const auto now = crl::now();
-	const auto duration = now - request.sent;
-	const auto fast = (duration < kFastRequestThreshold);
-	const auto slowish = !fast;
-	const auto slow = (duration >= kSlowRequestThreshold);
-
-	if (slowish) {
-		_dcIndicesWithFastRequests.clear();
-		if (slow) {
-			const auto elapsed = (now - _latestDcIndexRemoved);
-			const auto remove = (elapsed >= kWaitForNormalizeTimeout);
-			if (remove && _sentPerDcIndex.size() > 1) {
-				DEBUG_LOG(("Uploader: Slow request, removing dc index."));
-				removeDcIndex();
-				_latestDcIndexRemoved = now;
-			} else {
-				DEBUG_LOG(("Uploader: Slow request, clear fast records."));
-			}
-		} else {
-			DEBUG_LOG(("Uploader: Slow-ish request, clear fast records."));
-		}
-	} else if (request.sent > _latestDcIndexAdded
-		&& (request.queued + bytes >= kAcceptAsFastIfTotalAtLeast)) {
-		if (_dcIndicesWithFastRequests.emplace(request.dcIndex).second) {
-			DEBUG_LOG(("Uploader: Mark %1 of %2 as fast."
-				).arg(request.dcIndex
-				).arg(_sentPerDcIndex.size()));
-		}
+	using Sample = UploadRust::Sample;
+	switch (UploadRust::tdesktop_upload_sample(
+			_sessions.get(),
+			request.dcIndex,
+			request.sent,
+			now,
+			request.queued + bytes)) {
+	case Sample::Remove:
+		DEBUG_LOG(("Uploader: Slow request, removing dc index."));
+		removeDcIndex();
+		UploadRust::tdesktop_upload_session_removed(_sessions.get(), now);
+		break;
+	case Sample::Slow:
+		DEBUG_LOG(("Uploader: Slow request, clear fast records."));
+		break;
+	case Sample::Slowish:
+		DEBUG_LOG(("Uploader: Slow-ish request, clear fast records."));
+		break;
+	case Sample::Fast:
+		DEBUG_LOG(("Uploader: Mark %1 of %2 as fast."
+			).arg(request.dcIndex
+			).arg(1 + UploadRust::tdesktop_upload_last_session(_sessions.get())));
+		break;
+	case Sample::Ignored: break;
 	}
 
 	if (request.docPart) {
@@ -1094,13 +1045,14 @@ void Uploader::partLoaded(const MTPBool &result, mtpRequestId requestId) {
 }
 
 void Uploader::removeDcIndex() {
-	Expects(_sentPerDcIndex.size() > 1);
-
-	const auto dcIndex = int(_sentPerDcIndex.size()) - 1;
+	const auto dcIndex = UploadRust::tdesktop_upload_last_session(
+		_sessions.get());
+	Expects(dcIndex > 0);
 	for (auto i = begin(_requests); i != end(_requests);) {
 		if (i->second.dcIndex == dcIndex) {
 			const auto bytes = int(i->second.bytes.size());
-			_sentPerDcIndex[dcIndex] -= bytes;
+			UploadRust::tdesktop_upload_adjust_bytes(
+				_sessions.get(), dcIndex, -bytes);
 			_api->request(i->first).cancel();
 			_pendingFromRemovedDcIndices.push_back(std::move(i->second));
 			i = _requests.erase(i);
@@ -1108,20 +1060,17 @@ void Uploader::removeDcIndex() {
 			++i;
 		}
 	}
-	Assert(_sentPerDcIndex.back() == 0);
-	_sentPerDcIndex.pop_back();
-	_dcIndicesWithFastRequests.remove(dcIndex);
+	const auto removed = UploadRust::tdesktop_upload_pop_session(
+		_sessions.get());
+	Assert(removed);
 	_api->instance().killSessionsByShift(MTP::kBaseUploadDcShift + dcIndex);
-	DEBUG_LOG(("Uploader: Removed dc index %1.").arg(dcIndex));
+	DEBUG_LOG(("Uploader: Removed dc index %1.").arg(int(dcIndex)));
 }
 
 void Uploader::maybeFinishFront() {
 	while (!_queue.empty()) {
 		const auto &entry = _queue.front();
-		if (entry.partsSent >= entry.parts->size()
-			&& entry.docPartsSent >= entry.docPartsCount
-			&& !entry.partsWaiting
-			&& !entry.docPartsWaiting) {
+		if (UploadRust::tdesktop_upload_front_ready(entry.schedulingState())) {
 			finishFront();
 		} else {
 			break;
