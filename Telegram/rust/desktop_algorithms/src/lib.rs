@@ -144,6 +144,7 @@ mod storage_peer_codec;
 mod storage_user_photos;
 mod stories;
 mod streamed_file_download;
+mod streaming_audio_track;
 mod streaming_cache;
 mod streaming_parts_queue;
 mod streaming_video_track;
