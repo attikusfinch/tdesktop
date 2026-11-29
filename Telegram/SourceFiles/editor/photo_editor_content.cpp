@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "editor/photo_editor_content.h"
 
+#include "editor/photo_editor_content_rust.h"
+
 #include "base/algorithm.h"
 #include "editor/scene/scene_item_video.h"
 #include "editor/editor_audio_disc_button.h"
@@ -33,13 +35,30 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace Editor {
 namespace {
 
-constexpr auto kExpansionRoomRatio = 0.7;
 constexpr auto kLayoutSmoothTau = 60.;
 constexpr auto kLayoutMaxFrameDelta = crl::time(64);
 constexpr auto kLayoutEpsilon = 0.5;
-constexpr auto kCanvasZoomMin = 0.5;
-constexpr auto kCanvasZoomMax = 4.;
 constexpr auto kCanvasWheelZoomBase = 1.0015;
+
+[[nodiscard]] PhotoContentRust::Point RustPoint(QPointF point) {
+	return { point.x(), point.y() };
+}
+
+[[nodiscard]] PhotoContentRust::Point RustSize(QSizeF size) {
+	return { size.width(), size.height() };
+}
+
+[[nodiscard]] PhotoContentRust::Rect RustRect(QRectF rect) {
+	return { rect.x(), rect.y(), rect.width(), rect.height() };
+}
+
+[[nodiscard]] QPointF QtPoint(PhotoContentRust::Point point) {
+	return { point.x, point.y };
+}
+
+[[nodiscard]] QRectF QtRect(PhotoContentRust::Rect rect) {
+	return { rect.x, rect.y, rect.width, rect.height };
+}
 
 [[nodiscard]] QImage TransformedMedia(
 		const QImage &image,
@@ -345,19 +364,11 @@ QRectF PhotoEditorContent::layoutTarget(
 	const auto m = _crop->cropMargins();
 	const auto full = FlipSizeByRotation(size, mods.angle)
 		- QSize(m.left() + m.right(), m.top() + m.bottom());
-	const auto fit = room
-		? (QSizeF(full) * kExpansionRoomRatio)
-		: QSizeF(full);
-	const auto scale = std::min({
-		1.,
-		fit.width() / canvas.width(),
-		fit.height() / canvas.height(),
-	});
-	const auto canvasSize = QSizeF(canvas.size()) * scale;
-	return QRectF(
-		QPointF(-canvasSize.width() / 2., -canvasSize.height() / 2.)
-			- QPointF(canvas.topLeft()) * scale,
-		QSizeF(_photoSize) * scale);
+	return QtRect(PhotoContentRust::tdesktop_editor_photo_content_target(
+		RustSize(full),
+		RustRect(canvas),
+		RustSize(_photoSize),
+		room));
 }
 
 void PhotoEditorContent::applyLayout(QRectF imageRect) {
@@ -498,12 +509,16 @@ bool PhotoEditorContent::canvasGesturesActive() const {
 
 bool PhotoEditorContent::canvasMoved() const {
 	return canvasMode()
-		&& ((_canvasZoom != 1.) || !_canvasShift.isNull());
+		&& (PhotoContentRust::tdesktop_editor_photo_content_zoom_changed(
+			_canvasZoom,
+			1.) || !_canvasShift.isNull());
 }
 
 bool PhotoEditorContent::edited() const {
 	if (canvasMode()
-		&& ((_canvasZoom != _initialCanvasZoom)
+		&& (PhotoContentRust::tdesktop_editor_photo_content_zoom_changed(
+			_canvasZoom,
+			_initialCanvasZoom)
 			|| (_canvasShift != _initialCanvasShift))) {
 		return true;
 	}
@@ -516,11 +531,13 @@ void PhotoEditorContent::restoreCanvasPlacement(QRect rect) {
 	if (base.isEmpty() || rect.isEmpty()) {
 		return;
 	}
-	_canvasZoom = std::clamp(
-		rect.width() / base.width(),
-		kCanvasZoomMin,
-		kCanvasZoomMax);
-	_canvasShift = QRectF(rect).center() - base.center();
+	_canvasZoom = PhotoContentRust::tdesktop_editor_photo_content_restore_zoom(
+		rect.width(),
+		base.width());
+	_canvasShift = QtPoint(
+		PhotoContentRust::tdesktop_editor_photo_content_restore_shift(
+			RustPoint(QRectF(rect).center()),
+			RustPoint(base.center())));
 	_canvasRestored = rect;
 }
 
@@ -544,22 +561,22 @@ QRectF PhotoEditorContent::canvasMediaRect() const {
 		return QRectF(*_canvasRestored);
 	}
 	const auto base = canvasBasePlacement();
-	const auto size = base.size() * _canvasZoom;
-	const auto center = base.center() + _canvasShift;
-	return QRectF(
-		center - QPointF(size.width() / 2., size.height() / 2.),
-		size);
+	return QtRect(PhotoContentRust::tdesktop_editor_photo_content_media_rect(
+		RustSize(base.size()),
+		RustPoint(base.center()),
+		RustPoint(_canvasShift),
+		_canvasZoom));
 }
 
 void PhotoEditorContent::layoutCanvasMedia(QRect canvas) {
 	const auto &mods = _modifications.current();
 	const auto scale = canvasScale();
 	const auto media = canvasMediaRect();
-	_canvasMediaDisplay = QRectF(
-		canvas.x() + media.x() * scale,
-		canvas.y() + media.y() * scale,
-		media.width() * scale,
-		media.height() * scale).toRect();
+	_canvasMediaDisplay = QtRect(
+		PhotoContentRust::tdesktop_editor_photo_content_display_rect(
+			RustPoint(canvas.topLeft()),
+			RustRect(media),
+			scale)).toRect();
 
 	const auto frameSize = FlipSizeByRotation(
 		_canvasMediaDisplay.size(),
@@ -613,18 +630,17 @@ void PhotoEditorContent::recomposeCanvas() {
 
 void PhotoEditorContent::clampCanvasShift() {
 	const auto base = canvasBasePlacement();
-	const auto center = base.center() + _canvasShift;
-	const auto clamped = QPointF(
-		std::clamp(center.x(), 0., float64(_photoSize.width())),
-		std::clamp(center.y(), 0., float64(_photoSize.height())));
-	_canvasShift = clamped - base.center();
+	_canvasShift = QtPoint(
+		PhotoContentRust::tdesktop_editor_photo_content_clamp_shift(
+			RustPoint(base.center()),
+			RustPoint(_canvasShift),
+			RustSize(_photoSize)));
 }
 
 void PhotoEditorContent::zoomCanvas(float64 factor, QPoint about) {
-	const auto zoom = std::clamp(
-		_canvasZoom * factor,
-		kCanvasZoomMin,
-		kCanvasZoomMax);
+	const auto zoom = PhotoContentRust::tdesktop_editor_photo_content_zoom(
+		_canvasZoom,
+		factor);
 	const auto real = zoom / _canvasZoom;
 	const auto canvas = _imageMatrix.mapRect(_imageRect);
 	if (real == 1. || canvas.isEmpty()) {
@@ -632,10 +648,13 @@ void PhotoEditorContent::zoomCanvas(float64 factor, QPoint about) {
 	}
 	const auto point = QPointF(about - canvas.topLeft()) / canvasScale();
 	const auto base = canvasBasePlacement();
-	const auto center = base.center() + _canvasShift;
-	const auto shifted = point - (point - center) * real;
+	const auto shift = PhotoContentRust::tdesktop_editor_photo_content_anchor_shift(
+		RustPoint(point),
+		RustPoint(base.center()),
+		RustPoint(_canvasShift),
+		real);
 	_canvasZoom = zoom;
-	_canvasShift = shifted - base.center();
+	_canvasShift = QtPoint(shift);
 	_canvasRestored = std::nullopt;
 	clampCanvasShift();
 	canvasChanged();
